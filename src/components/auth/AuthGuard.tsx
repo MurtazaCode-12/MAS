@@ -33,8 +33,11 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
 
   const needsOnboarding = Boolean(
     profile &&
-    (profile.has_completed_onboarding === false ||
-      (!isTenantLoading && activeStore?.id && lifecycleState.isPendingOnboarding && !isStrictSuperAdmin))
+      !isStrictSuperAdmin &&
+      (profile.has_completed_onboarding === false ||
+        (!isTenantLoading &&
+          activeStore?.id &&
+          (lifecycleState.isPendingOnboarding || activeStore.onboarding_completed === false)))
   );
 
   useEffect(() => {

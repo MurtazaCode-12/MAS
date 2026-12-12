@@ -30,7 +30,7 @@ interface AuthContextValue {
   verifyMfaOtp: (code: string) => Promise<{ success: boolean; error?: string }>;
   signUp: (email: string, password: string, fullName: string, phone?: string) => Promise<{ success: boolean; error?: string }>;
   signOut: () => Promise<void>;
-  refreshProfile: () => Promise<void>;
+  refreshProfile: (opts?: { silent?: boolean }) => Promise<UserProfile | null>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -53,6 +53,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const lastActivityRef = useRef<number>(Date.now());
   const inactivityTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const hasLoadedProfileForUserIdRef = useRef<string | null>(null);
 
   // Strict Single Source of Truth: server-signed JWT app_metadata.is_super_admin === true ONLY
   // NEVER read user_metadata or mutable profile flags for Super Admin privileges
@@ -62,134 +63,168 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   // 1. Fetch Profile and Role Data (Decoupled from Sign-Out / Auth redirects)
-  const fetchUserProfile = useCallback(async (currentUser: User) => {
-    setIsProfileLoading(true);
-    try {
-      if (!isSupabaseConfigured() || !supabase) {
-        setProfile({
-          id: currentUser.id,
-          email: currentUser.email || 'demo@mcodes.tech',
-          full_name: currentUser.user_metadata?.full_name || 'Admin User',
-          phone: currentUser.user_metadata?.phone || '',
-          is_super_admin: currentUser.app_metadata?.is_super_admin === true,
-          has_completed_onboarding: true,
-        });
-        setIsMfaVerified(true);
-        return;
+  const fetchUserProfile = useCallback(
+    async (currentUser: User, opts?: { silent?: boolean }): Promise<UserProfile | null> => {
+      const shouldShowLoader =
+        !opts?.silent && hasLoadedProfileForUserIdRef.current !== currentUser.id;
+      if (shouldShowLoader) {
+        setIsProfileLoading(true);
       }
-
-      let profileRow: any = null;
-      let staffData: any = null;
-      let userStoreRows: any[] = [];
-      let storeOwnerData: any = null;
-
       try {
-        const { data, error } = await supabase
-          .from('profiles')
-          .select('id, email, full_name, phone, is_super_admin')
-          .eq('id', currentUser.id)
-          .maybeSingle();
-        if (error) console.warn('[MAS Auth] Notice: profiles lookup warning:', error.message);
-        profileRow = data;
-      } catch (e: any) {
-        console.warn('[MAS Auth] Notice: profiles lookup failed:', e.message);
-      }
-
-      try {
-        const { data, error } = await supabase
-          .from('staff_members')
-          .select('*')
-          .eq('email', currentUser.email)
-          .limit(5);
-        if (error) console.warn('[MAS Auth] Notice: staff_members lookup warning:', error.message);
-        staffData = Array.isArray(data) && data.length > 0 ? data[0] : null;
-      } catch (e: any) {
-        console.warn('[MAS Auth] Notice: staff_members lookup failed:', e.message);
-      }
-
-      try {
-        const { data, error } = await supabase
-          .from('user_stores')
-          .select('*')
-          .eq('user_id', currentUser.id)
-          .eq('is_active', true)
-          .limit(20);
-        if (error) console.warn('[MAS Auth] Notice: user_stores lookup warning:', error.message);
-        userStoreRows = Array.isArray(data) ? data : [];
-      } catch (e: any) {
-        console.warn('[MAS Auth] Notice: user_stores lookup failed:', e.message);
-      }
-
-      try {
-        const { data, error } = await supabase
-          .from('stores')
-          .select('id, name')
-          .eq('owner_email', currentUser.email)
-          .limit(5);
-        if (error) console.warn('[MAS Auth] Notice: stores lookup warning:', error.message);
-        storeOwnerData = Array.isArray(data) && data.length > 0 ? data[0] : null;
-      } catch (e: any) {
-        console.warn('[MAS Auth] Notice: stores lookup failed:', e.message);
-      }
-
-      // Strict Super-Admin evaluation (JWT app_metadata.is_super_admin ONLY; never user_metadata)
-      const isSuper = Boolean(currentUser.app_metadata?.is_super_admin === true);
-
-      const primaryUserStore =
-        userStoreRows.find((r) => r.is_super_admin || r.role === 'OWNER' || r.role === 'SUPER_ADMIN') ||
-        userStoreRows[0] ||
-        null;
-
-      const storeId = staffData?.store_id || primaryUserStore?.store_id || storeOwnerData?.id;
-      const completedOnboarding = Boolean(storeId || currentUser.user_metadata?.onboarding_completed);
-
-      setProfile({
-        id: currentUser.id,
-        email: profileRow?.email || currentUser.email || '',
-        full_name: profileRow?.full_name || currentUser.user_metadata?.full_name || staffData?.name || 'Authorized User',
-        phone: profileRow?.phone || currentUser.user_metadata?.phone || staffData?.phone || '',
-        role: isSuper ? 'SUPER_ADMIN' : (staffData?.role || primaryUserStore?.role || 'OWNER'),
-        store_id: storeId,
-        is_super_admin: isSuper,
-        has_completed_onboarding: completedOnboarding,
-      });
-
-      // Check MFA enrollment & assurance status cleanly
-      try {
-        const { data: factors } = await supabase.auth.mfa.listFactors();
-        const totpFactor = factors?.totp?.find((f) => f.status === 'verified');
-        if (totpFactor) {
-          setMfaFactorId(totpFactor.id);
-          const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-          setIsMfaVerified(aal?.currentLevel === 'aal2');
-        } else {
-          setMfaFactorId(null);
-          setIsMfaVerified(true); // No MFA factor enrolled yet
+        if (!isSupabaseConfigured() || !supabase) {
+          const mockProfile: UserProfile = {
+            id: currentUser.id,
+            email: currentUser.email || 'demo@mcodes.tech',
+            full_name: currentUser.user_metadata?.full_name || 'Admin User',
+            phone: currentUser.user_metadata?.phone || '',
+            is_super_admin: currentUser.app_metadata?.is_super_admin === true,
+            has_completed_onboarding: true,
+          };
+          setProfile(mockProfile);
+          hasLoadedProfileForUserIdRef.current = currentUser.id;
+          setIsMfaVerified(true);
+          return mockProfile;
         }
-      } catch (mfaErr: any) {
-        console.warn('[MAS Auth] MFA check notice:', mfaErr.message);
-        setMfaFactorId(null);
-        setIsMfaVerified(true);
-      }
-    } catch (err: any) {
-      console.warn('[MAS Auth] Profile load fallback:', err.message);
-      setProfile({
-        id: currentUser.id,
-        email: currentUser.email || '',
-        full_name: currentUser.user_metadata?.full_name || 'MAS User',
-        is_super_admin: currentUser.app_metadata?.is_super_admin === true,
-        has_completed_onboarding: Boolean(currentUser.user_metadata?.onboarding_completed),
-      });
-    } finally {
-      setIsProfileLoading(false);
-    }
-  }, []);
 
-  const refreshProfile = useCallback(async () => {
-    if (user) {
-      await fetchUserProfile(user);
-    }
-  }, [user, fetchUserProfile]);
+        let profileRow: any = null;
+        let staffData: any = null;
+        let userStoreRows: any[] = [];
+        let storeOwnerData: any = null;
+
+        try {
+          const { data, error } = await supabase
+            .from('profiles')
+            .select('id, email, full_name, phone, is_super_admin, onboarding_completed')
+            .eq('id', currentUser.id)
+            .maybeSingle();
+          if (error) {
+            const fb = await supabase
+              .from('profiles')
+              .select('id, email, full_name, phone, is_super_admin')
+              .eq('id', currentUser.id)
+              .maybeSingle();
+            profileRow = fb.data ?? null;
+          } else {
+            profileRow = data;
+          }
+        } catch (e: any) {
+          console.warn('[MAS Auth] Notice: profiles lookup failed:', e.message);
+        }
+
+        try {
+          const { data, error } = await supabase
+            .from('staff_members')
+            .select('*')
+            .eq('email', currentUser.email)
+            .limit(5);
+          if (error) console.warn('[MAS Auth] Notice: staff_members lookup warning:', error.message);
+          staffData = Array.isArray(data) && data.length > 0 ? data[0] : null;
+        } catch (e: any) {
+          console.warn('[MAS Auth] Notice: staff_members lookup failed:', e.message);
+        }
+
+        try {
+          const { data, error } = await supabase
+            .from('user_stores')
+            .select('*')
+            .eq('user_id', currentUser.id)
+            .eq('is_active', true)
+            .limit(20);
+          if (error) console.warn('[MAS Auth] Notice: user_stores lookup warning:', error.message);
+          userStoreRows = Array.isArray(data) ? data : [];
+        } catch (e: any) {
+          console.warn('[MAS Auth] Notice: user_stores lookup failed:', e.message);
+        }
+
+        try {
+          const { data, error } = await supabase
+            .from('stores')
+            .select('id, name, license_status, onboarding_completed')
+            .eq('owner_email', currentUser.email)
+            .limit(5);
+          if (error) console.warn('[MAS Auth] Notice: stores lookup warning:', error.message);
+          storeOwnerData = Array.isArray(data) && data.length > 0 ? data[0] : null;
+        } catch (e: any) {
+          console.warn('[MAS Auth] Notice: stores lookup failed:', e.message);
+        }
+
+        // Strict Super-Admin evaluation (JWT app_metadata.is_super_admin ONLY; never user_metadata)
+        const isSuper = Boolean(currentUser.app_metadata?.is_super_admin === true);
+
+        const primaryUserStore =
+          userStoreRows.find((r) => r.is_super_admin || r.role === 'OWNER' || r.role === 'COMPANY_ADMIN') ||
+          userStoreRows[0] ||
+          null;
+
+        const storeId = staffData?.store_id || primaryUserStore?.store_id || storeOwnerData?.id;
+        const completedOnboarding = isSuper
+          ? true
+          : typeof profileRow?.onboarding_completed === 'boolean'
+          ? profileRow.onboarding_completed
+          : Boolean(
+              storeId &&
+                storeOwnerData?.license_status !== 'PENDING_ONBOARDING' &&
+                currentUser.user_metadata?.onboarding_completed
+            );
+
+        const nextProfile: UserProfile = {
+          id: currentUser.id,
+          email: profileRow?.email || currentUser.email || '',
+          full_name: profileRow?.full_name || currentUser.user_metadata?.full_name || staffData?.name || 'Authorized User',
+          phone: profileRow?.phone || currentUser.user_metadata?.phone || staffData?.phone || '',
+          role: isSuper ? 'SUPER_ADMIN' : (staffData?.role || primaryUserStore?.role || 'OWNER'),
+          store_id: storeId,
+          is_super_admin: isSuper,
+          has_completed_onboarding: completedOnboarding,
+        };
+        setProfile(nextProfile);
+        hasLoadedProfileForUserIdRef.current = currentUser.id;
+
+        // Check MFA enrollment & assurance status cleanly
+        try {
+          const { data: factors } = await supabase.auth.mfa.listFactors();
+          const totpFactor = factors?.totp?.find((f) => f.status === 'verified');
+          if (totpFactor) {
+            setMfaFactorId(totpFactor.id);
+            const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+            setIsMfaVerified(aal?.currentLevel === 'aal2');
+          } else {
+            setMfaFactorId(null);
+            setIsMfaVerified(true); // No MFA factor enrolled yet
+          }
+        } catch (mfaErr: any) {
+          console.warn('[MAS Auth] MFA check notice:', mfaErr.message);
+          setMfaFactorId(null);
+          setIsMfaVerified(true);
+        }
+        return nextProfile;
+      } catch (err: any) {
+        console.warn('[MAS Auth] Profile load fallback:', err.message);
+        const fallbackProfile: UserProfile = {
+          id: currentUser.id,
+          email: currentUser.email || '',
+          full_name: currentUser.user_metadata?.full_name || 'MAS User',
+          is_super_admin: currentUser.app_metadata?.is_super_admin === true,
+          has_completed_onboarding: Boolean(currentUser.user_metadata?.onboarding_completed),
+        };
+        setProfile(fallbackProfile);
+        return fallbackProfile;
+      } finally {
+        setIsProfileLoading(false);
+      }
+    },
+    []
+  );
+
+  const refreshProfile = useCallback(
+    async (opts?: { silent?: boolean }): Promise<UserProfile | null> => {
+      if (user) {
+        return await fetchUserProfile(user, { silent: opts?.silent ?? true });
+      }
+      return null;
+    },
+    [user, fetchUserProfile]
+  );
 
   // 2. Initial Session Check on App Mount
   useEffect(() => {
@@ -242,8 +277,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(newSession?.user ?? null);
 
       if (newSession?.user) {
-        await fetchUserProfile(newSession.user);
+        const silent = event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED';
+        await fetchUserProfile(newSession.user, { silent });
       } else {
+        hasLoadedProfileForUserIdRef.current = null;
         setProfile(null);
         setIsMfaVerified(false);
       }
@@ -270,6 +307,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (typeof window !== 'undefined') {
         window.sessionStorage.clear();
       }
+      hasLoadedProfileForUserIdRef.current = null;
       setUser(null);
       setSession(null);
       setProfile(null);

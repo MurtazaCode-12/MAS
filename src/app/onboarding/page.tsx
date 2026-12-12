@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig, DEFAULT_ENABLED_MODULES } from '@/context/TenantConfigContext';
 import { MasLogo } from '@/components/BrandLogo';
@@ -52,13 +53,15 @@ const INDIAN_STATES = [
 
 export default function OnboardingPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { user, profile, refreshProfile } = useAuth();
-  const { activeStore, refreshTenantConfig } = useTenantConfig();
+  const { activeStore, applyStoreSnapshot, refreshTenantConfig } = useTenantConfig();
 
   const isExistingPendingStore = Boolean(
     activeStore?.id &&
     (activeStore.license_status === 'PENDING_ONBOARDING' ||
-      (profile?.store_id && profile.store_id === activeStore.id && !activeStore.track_stock_configured))
+      activeStore.onboarding_completed === false ||
+      (profile?.store_id && profile.store_id === activeStore.id))
   );
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -95,6 +98,15 @@ export default function OnboardingPage() {
   const [invoicePrefix, setInvoicePrefix] = useState('INV');
   const [memoPrefix, setMemoPrefix] = useState('EST');
   const [trackStock, setTrackStock] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (!fullName && (profile?.full_name || user?.user_metadata?.full_name)) {
+      setFullName(profile?.full_name || user?.user_metadata?.full_name || '');
+    }
+    if (!phone && (profile?.phone || user?.user_metadata?.phone)) {
+      setPhone(profile?.phone || user?.user_metadata?.phone || '');
+    }
+  }, [profile?.full_name, profile?.phone, user?.user_metadata?.full_name, user?.user_metadata?.phone]);
 
   useEffect(() => {
     if (!isExistingPendingStore || !activeStore) return;
@@ -230,6 +242,13 @@ export default function OnboardingPage() {
       setErrorMsg('Company Name is required.');
       return;
     }
+    if (gstin.trim()) {
+      const check = validateGstinDetailed(gstin.trim());
+      if (!check.valid) {
+        setErrorMsg(check.reason || 'Please enter a valid 15-character GSTIN or leave it blank.');
+        return;
+      }
+    }
     setStep(3);
   };
 
@@ -237,13 +256,23 @@ export default function OnboardingPage() {
     e.preventDefault();
     setErrorMsg(null);
 
-    if (approvalPin) {
-      if (approvalPin.length < 4 || approvalPin.length > 6 || !/^\d+$/.test(approvalPin)) {
+    const cleanPin = approvalPin.trim();
+    if (cleanPin) {
+      if (cleanPin.length < 4 || cleanPin.length > 6 || !/^\d+$/.test(cleanPin)) {
         setErrorMsg('Approval PIN must be 4 to 6 numeric digits.');
         return;
       }
-      if (approvalPin !== confirmPin) {
+      if (cleanPin !== confirmPin.trim()) {
         setErrorMsg('Approval PIN confirmation does not match.');
+        return;
+      }
+    }
+
+    const cleanPassword = newPassword.trim();
+    if (cleanPassword) {
+      const pwCheck = validateStrongPassword(cleanPassword);
+      if (!pwCheck.valid) {
+        setErrorMsg(pwCheck.reason || PASSWORD_POLICY_HINT);
         return;
       }
     }
@@ -251,149 +280,129 @@ export default function OnboardingPage() {
     setIsSaving(true);
     try {
       if (!isSupabaseConfigured() || !supabase) {
-        // Offline / mock completion
-        await refreshProfile();
-        router.push('/');
+        await refreshProfile({ silent: true });
+        router.replace('/');
         return;
       }
 
-      // Authoritative authenticated user check
-      const { data: authData } = await supabase.auth.getUser();
+      const { data: authData, error: authUserErr } = await supabase.auth.getUser();
+      if (authUserErr && !user) {
+        throw new Error(authUserErr.message || 'Active authenticated session required.');
+      }
       const effectiveUser = authData?.user || user;
       const effectiveUserId = effectiveUser?.id || profile?.id;
       const effectiveEmail = effectiveUser?.email || profile?.email || '';
-
-      // 1. Update User Profile if password or name changed
-      if (newPassword && validateStrongPassword(newPassword).valid) {
-        await supabase.auth.updateUser({
-          password: newPassword,
-          data: { full_name: fullName, phone, onboarding_completed: true },
-        });
-      } else {
-        await supabase.auth.updateUser({
-          data: { full_name: fullName, phone, onboarding_completed: true },
-        });
+      if (!effectiveUserId) {
+        throw new Error('Your login session expired. Please sign in again.');
       }
 
-      // 2. Provision or Update the Store Record
-      const storeCode = (companyName.replace(/[^A-Za-z0-9]/g, '').substring(0, 6) || 'ORG').toUpperCase();
-      const storePayload = {
-        name: companyName.trim(),
-        legal_name: legalName.trim() || companyName.trim(),
-        trade_name: tradeName.trim() || companyName.trim(),
-        code: storeCode,
-        gstin: gstin.trim() || null,
-        state_code: stateCode,
-        state: stateName,
-        city: city.trim(),
-        full_address: fullAddress.trim(),
-        pincode: pincode.trim(),
-        owner_name: fullName.trim(),
-        owner_email: effectiveEmail,
-        owner_phone: phone.trim() || '',
-        invoice_prefix: invoicePrefix.trim() || 'INV',
-        memo_prefix: memoPrefix.trim() || 'EST',
-        logo_data_url: logoBase64 || null,
-        bank_details: {
-          bank_name: bankName.trim(),
-          account_number: accountNumber.trim(),
-          ifsc_code: ifscCode.trim(),
-          branch_name: branchName.trim(),
-          upi_id: upiId.trim(),
-        },
-        license_type: 'ACTIVE_PERPETUAL',
-        enabled_modules: { ...DEFAULT_ENABLED_MODULES },
-        track_stock: trackStock,
-        track_stock_configured: true,
+      // 1. Optional password update ONLY when user entered a new password (silent refresh preserves wizard state)
+      if (cleanPassword) {
+        const { error: pwErr } = await supabase.auth.updateUser({
+          password: cleanPassword,
+        });
+        if (pwErr) {
+          throw new Error(pwErr.message || 'Failed to update password.');
+        }
+      }
+
+      const cleanBankDetails = {
+        bank_name: bankName.trim(),
+        account_number: accountNumber.trim(),
+        ifsc_code: ifscCode.trim(),
+        branch_name: branchName.trim(),
+        upi_id: upiId.trim(),
       };
 
-      // 2. Complete existing PENDING_ONBOARDING store via dedicated RPC OR provision new tenant
-      let storeId: string;
-      if (isExistingPendingStore && activeStore?.id) {
-        const { error: completeErr } = await supabase.rpc('complete_store_onboarding_atomic', {
-          p_payload: {
-            ...storePayload,
-            store_id: activeStore.id,
-            approval_pin: approvalPin || null,
-          },
-        });
-        if (completeErr) {
-          throw new Error(completeErr.message || 'Failed to finalize store onboarding.');
-        }
-        storeId = activeStore.id;
-      } else {
+      // 2. Determine existing provisioned store vs brand-new self-signup tenant
+      let storeId = activeStore?.id || profile?.store_id || '';
+      if (!storeId) {
+        const storeCode = (companyName.replace(/[^A-Za-z0-9]/g, '').substring(0, 6) || 'ORG').toUpperCase();
         const { data: rpcRes, error: rpcErr } = await supabase.rpc('onboard_new_tenant_atomic', {
           p_payload: {
-            ...storePayload,
-            user_id: effectiveUserId,
+            name: companyName.trim(),
+            legal_name: legalName.trim() || companyName.trim(),
+            trade_name: tradeName.trim() || companyName.trim(),
+            code: storeCode,
+            gstin: gstin.trim() || null,
+            state_code: stateCode,
+            state: stateName,
+            city: city.trim(),
+            full_address: fullAddress.trim(),
+            pincode: pincode.trim(),
+            owner_name: fullName.trim(),
             owner_email: effectiveEmail,
-            approval_pin: approvalPin || null,
+            owner_phone: phone.trim() || '',
+            invoice_prefix: invoicePrefix.trim() || 'INV',
+            memo_prefix: memoPrefix.trim() || 'EST',
+            logo_data_url: logoBase64 || null,
+            bank_details: cleanBankDetails,
+            license_type: 'ACTIVE_PERPETUAL',
+            enabled_modules: { ...DEFAULT_ENABLED_MODULES },
+            track_stock: trackStock,
+            track_stock_configured: true,
+            user_id: effectiveUserId,
+            approval_pin: cleanPin || null,
           },
         });
 
-        if (!rpcErr && rpcRes?.store_id) {
-          storeId = rpcRes.store_id;
-        } else {
-          if (rpcErr) {
-            console.warn('[Onboarding] onboard_new_tenant_atomic notice, trying direct fallback:', rpcErr);
-          }
-          // Fallback to direct insert if RPC encounters issue
-          const { data: storeRes, error: storeErr } = await supabase
-            .from('stores')
-            .insert([storePayload])
-            .select()
-            .single();
-
-          if (storeErr) {
-            console.error('[Onboarding] Direct stores insert error:', storeErr);
-            throw new Error(storeErr.message || rpcErr?.message || 'Failed to initialize store.');
-          }
-          storeId = storeRes.id;
-
-          // Link user to the store as OWNER in user_stores & staff_members
-          if (effectiveUserId) {
-            await supabase.from('user_stores').upsert({
-              user_id: effectiveUserId,
-              store_id: storeId,
-              role: 'OWNER',
-              is_active: true,
-            }, { onConflict: 'user_id,store_id' });
-
-            await supabase.from('staff_members').upsert({
-              store_id: storeId,
-              name: fullName.trim(),
-              username: effectiveEmail ? effectiveEmail.split('@')[0] : 'owner',
-              email: effectiveEmail,
-              phone: phone.trim() || '',
-              role: 'OWNER',
-              is_active: true,
-            }, { onConflict: 'store_id,username' });
-          }
-
-          if (approvalPin) {
-            try {
-              await supabase.rpc('set_approval_pin', {
-                p_store_id: storeId,
-                p_pin: approvalPin,
-              });
-            } catch (pinErr) {
-              console.warn('Set approval pin fallback notice:', pinErr);
-            }
-          }
+        if (rpcErr || !rpcRes?.store_id) {
+          throw new Error(rpcErr?.message || 'Failed to initialize organization workspace.');
         }
+        storeId = rpcRes.store_id;
       }
 
-      // Store in localStorage for active store persistence
+      // 3. Finalize onboarding atomically in PostgreSQL (profiles + stores + store_settings + PENDING_ONBOARDING -> ACTIVE)
+      const { data: completeRes, error: completeErr } = await supabase.rpc('complete_onboarding_atomic', {
+        p_store_id: storeId,
+        p_full_name: fullName.trim(),
+        p_phone: phone.trim() || null,
+        p_store_name: companyName.trim(),
+        p_legal_name: legalName.trim() || companyName.trim(),
+        p_trade_name: tradeName.trim() || companyName.trim(),
+        p_gstin: gstin.trim() || null,
+        p_address: fullAddress.trim() || null,
+        p_city: city.trim() || null,
+        p_state: stateName.trim() || null,
+        p_state_code: stateCode.trim() || '27',
+        p_pincode: pincode.trim() || null,
+        p_invoice_prefix: invoicePrefix.trim() || 'INV',
+        p_memo_prefix: memoPrefix.trim() || 'EST',
+        p_logo_data_url: logoBase64 || null,
+        p_bank_details: cleanBankDetails,
+        p_approval_pin: cleanPin || null,
+        p_track_stock: trackStock,
+      });
+
+      if (completeErr || !completeRes?.success) {
+        throw new Error(completeErr?.message || 'Failed to complete onboarding.');
+      }
+
       if (typeof window !== 'undefined') {
         localStorage.setItem('mas_active_store_id', storeId);
       }
 
-      await refreshTenantConfig();
-      await refreshProfile();
+      // 4. Immediately hydrate store snapshot and await fresh Auth + Tenant contexts BEFORE redirecting
+      if (completeRes.store) {
+        applyStoreSnapshot(completeRes.store, completeRes.store_settings);
+      }
+
+      const [refreshedProfile, refreshedStore] = await Promise.all([
+        refreshProfile({ silent: true }),
+        refreshTenantConfig(),
+      ]);
+      await queryClient.invalidateQueries();
+
+      if (refreshedProfile?.has_completed_onboarding === false) {
+        throw new Error('Profile onboarding state did not persist cleanly. Please try again.');
+      }
+      if (refreshedStore && refreshedStore.license_status === 'PENDING_ONBOARDING') {
+        throw new Error('Company license remained in PENDING_ONBOARDING. Please contact support or retry.');
+      }
 
       router.replace('/');
     } catch (err: any) {
-      setErrorMsg(err.message || 'Error completing onboarding process.');
+      setErrorMsg(err?.message || 'Error completing onboarding process.');
     } finally {
       setIsSaving(false);
     }
@@ -800,6 +809,13 @@ export default function OnboardingPage() {
             <p className="text-[10px] text-slate-500">
               * If you choose not to set a PIN right now, you can configure it later in <strong>Settings & Admin</strong>.
             </p>
+
+            {errorMsg && (
+              <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs p-3 rounded flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
 
             <div className="pt-6 flex items-center justify-between border-t border-slate-800">
               <button

@@ -71,6 +71,8 @@ export interface TenantStore {
   enabled_modules: StoreModuleToggles;
   track_stock: boolean;
   track_stock_configured: boolean;
+  onboarding_completed?: boolean;
+  is_pin_configured?: boolean;
   owner_name?: string;
   owner_email?: string;
   owner_phone?: string;
@@ -126,6 +128,8 @@ export const INITIAL_DEFAULT_TENANT: TenantStore = {
   enabled_modules: { ...DEFAULT_ENABLED_MODULES },
   track_stock: true,
   track_stock_configured: false,
+  onboarding_completed: true,
+  is_pin_configured: false,
   owner_name: 'Mohamed (Principal Admin)',
   owner_email: 'admin@mcodes.tech',
   owner_phone: '+91-9876543210',
@@ -161,7 +165,8 @@ interface TenantConfigContextType {
   startSupportSession: (session: ActiveSupportSession, storeOverride?: TenantStore) => Promise<void>;
   endSupportSession: (options?: { redirectTo?: string | null }) => Promise<void>;
   updateStoreDetails: (updates: Partial<TenantStore>) => Promise<boolean>;
-  refreshTenantConfig: () => Promise<void>;
+  applyStoreSnapshot: (storeRow: any, settingsRow?: any) => void;
+  refreshTenantConfig: () => Promise<TenantStore | null>;
 }
 
 const TenantConfigContext = createContext<TenantConfigContextType | null>(null);
@@ -290,6 +295,11 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
       enabled_modules: modules,
       track_stock: row.track_stock ?? true,
       track_stock_configured: row.track_stock_configured ?? false,
+      onboarding_completed:
+        typeof row.onboarding_completed === 'boolean'
+          ? row.onboarding_completed
+          : (row.license_status || 'ACTIVE').toUpperCase() !== 'PENDING_ONBOARDING',
+      is_pin_configured: Boolean(row.is_pin_configured),
       owner_name: row.owner_name || 'Admin',
       owner_email: row.owner_email || undefined,
       owner_phone: row.owner_phone || undefined,
@@ -314,21 +324,22 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
     }
   }, []);
 
-  const refreshTenantConfig = useCallback(async () => {
+  const refreshTenantConfig = useCallback(async (): Promise<TenantStore | null> => {
     if (!isSupabaseConfigured() || !supabase) {
       setIsLoading(false);
-      return;
+      return activeStore;
     }
     if (!isAuthInitialized) {
-      return;
+      return null;
     }
     if (!user?.id) {
       setStoresList([]);
       setEntitlementOverrides([]);
       setIsLoading(false);
-      return;
+      return null;
     }
 
+    let resolvedStore: TenantStore | null = null;
     try {
       // Read live active support session from sessionStorage so endSupportSession/startSupportSession take effect immediately
       let liveSupportStoreId: string | null = null;
@@ -376,8 +387,6 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
             : [supportStore, ...ownedStores];
         }
 
-        setStoresList(scopedList);
-
         let selected: TenantStore | undefined = supportStore;
         if (!selected && scopedList.length > 0) {
           const storedStoreId =
@@ -386,12 +395,45 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         }
 
         if (selected) {
+          try {
+            const { data: settingsRow } = await supabase
+              .from('store_settings')
+              .select('track_stock, track_stock_configured, onboarding_completed, is_pin_configured')
+              .eq('store_id', selected.id)
+              .maybeSingle();
+            if (settingsRow) {
+              selected = {
+                ...selected,
+                track_stock:
+                  typeof settingsRow.track_stock === 'boolean'
+                    ? settingsRow.track_stock
+                    : selected.track_stock,
+                track_stock_configured: Boolean(
+                  settingsRow.track_stock_configured ?? selected.track_stock_configured
+                ),
+                onboarding_completed:
+                  typeof settingsRow.onboarding_completed === 'boolean'
+                    ? settingsRow.onboarding_completed || selected.onboarding_completed
+                    : selected.onboarding_completed,
+                is_pin_configured: Boolean(
+                  settingsRow.is_pin_configured ?? selected.is_pin_configured
+                ),
+              };
+            }
+          } catch {
+            // store_settings merge is best-effort
+          }
+
+          scopedList = scopedList.map((s) => (s.id === selected!.id ? selected! : s));
+          resolvedStore = selected;
+          setStoresList(scopedList);
           setActiveStore(selected);
           if (typeof window !== 'undefined') {
             localStorage.setItem('mas_active_store_id', selected.id);
           }
           await fetchEntitlementOverrides(selected.id);
         } else {
+          setStoresList(scopedList);
           setEntitlementOverrides([]);
         }
       } else {
@@ -403,6 +445,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
     } finally {
       setIsLoading(false);
     }
+    return resolvedStore;
   }, [isAuthInitialized, user?.id, isSuperAdmin, fetchEntitlementOverrides]);
 
   useEffect(() => {
@@ -591,6 +634,37 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
     }
   };
 
+  const applyStoreSnapshot = useCallback((storeRow: any, settingsRow?: any) => {
+    if (!storeRow?.id) return;
+    let mapped = mapDbStoreToTenantStore(storeRow);
+    if (settingsRow) {
+      mapped = {
+        ...mapped,
+        track_stock:
+          typeof settingsRow.track_stock === 'boolean'
+            ? settingsRow.track_stock
+            : mapped.track_stock,
+        track_stock_configured: Boolean(
+          settingsRow.track_stock_configured ?? mapped.track_stock_configured
+        ),
+        onboarding_completed:
+          typeof settingsRow.onboarding_completed === 'boolean'
+            ? settingsRow.onboarding_completed || mapped.onboarding_completed
+            : mapped.onboarding_completed,
+        is_pin_configured: Boolean(settingsRow.is_pin_configured ?? mapped.is_pin_configured),
+      };
+    }
+    setActiveStore(mapped);
+    setStoresList((prev) =>
+      prev.some((s) => s.id === mapped.id)
+        ? prev.map((s) => (s.id === mapped.id ? mapped : s))
+        : [...prev, mapped]
+    );
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('mas_active_store_id', mapped.id);
+    }
+  }, []);
+
   const isStockTrackingEnabled = Boolean((activeStore?.track_stock ?? true) && hasFeature('inventory'));
 
   return (
@@ -614,6 +688,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         startSupportSession,
         endSupportSession,
         updateStoreDetails,
+        applyStoreSnapshot,
         refreshTenantConfig,
       }}
     >

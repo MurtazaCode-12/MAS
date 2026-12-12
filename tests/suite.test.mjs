@@ -2325,4 +2325,43 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     );
     assert.equal(staffCtx.includes('!isAuthInitialized || isTenantLoading || !user?.id'), true);
   });
+
+  test('45. Atomic Onboarding Completion (Migration 1018), Guarded Transition & Zero Wizard Reset', () => {
+    const mig1018 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1018_atomic_onboarding_completion.sql'),
+      'utf8'
+    );
+    assert.equal(mig1018.includes('CREATE OR REPLACE FUNCTION public.complete_onboarding_atomic'), true);
+    assert.equal(mig1018.includes('ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE'), true);
+    assert.equal(mig1018.includes('profiles_insert_self'), true);
+    assert.equal(mig1018.includes("mas.internal_onboarding_transition"), true);
+    assert.equal(mig1018.includes("OLD.license_status = 'PENDING_ONBOARDING'"), true);
+    assert.equal(mig1018.includes("NEW.license_status = 'ACTIVE'"), true);
+    assert.equal(mig1018.includes("LICENSE_LOCKED"), true);
+    assert.equal(mig1018.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    const onbSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'onboarding', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(onbSrc.includes("supabase.rpc('complete_onboarding_atomic'"), true);
+    assert.equal(onbSrc.includes('if (cleanPassword)'), true);
+    assert.equal(onbSrc.includes('applyStoreSnapshot'), true);
+    assert.equal(onbSrc.includes('refreshProfile({ silent: true })'), true);
+    assert.equal(onbSrc.includes('refreshTenantConfig()'), true);
+
+    const authCtx = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'context', 'AuthContext.tsx'),
+      'utf8'
+    );
+    assert.equal(authCtx.includes("event === 'USER_UPDATED'"), true);
+    assert.equal(authCtx.includes('onboarding_completed'), true);
+
+    const guardSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'auth', 'AuthGuard.tsx'),
+      'utf8'
+    );
+    assert.equal(guardSrc.includes('is_pin_configured'), false, 'Optional Approval PIN must not gate onboarding completion');
+    assert.equal(guardSrc.includes('activeStore.onboarding_completed === false'), true);
+  });
 });
