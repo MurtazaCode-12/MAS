@@ -1,0 +1,55 @@
+{
+  "name": "mas-accounting",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MAS (Mcodes Accounting Software) - High Performance Retail & Wholesale Accounting System",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "build:tauri": "cross-env TAURI_BUILD=true next build",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "cross-env TAURI_BUILD=true next build && tauri build",
+    "postinstall": "node scripts/patch-next-export.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "next lint",
+    "test": "node --test tests/suite.test.mjs",
+    "db:push": "node scripts/db-push.mjs",
+    "start": "next start",
+    "tauri": "tauri"
+  },
+  "engines": {
+    "node": ">=20 <27"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.6",
+    "@tanstack/react-query": "^5.108.6",
+    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "decimal.js": "^10.4.3",
+    "idb": "^8.0.0",
+    "lucide-react": "^0.453.0",
+    "next": "14.2.35",
+    "pdf-parse": "^2.4.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-hotkeys-hook": "^4.6.1",
+    "xlsx": "^0.18.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@types/node": "^20.17.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "autoprefixer": "^10.4.20",
+    "cross-env": "^10.1.0",
+    "eslint": "^8.57.1",
+    "eslint-config-next": "14.2.35",
+    "pg": "^8.23.1",
+    "postcss": "^8.4.47",
+    "tailwindcss": "^3.4.14",
+    "typescript": "^5.6.3"
+  }
+}

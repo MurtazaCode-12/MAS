@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MAS",
+  "version": "1.0.0",
+  "identifier": "com.mcodes.mas",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:3000",
+    "beforeBuildCommand": "npm run build:tauri",
+    "frontendDist": "../out"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "MAS (Mcodes Accounting Software)",
+        "width": 1366,
+        "height": 768,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "fullscreen": false,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: http:; img-src 'self' data: https:; font-src 'self' data:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis"],
+    "publisher": "Mcodes",
+    "category": "Business",
+    "shortDescription": "High speed retail & wholesale accounting",
+    "longDescription": "MAS is an ultra-fast, robust, and highly scalable hybrid accounting software designed for retail and wholesale environments with silent thermal printing and double-entry ledger."
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/MurtazaCode-12/mas-releases/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

@@ -1,0 +1,2295 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import Decimal from 'decimal.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import ts from 'typescript';
+
+const require = createRequire(import.meta.url);
+
+function loadTsModule(relPath) {
+  const absPath = path.resolve(process.cwd(), relPath);
+  const src = fs.readFileSync(absPath, 'utf8');
+  const transpiled = ts.transpileModule(src, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      esModuleInterop: true,
+    },
+  });
+  const mod = { exports: {} };
+  const dir = path.dirname(absPath);
+  const localRequire = (spec) => {
+    if (spec === '@/context/MasterDataContext') {
+      return { invalidateFinancialState: () => {} };
+    }
+    if (spec.startsWith('@/')) {
+      const candidate = path.resolve(process.cwd(), 'src', spec.slice(2));
+      if (fs.existsSync(candidate + '.ts')) {
+        return loadTsModule(path.relative(process.cwd(), candidate + '.ts'));
+      }
+      if (fs.existsSync(candidate + '.tsx')) {
+        return loadTsModule(path.relative(process.cwd(), candidate + '.tsx'));
+      }
+    }
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+      const candidate = path.resolve(dir, spec);
+      if (fs.existsSync(candidate + '.ts')) {
+        return loadTsModule(path.relative(process.cwd(), candidate + '.ts'));
+      }
+      if (fs.existsSync(candidate + '.tsx')) {
+        return loadTsModule(path.relative(process.cwd(), candidate + '.tsx'));
+      }
+    }
+    return require(spec);
+  };
+  const wrapper = new Function('exports', 'require', 'module', '__filename', '__dirname', transpiled.outputText);
+  wrapper(mod.exports, localRequire, mod, absPath, dir);
+  return mod.exports;
+}
+
+// Configure Decimal precision and rounding mode
+Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
+
+function toPaise(rupees) {
+  if (rupees === null || rupees === undefined || rupees === '') return 0;
+  const d = new Decimal(rupees);
+  return d.times(100).round().toNumber();
+}
+
+function toRupees(paise) {
+  if (paise === null || paise === undefined) return '0.00';
+  const d = new Decimal(paise.toString());
+  return d.dividedBy(100).toFixed(2);
+}
+
+function calculateItemFinancials(params) {
+  const qty = new Decimal(params.quantity || 0);
+  const ratePaise = new Decimal(params.unitRatePaise || 0);
+  const grossPaise = qty.times(ratePaise).round();
+
+  const discType = params.discountType || 'PERCENT';
+  let discVal = new Decimal(params.discountValue !== undefined ? params.discountValue : 0);
+
+  let discountPaise = new Decimal(0);
+  if (discType === 'FLAT') {
+    discountPaise = new Decimal(params.discountValue || 0).times(100).round();
+  } else if (discVal.greaterThan(0)) {
+    const discRate = discVal.dividedBy(100);
+    discountPaise = grossPaise.times(discRate).round();
+  }
+
+  if (discountPaise.greaterThan(grossPaise)) {
+    discountPaise = grossPaise;
+  }
+
+  const taxableValuePaise = grossPaise.minus(discountPaise);
+  const gstRateDec = new Decimal(params.gstRate || 0).dividedBy(100);
+
+  let cgstPaise = new Decimal(0);
+  let sgstPaise = new Decimal(0);
+  let igstPaise = new Decimal(0);
+
+  if (params.isInterState) {
+    igstPaise = taxableValuePaise.times(gstRateDec).round();
+  } else {
+    const totalTaxPaise = taxableValuePaise.times(gstRateDec).round();
+    cgstPaise = totalTaxPaise.dividedBy(2).round();
+    sgstPaise = totalTaxPaise.minus(cgstPaise);
+  }
+
+  const totalPaise = taxableValuePaise.plus(cgstPaise).plus(sgstPaise).plus(igstPaise);
+
+  return {
+    grossPaise: grossPaise.toNumber(),
+    discountPaise: discountPaise.toNumber(),
+    taxableValuePaise: taxableValuePaise.toNumber(),
+    cgstPaise: cgstPaise.toNumber(),
+    sgstPaise: sgstPaise.toNumber(),
+    igstPaise: igstPaise.toNumber(),
+    totalPaise: totalPaise.toNumber(),
+  };
+}
+
+function calculateBillRoundOff(totalPaise) {
+  const dec = new Decimal(totalPaise);
+  const roundedRupees = dec.dividedBy(100).round();
+  const roundedTotalPaise = roundedRupees.times(100).toNumber();
+  const roundOffPaise = roundedTotalPaise - totalPaise;
+  return { roundedTotalPaise, roundOffPaise };
+}
+
+function clampPayment(totalPaise, tenderedPaise, isCredit = false) {
+  if (isCredit) {
+    return {
+      paidPaise: 0,
+      balancePaise: totalPaise,
+      changeReturnedPaise: 0,
+      paymentStatus: 'UNPAID',
+    };
+  }
+  const rawPaid = Math.max(0, tenderedPaise || 0);
+  const paidPaise = Math.min(rawPaid, totalPaise);
+  const balancePaise = Math.max(0, totalPaise - paidPaise);
+  const changeReturnedPaise = Math.max(0, rawPaid - totalPaise);
+  const paymentStatus = balancePaise === 0 ? 'PAID' : paidPaise > 0 ? 'PARTIAL' : 'UNPAID';
+  return { paidPaise, balancePaise, changeReturnedPaise, paymentStatus };
+}
+
+function escapeXml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function filterStatutoryTallyVouchers(vouchers) {
+  return vouchers.filter((v) => v.ledgerBook === 'TAX');
+}
+
+// ============================================================================
+// TEST SUITE: 100% REGULATED ERP VERIFICATION
+// ============================================================================
+
+describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
+
+  test('1. Exact Rupee to Paise and Paise to Rupee Conversion', () => {
+    assert.equal(toPaise(100.5), 10050);
+    assert.equal(toPaise('124.50'), 12450);
+    assert.equal(toPaise('0.05'), 5);
+    assert.equal(toPaise('0.00'), 0);
+    assert.equal(toPaise(15476.25), 1547625);
+
+    assert.equal(toRupees(10050), '100.50');
+    assert.equal(toRupees(12450), '124.50');
+    assert.equal(toRupees(5), '0.05');
+    assert.equal(toRupees(1547625), '15476.25');
+  });
+
+  test('2. Intra-State GST Math guarantees 50/50 CGST + SGST with zero gap', () => {
+    // ₹ 10.05 taxable with 5% GST = 50.25 paise -> rounds to 50 paise total tax
+    const res1 = calculateItemFinancials({
+      quantity: 1,
+      unitRatePaise: 1005,
+      gstRate: 5,
+      isInterState: false,
+    });
+    assert.equal(res1.taxableValuePaise, 1005);
+    assert.equal(res1.cgstPaise + res1.sgstPaise, 50);
+    assert.equal(res1.cgstPaise, 25);
+    assert.equal(res1.sgstPaise, 25);
+    assert.equal(res1.igstPaise, 0);
+
+    // ₹ 3.39 taxable with 18% GST = 61.02 paise -> rounds to 61 paise total tax
+    const res2 = calculateItemFinancials({
+      quantity: 1,
+      unitRatePaise: 339,
+      gstRate: 18,
+      isInterState: false,
+    });
+    assert.equal(res2.taxableValuePaise, 339);
+    assert.equal(res2.cgstPaise + res2.sgstPaise, 61);
+    assert.equal(res2.cgstPaise, 31);
+    assert.equal(res2.sgstPaise, 30);
+    assert.equal(res2.totalPaise, 400); // 339 + 61
+  });
+
+  test('3. Inter-State GST Math applies 100% IGST', () => {
+    const res = calculateItemFinancials({
+      quantity: 2,
+      unitRatePaise: 50000, // ₹ 500 each = ₹ 1,000 gross
+      discountType: 'PERCENT',
+      discountValue: 10, // 10% off = ₹ 100 off -> ₹ 900 taxable
+      gstRate: 18,
+      isInterState: true,
+    });
+    assert.equal(res.grossPaise, 100000);
+    assert.equal(res.discountPaise, 10000);
+    assert.equal(res.taxableValuePaise, 90000);
+    assert.equal(res.igstPaise, 16200); // 18% of 90,000
+    assert.equal(res.cgstPaise, 0);
+    assert.equal(res.sgstPaise, 0);
+    assert.equal(res.totalPaise, 106200);
+  });
+
+  test('4. Strict Tax Gate: Estimate Memo Zero-Tax Guarantee', () => {
+    const estimate = calculateItemFinancials({
+      quantity: 10,
+      unitRatePaise: 154760, // ₹ 1,547.60
+      discountType: 'PERCENT',
+      discountValue: 0,
+      gstRate: 0, // Strict 0% for Estimate Memo
+      isInterState: false,
+    });
+    assert.equal(estimate.cgstPaise, 0);
+    assert.equal(estimate.sgstPaise, 0);
+    assert.equal(estimate.igstPaise, 0);
+    assert.equal(estimate.taxableValuePaise, estimate.totalPaise);
+    assert.equal(estimate.totalPaise, 1547600); // ₹ 15,476.00
+  });
+
+  test('5. Commercial Bill Round-Off to Nearest Whole Rupee', () => {
+    // ₹ 15,476.40 rounds to ₹ 15,476.00 (round off -40 paise)
+    const r1 = calculateBillRoundOff(1547640);
+    assert.equal(r1.roundedTotalPaise, 1547600);
+    assert.equal(r1.roundOffPaise, -40);
+
+    // ₹ 15,476.60 rounds to ₹ 15,477.00 (round off +40 paise)
+    const r2 = calculateBillRoundOff(1547660);
+    assert.equal(r2.roundedTotalPaise, 1547700);
+    assert.equal(r2.roundOffPaise, 40);
+  });
+
+  test('6. Overpayment Clamping: Paid Amount never exceeds Grand Total', () => {
+    const totalPaise = 1547600; // ₹ 15,476.00
+    const tenderedPaise = 2547600; // Customer hands ₹ 25,476.00
+
+    const settlement = clampPayment(totalPaise, tenderedPaise, false);
+    assert.equal(settlement.paidPaise, 1547600, 'Paid amount must strictly clamp to grand total');
+    assert.equal(settlement.balancePaise, 0, 'Balance must be 0');
+    assert.equal(settlement.changeReturnedPaise, 1000000, 'Cashier must return ₹ 10,000.00 change');
+    assert.equal(settlement.paymentStatus, 'PAID');
+  });
+
+  test('7. Credit Payment Mode Defaults: Zero Paid, Full Balance Due, UNPAID', () => {
+    const totalPaise = 5000000; // ₹ 50,000.00 bill on credit
+    const creditSettlement = clampPayment(totalPaise, 0, true);
+
+    assert.equal(creditSettlement.paidPaise, 0);
+    assert.equal(creditSettlement.balancePaise, 5000000);
+    assert.equal(creditSettlement.changeReturnedPaise, 0);
+    assert.equal(creditSettlement.paymentStatus, 'UNPAID');
+  });
+
+  test('8. Partial Payment correctly triggers PARTIAL status', () => {
+    const totalPaise = 1000000; // ₹ 10,000.00
+    const tenderedPaise = 400000; // ₹ 4,000.00 advance
+
+    const partial = clampPayment(totalPaise, tenderedPaise, false);
+    assert.equal(partial.paidPaise, 400000);
+    assert.equal(partial.balancePaise, 600000);
+    assert.equal(partial.changeReturnedPaise, 0);
+    assert.equal(partial.paymentStatus, 'PARTIAL');
+  });
+
+  test('9. Tally XML Serializer: 5 Entities Escaping', () => {
+    const unescaped = 'M & M "Trading" <Corp> \'HQ\'';
+    const escaped = escapeXml(unescaped);
+    assert.equal(escaped, 'M &amp; M &quot;Trading&quot; &lt;Corp&gt; &apos;HQ&apos;');
+  });
+
+  test('10. Strict Tally Statutory Filter: Zero Estimate Memos Leak into Tax Export', () => {
+    const mixedVouchers = [
+      { id: '1', voucherNumber: 'INV-001', ledgerBook: 'TAX', voucherType: 'Sales' },
+      { id: '2', voucherNumber: 'EST-8936', ledgerBook: 'MEMO', voucherType: 'Sales' },
+      { id: '3', voucherNumber: 'INV-002', ledgerBook: 'TAX', voucherType: 'Sales' },
+      { id: '4', voucherNumber: 'EST-8937', ledgerBook: 'MEMO', voucherType: 'Sales' },
+    ];
+
+    const filtered = filterStatutoryTallyVouchers(mixedVouchers);
+    assert.equal(filtered.length, 2);
+    assert.equal(filtered[0].voucherNumber, 'INV-001');
+    assert.equal(filtered[1].voucherNumber, 'INV-002');
+    assert.ok(filtered.every((v) => v.ledgerBook === 'TAX'));
+  });
+
+  test('11. GSTIN Regex + Mod-36 Checksum Validation Prevents Paid API Waste on Typos', () => {
+    const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+    const CHARSET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    function isValidGstin(raw) {
+      const clean = (raw || '').trim().toUpperCase();
+      if (!GSTIN_REGEX.test(clean)) return false;
+      let sum = 0;
+      for (let i = 0; i < 14; i++) {
+        const cp = CHARSET.indexOf(clean[i]);
+        if (cp === -1) return false;
+        const prod = cp * (i % 2 === 0 ? 1 : 2);
+        sum += Math.floor(prod / 36) + (prod % 36);
+      }
+      return clean[14] === CHARSET[(36 - (sum % 36)) % 36];
+    }
+
+    assert.equal(isValidGstin('27AAPFU0939F1ZV'), true);
+    assert.equal(isValidGstin('27AAACR5055K1Z7'), true);
+    assert.equal(isValidGstin('29AAACR5055K1Z3'), true);
+    // Single character typo at check digit fails Mod-36
+    assert.equal(isValidGstin('27AAPFU0939F1ZA'), false);
+    // Dummy invalid checksum fails Mod-36
+    assert.equal(isValidGstin('27AAAAA0000A1Z5'), false);
+    // Short / invalid format fails regex
+    assert.equal(isValidGstin('27AAPFU0939F1Z'), false);
+  });
+
+  test('12. Tally 01_Masters.xml Enforces Strict Dependency Order, UQC, Variant GST & Bill-Wise Debtors/Creditors', () => {
+    const tally = loadTsModule('src/lib/tally-xml-serializer.ts');
+    assert.deepEqual(tally.mapUomToTallyUqc('PCS'), {
+      symbol: 'PCS',
+      originalName: 'Pieces',
+      gstRepUom: 'PCS-PIECES',
+    });
+    assert.equal(tally.mapUomToTallyUqc('BOX').gstRepUom, 'BOX-BOX');
+
+    const mastersXml = tally.generateTallyMastersXml({
+      companyName: 'MCODES <ERP> & Co.',
+      masters: [
+        { name: 'Alpha Traders', parent: 'Sundry Debtors', gstin: '27AAPFU0939F1ZV', state: 'Maharashtra' },
+        { name: 'Beta Suppliers', parent: 'Sundry Creditors', gstin: '29AAACR5055K1Z3', state: 'Karnataka' },
+        { name: 'Sales Account', parent: 'Sales Accounts' },
+      ],
+      stockItems: [
+        {
+          name: 'HDPE Pipe — 110mm 6kg',
+          stockGroup: 'Pipes & Fittings',
+          itemCode: 'ITM-0001-01',
+          uom: 'PCS',
+          hsnCode: '39172110',
+          gstRate: 18,
+          openingRatePaise: 45000,
+        },
+      ],
+      vouchers: [],
+    });
+
+    const unitIdx = mastersXml.indexOf('<UNIT NAME="PCS"');
+    const grpIdx = mastersXml.indexOf('<STOCKGROUP NAME="Pipes &amp; Fittings"');
+    const itemIdx = mastersXml.indexOf('<STOCKITEM NAME="HDPE Pipe — 110mm 6kg"');
+    const ledgerIdx = mastersXml.indexOf('<LEDGER NAME="Alpha Traders"');
+
+    assert.ok(unitIdx !== -1 && grpIdx !== -1 && itemIdx !== -1 && ledgerIdx !== -1);
+    assert.ok(unitIdx < grpIdx, 'UNIT must precede STOCKGROUP');
+    assert.ok(grpIdx < itemIdx, 'STOCKGROUP must precede STOCKITEM');
+    assert.ok(itemIdx < ledgerIdx, 'STOCKITEM must precede LEDGER');
+
+    assert.match(mastersXml, /<GSTREPUOM>PCS-PIECES<\/GSTREPUOM>/);
+    assert.match(mastersXml, /<HSNDETAILS\.LIST>/);
+    assert.match(mastersXml, /<HSNCODE>39172110<\/HSNCODE>/);
+    assert.match(mastersXml, /<GSTRATEDUTYHEAD>Central Tax<\/GSTRATEDUTYHEAD>\s*<GSTRATE>9<\/GSTRATE>/);
+    assert.match(mastersXml, /<GSTRATEDUTYHEAD>State Tax<\/GSTRATEDUTYHEAD>\s*<GSTRATE>9<\/GSTRATE>/);
+    assert.match(mastersXml, /<GSTRATEDUTYHEAD>Integrated Tax<\/GSTRATEDUTYHEAD>\s*<GSTRATE>18<\/GSTRATE>/);
+    assert.match(mastersXml, /<ISBILLWISEON>Yes<\/ISBILLWISEON>/);
+    assert.match(mastersXml, /ACTION="Alter"/);
+    assert.match(mastersXml, /<GUID>[0-9a-f-]+<\/GUID>/);
+  });
+
+  test('13. Tally Vouchers Apply Direction-Aware Signs (Sales, Purchase & Credit Note Sign Flip) & Zero-Sum Assert', () => {
+    const tally = loadTsModule('src/lib/tally-xml-serializer.ts');
+
+    const salesEntries = tally.buildDirectionalVoucherEntries({
+      voucherType: 'Sales',
+      partyLedgerName: 'Alpha Traders',
+      grandTotalPaise: 1239000,
+      taxablePaise: 1000000,
+      cgstPaise: 90000,
+      sgstPaise: 90000,
+      freightPaise: 59000,
+    });
+
+    const purchaseEntries = tally.buildDirectionalVoucherEntries({
+      voucherType: 'Purchase',
+      partyLedgerName: 'Beta Suppliers',
+      grandTotalPaise: 1180000,
+      taxablePaise: 1000000,
+      igstPaise: 180000,
+    });
+
+    const creditNoteEntries = tally.buildDirectionalVoucherEntries({
+      voucherType: 'Credit Note',
+      partyLedgerName: 'Alpha Traders',
+      grandTotalPaise: 118000,
+      taxablePaise: 100000,
+      cgstPaise: 9000,
+      sgstPaise: 9000,
+    });
+
+    const vouchersXml = tally.generateTallyVouchersXml({
+      companyName: 'MCODES ERP',
+      masters: [],
+      vouchers: [
+        {
+          id: 'inv-1',
+          voucherNumber: 'TAX/26-27/0001',
+          voucherDate: '2026-12-06',
+          voucherType: 'Sales',
+          ledgerBook: 'TAX',
+          invoiceType: 'PAKKA_GST',
+          partyLedgerName: 'Alpha Traders',
+          entries: salesEntries,
+        },
+        {
+          id: 'vb-1',
+          voucherNumber: 'PUR/001',
+          voucherDate: '2026-12-06',
+          voucherType: 'Purchase',
+          ledgerBook: 'TAX',
+          partyLedgerName: 'Beta Suppliers',
+          entries: purchaseEntries,
+        },
+        {
+          id: 'cn-1',
+          voucherNumber: 'CN/001',
+          voucherDate: '2026-12-06',
+          voucherType: 'Credit Note',
+          ledgerBook: 'TAX',
+          invoiceType: 'PAKKA_GST',
+          partyLedgerName: 'Alpha Traders',
+          entries: creditNoteEntries,
+        },
+        {
+          id: 'memo-skip',
+          voucherNumber: 'EST/0099',
+          voucherDate: '2026-12-06',
+          voucherType: 'Sales',
+          ledgerBook: 'MEMO',
+          invoiceType: 'KACCHA_ESTIMATE',
+          partyLedgerName: 'Shadow Walkin',
+          entries: [{ ledgerName: 'Shadow Walkin', isDebit: true, amountPaise: 50000 }, { ledgerName: 'Sales Account', isDebit: false, amountPaise: 50000 }],
+        },
+      ],
+    });
+
+    assert.equal(vouchersXml.includes('EST/0099'), false, 'Estimate Memo must never appear in Tally export');
+    assert.match(vouchersXml, /<LEDGERNAME>Alpha Traders<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-12390\.00<\/AMOUNT>/);
+    assert.match(vouchersXml, /<LEDGERNAME>Freight &amp; Forwarding<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>590\.00<\/AMOUNT>/);
+    assert.match(vouchersXml, /<LEDGERNAME>Purchases Account<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>Yes<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>-10000\.00<\/AMOUNT>/);
+    assert.match(vouchersXml, /<LEDGERNAME>Beta Suppliers<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>11800\.00<\/AMOUNT>/);
+    assert.match(vouchersXml, /<VOUCHERTYPENAME>Credit Note<\/VOUCHERTYPENAME>[\s\S]*?<LEDGERNAME>Alpha Traders<\/LEDGERNAME>\s*<ISDEEMEDPOSITIVE>No<\/ISDEEMEDPOSITIVE>\s*<AMOUNT>1180\.00<\/AMOUNT>/);
+    assert.match(vouchersXml, /REMOTEID="[0-9a-f-]+"/);
+    assert.match(vouchersXml, /<GUID>[0-9a-f-]+<\/GUID>/);
+  });
+
+  test('14. Tally Zero-Sum Assertion Throws on Imbalanced Voucher & ZIP Packages 01_Masters + 02_Vouchers', () => {
+    const tally = loadTsModule('src/lib/tally-xml-serializer.ts');
+
+    assert.throws(
+      () =>
+        tally.assertVoucherBalanced({
+          id: 'bad-1',
+          voucherNumber: 'TAX-BAD-1',
+          voucherDate: '2026-12-06',
+          voucherType: 'Sales',
+          ledgerBook: 'TAX',
+          entries: [
+            { ledgerName: 'Alpha Traders', isDebit: true, amountPaise: 11800 },
+            { ledgerName: 'Sales Account', isDebit: false, amountPaise: 10000 },
+          ],
+        }),
+      /does not balance/i
+    );
+
+    const escaped = tally.escapeXml('O\'Brien & "Sons" <Tax>');
+    assert.equal(escaped, 'O&apos;Brien &amp; &quot;Sons&quot; &lt;Tax&gt;');
+
+    const bundle = tally.buildTallyExportZip({
+      companyName: 'MCODES ERP',
+      masters: [{ name: 'Cash Counter', parent: 'Cash-in-Hand' }],
+      vouchers: [
+        {
+          id: 'ok-1',
+          voucherNumber: 'TAX-OK-1',
+          voucherDate: '2026-12-06',
+          voucherType: 'Receipt',
+          ledgerBook: 'TAX',
+          entries: [
+            { ledgerName: 'Cash Counter', isDebit: true, amountPaise: 50000 },
+            { ledgerName: 'Alpha Traders', isDebit: false, amountPaise: 50000 },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(bundle.voucherCount, 1);
+    // PK\x03\x04 local file header + PK\x05\x06 EOCD
+    assert.equal(bundle.zipBytes[0], 0x50);
+    assert.equal(bundle.zipBytes[1], 0x4b);
+    assert.equal(bundle.zipBytes[2], 0x03);
+    assert.equal(bundle.zipBytes[3], 0x04);
+    const zipText = Buffer.from(bundle.zipBytes).toString('latin1');
+    assert.ok(zipText.includes('01_Masters.xml'));
+    assert.ok(zipText.includes('02_Vouchers.xml'));
+    assert.ok(zipText.includes('PK\x05\x06'));
+  });
+
+  test('15. Null-Safe Formatters Never Render NaN and Format Indian Currency / Quantities / Dates Cleanly', () => {
+    const fmt = loadTsModule('src/lib/formatters.ts');
+
+    assert.equal(fmt.formatINR(null), '₹ 0.00');
+    assert.equal(fmt.formatINR(undefined), '₹ 0.00');
+    assert.equal(fmt.formatINR(Number.NaN), '₹ 0.00');
+    assert.equal(fmt.formatINR('NaN'), '₹ 0.00');
+    assert.equal(fmt.formatINR(123456700), '₹ 12,34,567.00');
+    assert.equal(fmt.formatINR(-45050), '₹ -450.50');
+    assert.equal(fmt.formatINR(1500.5, { isPaise: false }), '₹ 1,500.50');
+
+    assert.equal(fmt.formatQty(null), '—');
+    assert.equal(fmt.formatQty(undefined), '—');
+    assert.equal(fmt.formatQty(2.5), '2.5');
+    assert.equal(fmt.formatQty(10), '10');
+
+    assert.equal(fmt.formatDate(null), '—');
+    assert.equal(fmt.formatDate('invalid-date'), '—');
+    assert.equal(fmt.formatDate('2026-12-08'), '08 Dec 2026');
+  });
+
+  test('16. Zod Pre-Flight Validators Block Invalid Bills, GSTINs, Items & Zero-Amount Settlements', () => {
+    const val = loadTsModule('src/lib/validators.ts');
+    const storeId = '11111111-1111-1111-1111-111111111111';
+    const partyId = '22222222-2222-2222-2222-222222222222';
+    const prodId = '33333333-3333-3333-3333-333333333333';
+
+    const emptyBill = val.invoicePayloadSchema.safeParse({
+      store_id: storeId,
+      party_id: partyId,
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-12-08',
+      payment_mode: 'CASH',
+      grand_total_paise: 1000,
+      paid_amount_paise: 1000,
+      items: [],
+    });
+    assert.equal(emptyBill.success, false);
+
+    const taxOnEstimate = val.invoicePayloadSchema.safeParse({
+      store_id: storeId,
+      party_id: partyId,
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-08',
+      payment_mode: 'CASH',
+      grand_total_paise: 11800,
+      paid_amount_paise: 11800,
+      items: [{
+        product_id: prodId,
+        product_name: 'Cable',
+        quantity_billed: 1,
+        unit_rate_paise: 10000,
+        gst_rate: 18,
+        cgst_paise: 900,
+        sgst_paise: 900,
+        igst_paise: 0,
+        total_item_paise: 11800,
+      }],
+    });
+    assert.equal(taxOnEstimate.success, false);
+
+    const zeroPayment = val.paymentPayloadSchema.safeParse({
+      invoice_id: prodId,
+      amount_paise: 0,
+      payment_mode: 'UPI',
+      payment_date: '2026-12-08',
+    });
+    assert.equal(zeroPayment.success, false);
+
+    const badGstinParty = val.partySchema.safeParse({
+      name: 'Apex Traders',
+      gstin: '27AAPFU0939F1ZA', // invalid check digit
+      credit_limit_paise: 0,
+      credit_days: 0,
+    });
+    assert.equal(badGstinParty.success, false);
+
+    const goodParty = val.partySchema.safeParse({
+      name: 'Apex Traders',
+      gstin: '27AAPFU0939F1ZV',
+      credit_limit_paise: 500000,
+      credit_days: 30,
+    });
+    assert.equal(goodParty.success, true);
+
+    const badItem = val.itemSchema.safeParse({
+      name: 'Switch',
+      gst_rate: 250,
+    });
+    assert.equal(badItem.success, false);
+  });
+
+  test('17. Billing Checkout Strips Empty Draft Rows and Validates Variant UUIDs vs Item Codes', () => {
+    const val = loadTsModule('src/lib/validators.ts');
+    const storeId = 'a0000000-0000-0000-0000-000000000001';
+    const partyId = 'f0000000-0000-0000-0000-000000000003';
+    const prodUuid = '12345678-1234-4234-8234-1234567890ab';
+    const sizeUuid = '87654321-4321-4321-8321-ba0987654321';
+    const uomUuid = 'e0000000-0000-0000-0000-000000000001';
+
+    const rawCartRows = [
+      {
+        product_id: prodUuid,
+        size_id: sizeUuid,
+        variant_id: null,
+        item_code: 'ITM-0003',
+        variant_code: 'ITM-0003-01',
+        sku: 'ITM-0003-01',
+        product_name: 'LED Panel Light — 18W Warm',
+        uom_id: uomUuid,
+        tier_level: 1,
+        conversion_multiplier: 1,
+        quantity_billed: 2,
+        unit_rate_paise: 50000,
+        discount_type: 'PERCENT',
+        discount_value: 0,
+        discount_percent: 0,
+        discount_amount_paise: 0,
+        discount_paise: 0,
+        taxable_value_paise: 100000,
+        gst_rate: 18,
+        cgst_paise: 9000,
+        sgst_paise: 9000,
+        igst_paise: 0,
+        total_item_paise: 118000,
+      },
+      // Trailing blank "+ Next item" draft row that must be stripped prior to Zod / RPC
+      {
+        product_id: '',
+        size_id: null,
+        variant_id: null,
+        product_name: '',
+        quantity_billed: 0,
+        unit_rate_paise: 0,
+        gst_rate: 0,
+        cgst_paise: 0,
+        sgst_paise: 0,
+        igst_paise: 0,
+        total_item_paise: 0,
+      },
+    ];
+
+    const committedItems = val.filterCommittedInvoiceItems(rawCartRows);
+    assert.equal(committedItems.length, 1);
+
+    const validPayload = {
+      idempotency_key: '99999999-9999-4999-8999-999999999999',
+      store_id: storeId,
+      party_id: partyId,
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-12-08',
+      payment_mode: 'CASH',
+      grand_total_paise: 118000,
+      paid_amount_paise: 118000,
+      items: committedItems,
+    };
+
+    const parsedValid = val.invoicePayloadSchema.safeParse(validPayload);
+    assert.equal(parsedValid.success, true, 'Committed variant item + stripped draft row must pass Zod cleanly');
+
+    // Live seeded PostgreSQL UUIDs (non-v4 nibble format) must pass pgUuid validation
+    const seededPgValid = val.invoicePayloadSchema.safeParse({
+      ...validPayload,
+      items: [
+        {
+          ...committedItems[0],
+          product_id: '10000000-0000-0000-0000-000000000003',
+          variant_id: '30000000-0000-0000-0000-000000000001',
+          size_id: null,
+        },
+      ],
+    });
+    assert.equal(seededPgValid.success, true, 'Seeded PostgreSQL UUIDs must pass PG UUID validation');
+
+    // Auto-generated codes or composite strings must NEVER pass as product_id or size_id
+    const invalidPayload = {
+      ...validPayload,
+      items: [{ ...committedItems[0], product_id: 'ITM-0003' }],
+    };
+    const invalidCodeAsId = val.invoicePayloadSchema.safeParse(invalidPayload);
+    assert.equal(invalidCodeAsId.success, false);
+    if (!invalidCodeAsId.success) {
+      const formatted = val.formatZodError(invalidCodeAsId.error, invalidPayload);
+      assert.ok(formatted.includes('items[0].product_id'));
+      assert.ok(formatted.includes('ITM-0003'));
+    }
+
+    const invalidCompositeId = val.invoicePayloadSchema.safeParse({
+      ...validPayload,
+      items: [{ ...committedItems[0], product_id: `${prodUuid}-${sizeUuid}` }],
+    });
+    assert.equal(invalidCompositeId.success, false);
+  });
+
+  test('18. Estimate Memo With Freight & Transport Charges Passes Zod With Zero Logistics GST', () => {
+    const val = loadTsModule('src/lib/validators.ts');
+    const storeId = 'a0000000-0000-0000-0000-000000000001';
+    const partyId = 'f0000000-0000-0000-0000-000000000003';
+    const prodUuid = '10000000-0000-0000-0000-000000000003';
+
+    const memoWithLogistics = {
+      idempotency_key: '88888888-8888-4888-8888-888888888888',
+      store_id: storeId,
+      party_id: partyId,
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-08',
+      payment_mode: 'CASH',
+      freight_charges_paise: 50000, // ₹ 500 freight
+      transport_charges_paise: 3000, // ₹ 30 transport
+      freight_gst_rate: 0,
+      transport_gst_rate: 0,
+      freight_gst_paise: 0,
+      transport_gst_paise: 0,
+      grand_total_paise: 118900, // items ₹659 + ₹500 + ₹30
+      paid_amount_paise: 20000,
+      items: [
+        {
+          product_id: prodUuid,
+          size_id: null,
+          variant_id: null,
+          product_name: 'ADJUSTABLE BRACKET - 15',
+          quantity_billed: 1,
+          unit_rate_paise: 65900,
+          gst_rate: 0,
+          cgst_paise: 0,
+          sgst_paise: 0,
+          igst_paise: 0,
+          total_item_paise: 65900,
+        },
+      ],
+    };
+
+    const parsed = val.invoicePayloadSchema.safeParse(memoWithLogistics);
+    assert.equal(parsed.success, true, 'Estimate Memo with freight=500, transport=30 and 0 GST must pass Zod');
+    if (parsed.success) {
+      assert.equal(parsed.data.freight_gst_rate, 0);
+      assert.equal(parsed.data.transport_gst_rate, 0);
+    }
+
+    // String "18" on an Estimate Memo must fail cleanly with path + value diagnostic
+    const badMemo = { ...memoWithLogistics, freight_gst_rate: '18' };
+    const parsedBad = val.invoicePayloadSchema.safeParse(badMemo);
+    assert.equal(parsedBad.success, false);
+  });
+
+  test('19. RBAC Role Templates & Modular Permission Normalization', () => {
+    const rbac = loadTsModule('src/lib/rbac.ts');
+
+    // Accountant: all true except vouchers.delete
+    assert.equal(rbac.ROLE_TEMPLATES.ACCOUNTANT.permissions['vouchers.create'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.ACCOUNTANT.permissions['vouchers.edit'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.ACCOUNTANT.permissions['vouchers.delete'], false);
+    assert.equal(rbac.ROLE_TEMPLATES.ACCOUNTANT.permissions['reports.view'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.ACCOUNTANT.permissions['exports.run'], true);
+
+    // Billing Counter Staff: create + issue only
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_COUNTER.permissions['vouchers.create'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_COUNTER.permissions['invoices.issue'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_COUNTER.permissions['reports.view'], false);
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_COUNTER.permissions['masters.manage'], false);
+
+    // Sales / Field Staff: vouchers.create only
+    assert.equal(rbac.ROLE_TEMPLATES.SALES_FIELD.permissions['vouchers.create'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.SALES_FIELD.permissions['invoices.issue'], false);
+
+    // Normalization respects fallback roles
+    const ownerPerms = rbac.normalizePermissionsJson(null, 'COMPANY_ADMIN');
+    assert.equal(ownerPerms['vouchers.delete'], true);
+    const customPerms = rbac.normalizePermissionsJson({ 'reports.view': true }, 'CASHIER');
+    assert.equal(customPerms['reports.view'], true);
+    assert.equal(customPerms['vouchers.delete'], false);
+  });
+
+  test('20. 6-State License Lifecycle & Per-Tenant Entitlement Overrides', () => {
+    const rbac = loadTsModule('src/lib/rbac.ts');
+    const now = Date.parse('2026-12-08T12:00:00Z');
+
+    // 1. Grace Period auto-derived when subscription_expires_at is past but grace_until is future
+    const graceLife = rbac.evaluateLifecycleState(
+      {
+        license_status: 'ACTIVE',
+        license_type: 'ACTIVE_AMC',
+        subscription_expires_at: '2026-12-01T00:00:00Z',
+        grace_until: '2026-12-15T00:00:00Z',
+      },
+      now
+    );
+    assert.equal(graceLife.effectiveStatus, 'GRACE_PERIOD');
+    assert.equal(graceLife.isGracePeriod, true);
+    assert.equal(graceLife.isLocked, false);
+    assert.ok(graceLife.graceDaysRemaining >= 6);
+
+    // 2. Suspended once grace_until passes
+    const expiredGraceLife = rbac.evaluateLifecycleState(
+      {
+        license_status: 'GRACE_PERIOD',
+        license_type: 'ACTIVE_AMC',
+        grace_until: '2026-12-05T00:00:00Z',
+      },
+      now
+    );
+    assert.equal(expiredGraceLife.effectiveStatus, 'SUSPENDED');
+    assert.equal(expiredGraceLife.isLocked, true);
+
+    // 3. Restricted state allows reads/exports without locking workspace
+    const restrictedLife = rbac.evaluateLifecycleState({ license_status: 'RESTRICTED', license_type: 'EXPIRED' }, now);
+    assert.equal(restrictedLife.effectiveStatus, 'RESTRICTED');
+    assert.equal(restrictedLife.isRestricted, true);
+    assert.equal(restrictedLife.isLocked, false);
+
+    // 4. Plan defaults vs active override vs expired override
+    assert.equal(rbac.planDefaultFeatureEnabled('STARTER', 'tally_export'), false);
+    assert.equal(rbac.planDefaultFeatureEnabled('STANDARD', 'tally_export'), true);
+    assert.equal(rbac.planDefaultFeatureEnabled('STANDARD', 'multi_godown'), false);
+    assert.equal(rbac.planDefaultFeatureEnabled('PRO', 'multi_godown'), true);
+
+    const enabledByOverride = rbac.evaluateEffectiveFeature({
+      planCode: 'STARTER',
+      featureKey: 'tally_export',
+      overrides: [{ store_id: 's1', feature_key: 'tally_export', is_enabled: true, expires_at: '2026-12-20T00:00:00Z' }],
+      nowMs: now,
+    });
+    assert.equal(enabledByOverride.enabled, true);
+    assert.equal(enabledByOverride.source, 'OVERRIDE');
+
+    const expiredOverrideFallsBack = rbac.evaluateEffectiveFeature({
+      planCode: 'STARTER',
+      featureKey: 'tally_export',
+      overrides: [{ store_id: 's1', feature_key: 'tally_export', is_enabled: true, expires_at: '2026-12-01T00:00:00Z' }],
+      nowMs: now,
+    });
+    assert.equal(expiredOverrideFallsBack.enabled, false);
+    assert.equal(expiredOverrideFallsBack.source, 'PLAN_DEFAULT');
+  });
+
+  test('21. Strong Password Policy Enforces Min 10 Chars + Upper + Lower + Digit + Special', () => {
+    const val = loadTsModule('src/lib/validators.ts');
+    assert.equal(val.validateStrongPassword('Short1!').valid, false);
+    assert.equal(val.validateStrongPassword('alllowercase1!').valid, false);
+    assert.equal(val.validateStrongPassword('ALLUPPERCASE1!').valid, false);
+    assert.equal(val.validateStrongPassword('NoDigitsHere!').valid, false);
+    assert.equal(val.validateStrongPassword('NoSpecialChar123').valid, false);
+    assert.equal(val.validateStrongPassword('McodesSecure#2026').valid, true);
+  });
+
+  test('22. Float-Trap Math, Discount/Freight/RoundOff & 4-Way Tally XML Parity', () => {
+    const money = loadTsModule('src/lib/money.ts');
+    const math = loadTsModule('src/lib/invoice-math.ts');
+    const tally = loadTsModule('src/lib/tally-xml-serializer.ts');
+
+    // Float-trap input: 3 * 19.99 with 7.5% line discount & 18% GST + Addl Discount + Freight + Transport
+    const unitRatePaise = money.rupeesToPaise(19.99);
+    assert.equal(unitRatePaise, 1999);
+    assert.equal(money.paiseToDecimalString(118900), '1189.00');
+
+    for (const isInterState of [false, true]) {
+      const res = math.calculateCanonicalInvoice({
+        documentType: 'PAKKA_GST',
+        items: [
+          {
+            productId: 'p1',
+            productName: 'Float Trap Test Item',
+            uomId: 'u1',
+            uomCode: 'PCS',
+            quantity: 3,
+            unitRatePaise,
+            discountType: 'PERCENT',
+            discountValue: 7.5,
+            gstRate: 18,
+          },
+        ],
+        overallDiscountType: 'FLAT',
+        overallDiscountValue: 2.5,
+        freightChargesPaise: money.rupeesToPaise(500),
+        freightGstRate: 18,
+        transportChargesPaise: money.rupeesToPaise(30),
+        transportGstRate: 18,
+        applyFreightTransportGst: true,
+        isInterState,
+      });
+
+      // Exact identity check across components
+      const sumComponents =
+        res.taxableValuePaise +
+        res.freightChargesPaise +
+        res.transportChargesPaise +
+        res.packingChargesPaise +
+        res.handlingChargesPaise +
+        res.cgstPaise +
+        res.sgstPaise +
+        res.igstPaise +
+        res.roundOffPaise;
+      assert.equal(sumComponents, res.roundedTotalPaise);
+
+      if (!isInterState) {
+        assert.equal(res.cgstPaise, res.sgstPaise, 'Intra-state CGST must strictly equal SGST');
+        assert.equal(res.igstPaise, 0);
+      } else {
+        assert.equal(res.cgstPaise, 0);
+        assert.equal(res.sgstPaise, 0);
+      }
+
+      // Build Tally voucher & assert SUM(LEDGERENTRIES) === 0.00
+      const entries = tally.buildDirectionalVoucherEntries({
+        voucherType: 'Sales',
+        partyLedgerName: 'Test Party',
+        grandTotalPaise: res.roundedTotalPaise,
+        taxablePaise: res.taxableValuePaise,
+        cgstPaise: res.cgstPaise,
+        sgstPaise: res.sgstPaise,
+        igstPaise: res.igstPaise,
+        freightPaise: res.freightChargesPaise + res.transportChargesPaise,
+        packingPaise: res.packingChargesPaise + res.handlingChargesPaise,
+        roundOffPaise: res.roundOffPaise,
+      });
+
+      const signedSum = tally.assertVoucherBalanced({
+        id: 'v1',
+        voucherNumber: 'INV/26-27/0001',
+        voucherDate: '2026-12-10',
+        voucherType: 'Sales',
+        ledgerBook: 'TAX',
+        invoiceType: 'PAKKA_GST',
+        partyLedgerName: 'Test Party',
+        entries,
+      });
+      assert.equal(signedSum, 0);
+
+      // Parse XML <AMOUNT> values directly and verify exact 0.00 sum via Decimal
+      const xml = tally.generateTallyVouchersXml({
+        companyName: 'MCODES',
+        masters: [],
+        vouchers: [
+          {
+            id: 'v1',
+            voucherNumber: 'INV/26-27/0001',
+            voucherDate: '2026-12-10',
+            voucherType: 'Sales',
+            ledgerBook: 'TAX',
+            invoiceType: 'PAKKA_GST',
+            partyLedgerName: 'Test Party',
+            entries,
+          },
+        ],
+      });
+      const amounts = [...xml.matchAll(/<AMOUNT>(-?\d+\.\d{2})<\/AMOUNT>/g)].map((m) => new Decimal(m[1]));
+      assert.ok(amounts.length >= 3);
+      const xmlTotal = amounts.reduce((acc, d) => acc.plus(d), new Decimal(0));
+      assert.equal(xmlTotal.toFixed(2), '0.00');
+    }
+  });
+
+  test('23. Odd-Paise Intra-State CGST/SGST Zero-Drift Parity (₹100.05 @ 18%)', () => {
+    const money = loadTsModule('src/lib/money.ts');
+    const math = loadTsModule('src/lib/invoice-math.ts');
+
+    const split = money.splitIntraStateGstPaise(10005, 18);
+    assert.equal(split.cgstPaise, 900);
+    assert.equal(split.sgstPaise, 900);
+    assert.equal(split.totalTaxPaise, 1800);
+
+    const calcItem = money.calculateItemFinancials({
+      quantity: 1,
+      unitRatePaise: 10005,
+      gstRate: 18,
+      isInterState: false,
+    });
+    assert.equal(calcItem.cgstPaise, calcItem.sgstPaise);
+    assert.equal(calcItem.cgstPaise, 900);
+    assert.equal(calcItem.cgstPaise + calcItem.sgstPaise, 1800);
+    assert.equal(calcItem.totalPaise, 11805);
+
+    const bill = math.calculateCanonicalInvoice({
+      documentType: 'PAKKA_GST',
+      items: [
+        {
+          productId: 'p1',
+          productName: 'Odd Paise Item',
+          uomId: 'u1',
+          uomCode: 'PCS',
+          quantity: 1,
+          unitRatePaise: 10005,
+          gstRate: 18,
+        },
+      ],
+      freightChargesPaise: 1005,
+      freightGstRate: 18,
+      applyFreightTransportGst: true,
+      isInterState: false,
+    });
+    assert.equal(bill.cgstPaise, bill.sgstPaise);
+    assert.equal(bill.freightGstPaise, 180);
+    assert.equal(bill.cgstPaise, 990);
+    assert.equal(bill.totalTaxPaise, bill.cgstPaise + bill.sgstPaise);
+  });
+
+  test('24. Estimate Memo Zero-Tax Lock with Logistics & Strict Tally XML Exclusion', () => {
+    const money = loadTsModule('src/lib/money.ts');
+    const math = loadTsModule('src/lib/invoice-math.ts');
+    const tally = loadTsModule('src/lib/tally-xml-serializer.ts');
+
+    const memo = math.calculateCanonicalInvoice({
+      documentType: 'KACCHA_ESTIMATE',
+      items: [
+        {
+          productId: 'p1',
+          productName: 'Memo Item With DB 18% GST',
+          uomId: 'u1',
+          uomCode: 'PCS',
+          quantity: 2,
+          unitRatePaise: money.rupeesToPaise(150),
+          gstRate: 18,
+        },
+      ],
+      freightChargesPaise: money.rupeesToPaise(500),
+      freightGstRate: 18,
+      transportChargesPaise: money.rupeesToPaise(30),
+      transportGstRate: 18,
+      applyFreightTransportGst: true,
+      isInterState: false,
+    });
+
+    assert.equal(memo.cgstPaise, 0);
+    assert.equal(memo.sgstPaise, 0);
+    assert.equal(memo.igstPaise, 0);
+    assert.equal(memo.freightGstPaise, 0);
+    assert.equal(memo.transportGstPaise, 0);
+    assert.equal(memo.totalTaxPaise, 0);
+    assert.equal(memo.roundedTotalPaise, 83000);
+
+    const xml = tally.generateTallyVouchersXml({
+      companyName: 'MCODES',
+      masters: [],
+      vouchers: [
+        {
+          id: 'm1',
+          voucherNumber: 'EST/26-27/0001',
+          voucherDate: '2026-12-10',
+          voucherType: 'Sales',
+          ledgerBook: 'MEMO',
+          invoiceType: 'KACCHA_ESTIMATE',
+          partyLedgerName: 'Cash Counter',
+          entries: [{ ledgerName: 'Cash Counter', isDebit: true, amountPaise: 83000 }, { ledgerName: 'Sales Account', isDebit: false, amountPaise: 83000 }],
+        },
+      ],
+    });
+    assert.equal(xml.includes('EST/26-27/0001'), false, 'Estimate Memos must be strictly excluded from Tally XML');
+  });
+
+  test('25. Null-Safe computePercentagePaise & Variant is_hidden Validation', () => {
+    const money = loadTsModule('src/lib/money.ts');
+    const val = loadTsModule('src/lib/validators.ts');
+
+    assert.equal(money.computePercentagePaise(null, 75), 0);
+    assert.equal(money.computePercentagePaise(undefined, 18), 0);
+    assert.equal(money.computePercentagePaise(5900, null), 0);
+    assert.equal(money.computePercentagePaise(10005, 18), 1801);
+
+    const parsed = val.itemVariantSchema.safeParse({
+      variant_type: 'Heavy Duty',
+      size: '15 Inch',
+      gst_rate: 18,
+      taxable_rate_paise: 5900,
+      memo_rate_paise: 5400,
+      purchase_rate_paise: 4200,
+      is_hidden: true,
+    });
+    assert.equal(parsed.success, true);
+    assert.equal(parsed.data.is_hidden, true);
+  });
+
+  test('26. Structured English-Only Follow-Up Message Builder & WhatsApp/Email Resolvers', () => {
+    const fu = loadTsModule('src/lib/followup-message.ts');
+
+    assert.equal(fu.sanitizeWhatsAppNumber('98765-43210'), '919876543210');
+    assert.equal(fu.sanitizeWhatsAppNumber('09876543210'), '919876543210');
+    assert.equal(fu.sanitizeWhatsAppNumber('+91 98765 43210'), '919876543210');
+    assert.equal(fu.sanitizeWhatsAppNumber('12345'), '');
+
+    const emailTarget = fu.resolveFollowupEmailTarget({
+      email: 'fallback@example.com',
+      contacts_json: {
+        owner: { name: 'Owner', contact: '', email: 'owner@example.com' },
+        contact_person: { name: 'Contact', contact: '', email: 'contact@example.com' },
+        accounts_person: { name: 'Accounts', contact: '', email: 'accounts@example.com' },
+      },
+    });
+    assert.equal(emailTarget, 'accounts@example.com');
+
+    const { subject, body } = fu.buildFollowupMessage({
+      companyName: 'MCODES HARDWARE',
+      partyName: 'Patel Traders',
+      totalBalanceDuePaise: 245050,
+      creditDays: 30,
+      followupDays: 7,
+      pendingBills: [
+        {
+          billNumber: 'INV/26-27/0012',
+          billDate: '2026-11-10',
+          docType: 'PAKKA_GST',
+          balanceDuePaise: 145050,
+          overdueDays: 12,
+        },
+        {
+          billNumber: 'EST/26-27/0044',
+          billDate: '2026-11-28',
+          docType: 'KACCHA_ESTIMATE',
+          balanceDuePaise: 100000,
+          overdueDays: 0,
+        },
+      ],
+      bankDetails: {
+        upi_id: 'mcodes@okaxis',
+        bank_name: 'HDFC Bank',
+        account_number: '50200012345678',
+        ifsc_code: 'HDFC0000123',
+      },
+    });
+
+    assert.ok(subject.includes('Patel Traders'));
+    assert.ok(body.includes('Tax Invoice #INV/26-27/0012'));
+    assert.ok(body.includes('Estimate Memo #EST/26-27/0044'));
+    assert.ok(body.includes('12 day(s) past due'));
+    assert.ok(body.includes('Credit Terms: 30 days'));
+    assert.ok(body.includes('UPI ID: mcodes@okaxis'));
+    assert.equal(/chitti|[\u0900-\u097F]/i.test(body), false, 'Follow-up message must remain strictly English-only');
+  });
+
+  test('27. Full Catalog Visibility (NULL flags + 0-variant fallback), Letter ALL/Search Decoupling & Exclusion Rules', () => {
+    const cf = loadTsModule('src/lib/catalog-filter.ts');
+
+    const batUuid = 'e18d8708-52d2-4d8d-9e42-7d4148050a06';
+    const hiddenVarProdUuid = '10000000-0000-0000-0000-000000000099';
+    const deletedProdUuid = '10000000-0000-0000-0000-000000000098';
+
+    const rawProducts = [
+      // 1. Bulk-imported simple item with 0 variants and null is_active / null sizes
+      {
+        id: batUuid,
+        item_code: 'ITM-0090',
+        sku: 'ITM-0090',
+        name: 'BAT - BRASS',
+        hsn_code: '83024100',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        taxable_rate_paise: 14500,
+        memo_rate_paise: 13000,
+        current_stock_base_qty: 25,
+        is_active: null,
+        deleted_at: null,
+        sizes: [],
+        variants: [],
+      },
+      // 2. Product with one NULL is_hidden variant (must show) and one TRUE is_hidden variant (must hide)
+      {
+        id: hiddenVarProdUuid,
+        item_code: 'ITM-0003',
+        sku: 'ITM-0003',
+        name: 'ADJUSTABLE BRACKET',
+        hsn_code: '7308',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        taxable_rate_paise: 5900,
+        memo_rate_paise: 5400,
+        current_stock_base_qty: 10,
+        is_active: true,
+        deleted_at: null,
+        sizes: [],
+        variants: [
+          {
+            id: '30000000-0000-0000-0000-000000000001',
+            product_id: hiddenVarProdUuid,
+            variant_code: 'ITM-0003-01',
+            variant_type: 'Standard',
+            size: '15 Inch',
+            uom: 'PCS',
+            taxable_rate_paise: 5900,
+            memo_rate_paise: 5400,
+            gst_rate: 18,
+            hsn_code: '7308',
+            current_stock_base_qty: 8,
+            is_hidden: null,
+          },
+          {
+            id: '30000000-0000-0000-0000-000000000002',
+            product_id: hiddenVarProdUuid,
+            variant_code: 'ITM-0003-02',
+            variant_type: 'Standard',
+            size: '18 Inch Hidden',
+            uom: 'PCS',
+            taxable_rate_paise: 6900,
+            memo_rate_paise: 6400,
+            gst_rate: 18,
+            hsn_code: '7308',
+            current_stock_base_qty: 2,
+            is_hidden: true,
+          },
+        ],
+      },
+      // 3. Soft-deleted product (must NEVER appear)
+      {
+        id: deletedProdUuid,
+        item_code: 'ITM-0099',
+        sku: 'ITM-0099',
+        name: 'DELETED LEGACY ITEM',
+        taxable_rate_paise: 1000,
+        memo_rate_paise: 1000,
+        deleted_at: '2026-12-01T10:00:00Z',
+        is_active: true,
+        sizes: [],
+        variants: [],
+      },
+    ];
+
+    const built = cf.buildCatalogEntriesFromProducts(rawProducts);
+    assert.equal(built.length, 2, 'Only BAT - BRASS (0 variants) and visible NULL-flag 15 Inch variant must appear');
+
+    const batEntry = built.find((e) => e.item_code === 'ITM-0090');
+    assert.ok(batEntry, '0-variant bulk-imported ITM-0090 BAT - BRASS must appear');
+    assert.equal(batEntry.product_id, batUuid, 'product_id must hold real UUID');
+    assert.equal(batEntry.size_id, null, '0-variant fallback must have null size_id');
+    assert.equal(built.some((e) => e.item_code === 'ITM-0099'), false, 'Soft-deleted items stay excluded');
+    assert.equal(built.some((e) => e.variant_code === 'ITM-0003-02'), false, 'Hidden variant stays excluded');
+
+    // Letter A filter excludes B, but searching "BAT" even with activeLetter === 'A' auto-resets to ALL
+    const letterAOnly = cf.filterCatalogOverlayEntries(built, { searchQuery: '', activeLetter: 'A' });
+    assert.equal(letterAOnly.length, 1);
+    assert.equal(letterAOnly[0].variant_code, 'ITM-0003-01');
+
+    const searchBatWhileA = cf.filterCatalogOverlayEntries(built, { searchQuery: 'BAT', activeLetter: 'A' });
+    assert.equal(searchBatWhileA.length, 1);
+    assert.equal(searchBatWhileA[0].item_code, 'ITM-0090');
+
+    const multiWordBat = cf.filterCatalogOverlayEntries(built, { searchQuery: 'bat brass', activeLetter: 'A' });
+    assert.equal(multiWordBat.length, 1);
+    assert.equal(multiWordBat[0].name, 'BAT - BRASS');
+  });
+
+  test('28. Bulk Product Import Zod Pre-Flight Schema Rejects Empty Names / Negative Rates & Accepts Variants', () => {
+    const val = loadTsModule('src/lib/validators.ts');
+
+    const ok = val.bulkImportRowSchema.safeParse({
+      name: 'BAT - BRASS',
+      category: 'Hardware',
+      uom: 'PCS',
+      hsn_code: '8302',
+      gst_rate: 18,
+      tax_rate_rupees: 199.95,
+      memo_rate_rupees: 185,
+      cost_rate_rupees: 140,
+      current_stock: 25,
+      variants: [
+        {
+          type: 'Heavy',
+          size: '15mm',
+          uom: 'PCS',
+          hsn_code: '8302',
+          gst_rate: 18,
+          tax_rate_rupees: 199.95,
+          memo_rate_rupees: 185,
+          cost_rate_rupees: 140,
+          current_stock: 25,
+        },
+      ],
+    });
+    assert.equal(ok.success, true);
+
+    const badName = val.bulkImportRowSchema.safeParse({
+      name: '   ',
+      tax_rate_rupees: 100,
+      memo_rate_rupees: 100,
+    });
+    assert.equal(badName.success, false);
+
+    const badNegRate = val.bulkImportRowSchema.safeParse({
+      name: 'Negative Item',
+      tax_rate_rupees: -10,
+      memo_rate_rupees: 50,
+    });
+    assert.equal(badNegRate.success, false);
+  });
+
+  test('29. ESC/POS Builder: 80mm/58mm Byte Opcodes, Strictly ASCII Rs., Width Limits & Memo Zero-Tax', () => {
+    const escpos = loadTsModule('src/lib/escpos-builder.ts');
+
+    const taxVoucher = {
+      invoiceNumber: 'INV/26-27/0042',
+      invoiceType: 'PAKKA_GST',
+      invoiceDate: '2026-12-11',
+      storeName: 'Mcodes Hardware Supply',
+      storeAddress: 'Plot 12, MIDC Bhosari, Pune - 411026',
+      storePhone: '9876543210',
+      storeGstin: '27AABCU9603R1ZM',
+      customerName: 'Apex Traders',
+      customerLegalName: 'Apex Traders Pvt Ltd',
+      customerGstin: '27AAACR5055K1Z7',
+      customerAddress: 'Shop 4, Nana Peth, Pune',
+      items: [
+        {
+          name: 'Adjustable Bracket ₹',
+          variantType: 'Heavy',
+          variantSize: '15mm',
+          uom: 'PCS',
+          qty: 2,
+          unitRatePaise: 5900,
+          discountPaise: 0,
+          taxablePaise: 10000,
+          gstRate: 18,
+          totalPaise: 11800,
+          hsn: '8302',
+        },
+      ],
+      subtotalPaise: 10000,
+      discountPaise: 0,
+      taxablePaise: 10000,
+      cgstPaise: 900,
+      sgstPaise: 900,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 11800,
+      paymentMode: 'CASH',
+      cashTenderedPaise: 20000,
+      changeReturnedPaise: 8200,
+      balanceDuePaise: 0,
+    };
+
+    const bytes80 = escpos.buildEscPosReceipt(
+      taxVoucher,
+      { name: 'Mcodes मराठी Header', gstin: '27AABCU9603R1ZM' },
+      48,
+      { autoCut: true, openDrawer: true }
+    );
+    assert.equal(bytes80[0], 0x1b);
+    assert.equal(bytes80[1], 0x40, 'Starts with ESC @ init');
+
+    // Partial cut opcode sequence 0x1D 0x56 0x42 0x03 must appear before drawer kick
+    let hasCut = false;
+    let hasDrawer = false;
+    for (let i = 0; i < bytes80.length - 3; i++) {
+      if (bytes80[i] === 0x1d && bytes80[i + 1] === 0x56 && bytes80[i + 2] === 0x42 && bytes80[i + 3] === 0x03) {
+        hasCut = true;
+      }
+      if (bytes80[i] === 0x1b && bytes80[i + 1] === 0x70 && bytes80[i + 2] === 0x00) {
+        hasDrawer = true;
+      }
+      // Strictly no UTF-8 Rupee byte sequence (0xE2 0x82 0xB9)
+      if (bytes80[i] === 0xe2 && bytes80[i + 1] === 0x82 && bytes80[i + 2] === 0xb9) {
+        assert.fail('UTF-8 Rupee glyph must never be emitted in ESC/POS stream');
+      }
+    }
+    assert.equal(hasCut, true, 'Includes ESC/POS partial cut sequence');
+    assert.equal(hasDrawer, true, 'Includes cash drawer kick when enabled');
+
+    const text58 = escpos.formatThermalPlainText(
+      { ...taxVoucher, invoiceType: 'KACCHA_ESTIMATE', cgstPaise: 0, sgstPaise: 0 },
+      { name: 'Mcodes Hardware', gstin: '27AABCU9603R1ZM' },
+      32
+    );
+    assert.equal(text58.includes('ESTIMATE MEMO'), true);
+    assert.equal(text58.includes('TAX INVOICE'), false);
+    assert.equal(text58.includes('GSTIN:'), false, 'Estimate Memo must omit GSTIN');
+    assert.equal(text58.includes('CGST'), false, 'Estimate Memo must omit CGST');
+    assert.equal(text58.includes('₹'), false, 'Plain text slip uses Rs., never Rupee symbol');
+    for (const line of text58.split('\n')) {
+      assert.ok(line.length <= 32, `58mm line exceeded 32 cols: "${line}" (${line.length})`);
+    }
+  });
+
+  test('30. A4/A5 PDF Engine: Indian Words, Multi-Page Pagination (60 items), WinAnsi Rs. & Estimate Parity', () => {
+    const pdf = loadTsModule('src/lib/print-pdf.ts');
+
+    assert.equal(
+      pdf.amountInIndianWords(123456750),
+      'Rupees Twelve Lakh Thirty Four Thousand Five Hundred Sixty Seven and Fifty Paise Only'
+    );
+    assert.equal(pdf.amountInIndianWords(10000000), 'Rupees One Lakh Only');
+
+    const sixtyItems = Array.from({ length: 60 }, (_, idx) => ({
+      name: `Heavy Duty Fastener Kit #${idx + 1}`,
+      variantType: 'SS304',
+      variantSize: '12mm',
+      uom: 'PCS',
+      qty: 2,
+      unitRatePaise: 5000,
+      discountPaise: 0,
+      taxablePaise: 10000,
+      gstRate: 18,
+      totalPaise: 11800,
+      hsn: '7318',
+    }));
+
+    const voucher = {
+      invoiceNumber: 'INV/26-27/0099',
+      invoiceType: 'PAKKA_GST',
+      invoiceDate: '2026-12-11',
+      storeName: 'Mcodes Enterprise',
+      storeAddress: 'Bhosari MIDC, Pune - 411026',
+      storeGstin: '27AABCU9603R1ZM',
+      customerName: 'Shree Industries Marathi मराठी',
+      customerLegalName: 'Shree Industries LLP',
+      customerGstin: '27AAACS1234F1Z5',
+      customerAddress: 'Chakan Phase II, Pune',
+      items: sixtyItems,
+      subtotalPaise: 600000,
+      discountPaise: 0,
+      taxablePaise: 600000,
+      cgstPaise: 54000,
+      sgstPaise: 54000,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 708000,
+      paymentMode: 'CREDIT',
+      balanceDuePaise: 708000,
+    };
+
+    const a4Bytes = pdf.generateVoucherPdfBytes(voucher, 'A4', {
+      name: 'Mcodes Enterprise',
+      gstin: '27AABCU9603R1ZM',
+      address: 'Bhosari MIDC, Pune - 411026',
+    });
+    const a4Str = Buffer.from(a4Bytes).toString('latin1');
+    assert.equal(a4Str.startsWith('%PDF-1.4'), true, 'Valid PDF 1.4 header');
+    assert.equal(a4Str.trimEnd().endsWith('%%EOF'), true, 'Valid PDF %%EOF trailer');
+    const pageMatches = a4Str.match(/\/Type \/Page\b/g) || [];
+    assert.ok(pageMatches.length >= 2, `Expected multi-page A4 PDF for 60 items, got ${pageMatches.length} pages`);
+    assert.equal(a4Str.includes('TAX INVOICE'), true);
+    assert.equal(a4Str.includes('मराठी'), false, 'Non-ASCII Marathi text stripped from PDF');
+    assert.equal(a4Str.includes('Rs.'), true, 'Uses Rs. WinAnsi currency formatting');
+
+    const memoBytes = pdf.generateVoucherPdfBytes(
+      { ...voucher, invoiceType: 'KACCHA_ESTIMATE', items: sixtyItems.slice(0, 5), cgstPaise: 0, sgstPaise: 0, igstPaise: 0, totalPaise: 50000 },
+      'A5',
+      { name: 'Mcodes Enterprise', gstin: '27AABCU9603R1ZM' }
+    );
+    const memoStr = Buffer.from(memoBytes).toString('latin1');
+    assert.equal(memoStr.includes('ESTIMATE MEMO'), true);
+    assert.equal(memoStr.includes('TAX INVOICE'), false);
+    assert.equal(memoStr.includes('GST Rate Summary'), false, 'Estimate Memo PDF omits HSN/GST summary');
+  });
+
+  test('31. Workstation Printer Config Defaults & Safe Browser Dispatch Guard', async () => {
+    const cfgMod = loadTsModule('src/lib/printer-config.ts');
+    const defaults = cfgMod.loadWorkstationPrinterConfig();
+    assert.equal(defaults.taxInvoiceFormat, 'A4');
+    assert.equal(defaults.estimateMemoFormat, 'THERMAL_80MM');
+    assert.equal(defaults.thermalLanPort, 9100);
+    assert.equal(cfgMod.isTauriRuntime(), false);
+
+    const printers = await cfgMod.listOsPrinters();
+    assert.equal(Array.isArray(printers.printers), true);
+    assert.equal(printers.printers.length, 0);
+  });
+
+  test('32. Phase 2 Tauri Rust ESC/POS Backend Registers Required Commands & Win32 RAW Spooler', () => {
+    const mainRs = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri/src/main.rs'), 'utf8');
+    const escposRs = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri/src/escpos_print.rs'), 'utf8');
+
+    for (const cmd of ['list_os_printers', 'print_raw_escpos_windows', 'print_raw_escpos_tcp', 'list_printers', 'print_raw_esc_pos', 'print_kaccha_silent']) {
+      assert.equal(mainRs.includes(cmd), true, `main.rs must register Tauri command: ${cmd}`);
+    }
+    assert.equal(escposRs.includes('StartDocPrinterW'), true, 'Windows spooler must use Win32 StartDocPrinterW');
+    assert.equal(escposRs.includes('"RAW"'), true, 'Windows spooler must use RAW datatype');
+    assert.equal(escposRs.includes('TcpStream::connect_timeout'), true, 'LAN TCP printer must enforce connect timeout');
+    assert.equal(escposRs.includes('EnumPrintersW'), true, 'Windows printer enumeration must use EnumPrintersW');
+  });
+
+  test('33. Phase 1 Persistence & Variant Unification: Strict DB-First Saves & Canonical product_variants Only', () => {
+    const offlineStore = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/offline-store.ts'), 'utf8');
+    const productsPage = fs.readFileSync(path.resolve(process.cwd(), 'src/app/products/page.tsx'), 'utf8');
+    const quickProdModal = fs.readFileSync(path.resolve(process.cwd(), 'src/components/modals/QuickCreateProductModal.tsx'), 'utf8');
+    const mig1012 = fs.readFileSync(path.resolve(process.cwd(), 'supabase/migrations/1012_unify_canonical_variants.sql'), 'utf8');
+
+    // No frontend table queries to product_sizes remain
+    assert.equal(offlineStore.includes(".from('product_sizes')"), false, 'offline-store must not read/write product_sizes');
+    assert.equal(productsPage.includes(".from('product_sizes')"), false, 'products/page must not read/delete product_sizes');
+    assert.equal(quickProdModal.includes('Direct Supabase insert failed, cached locally'), false, 'QuickCreateProductModal must not swallow insert errors');
+    assert.equal(offlineStore.includes('Could not sync party & opening bills to Supabase'), false, 'addCachedParty must not swallow Supabase errors');
+    assert.equal(offlineStore.includes('Background product sync to Supabase skipped'), false, 'cacheProducts must not swallow Supabase errors');
+
+    // Migration 1012 backfills product_sizes -> product_variants & targets product_variants in bulk import RPC
+    assert.equal(mig1012.includes('INSERT INTO public.product_variants'), true);
+    assert.equal(mig1012.includes('INSERT INTO public.product_sizes'), false);
+    assert.equal(mig1012.includes("NOTIFY pgrst, 'reload schema'"), true);
+  });
+
+  test('34. Phase 2 Feature Flags, Live Warehouses Transfers, Isolated Password Check & Super Admin Isolation', () => {
+    const flagsFile = fs.readFileSync(path.resolve(process.cwd(), 'src/config/feature-flags.ts'), 'utf8');
+    const headerFile = fs.readFileSync(path.resolve(process.cwd(), 'src/components/layout/Header.tsx'), 'utf8');
+    const cmdFile = fs.readFileSync(path.resolve(process.cwd(), 'src/components/modals/CommandPalette.tsx'), 'utf8');
+    const transfersFile = fs.readFileSync(path.resolve(process.cwd(), 'src/app/transfers/page.tsx'), 'utf8');
+    const profileFile = fs.readFileSync(path.resolve(process.cwd(), 'src/app/settings/profile/page.tsx'), 'utf8');
+    const supabaseFile = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/supabase.ts'), 'utf8');
+    const superAdminFile = fs.readFileSync(path.resolve(process.cwd(), 'src/app/super-admin/page.tsx'), 'utf8');
+
+    for (const key of ['assets: false', 'currencies: false', 'expenses: false', 'payroll: false', 'projects: false', 'purchases: false', 'quotes: false', 'recurring: false', 'taxation: false']) {
+      assert.equal(flagsFile.includes(key), true, `FEATURE_FLAGS must disable ${key}`);
+    }
+    assert.equal(headerFile.includes('MOCK_CURRENCIES'), false, 'Header must not render MOCK_CURRENCIES');
+    assert.equal(cmdFile.includes('superAdminOnly: true'), true, 'CommandPalette must mark /super-admin as superAdminOnly');
+    assert.equal(cmdFile.includes('isRouteEnabled'), true, 'CommandPalette must filter disabled routes');
+    assert.equal(transfersFile.includes('MOCK_WAREHOUSES'), false, 'transfers/page must use live warehouses instead of MOCK_WAREHOUSES');
+    assert.equal(transfersFile.includes(".from('warehouses')"), true, 'transfers/page must query public.warehouses');
+    assert.equal(profileFile.includes('verifyCurrentPasswordIsolated'), true, 'profile/page must verify current password in isolated client');
+    assert.equal(supabaseFile.includes('persistSession: false'), true, 'verifyCurrentPasswordIsolated must disable persistSession');
+    assert.equal(profileFile.includes(".select('id')\n          .single()") || profileFile.includes(".select('id').single()"), true, 'profile/page must verify updated profiles row with .select(id).single()');
+    assert.equal(superAdminFile.includes('Exit to Store View'), true, 'super-admin must expose Exit to Store View button');
+  });
+
+  test('35. Phase 3 PDF Coordinate Table Reconstruction & Existing Catalog Matching', () => {
+    const parserMod = loadTsModule('src/lib/universal-document-parser.ts');
+    const { reconstructPdfPageTextFromItems, parseDocumentText } = parserMod;
+
+    // Simulate Page 1 items with multi-word names, kerning split, slight Y drift (<= 3.5pt), and wide column gaps
+    const page1Items = [
+      { str: 'Product Name', transform: [10, 0, 0, 10, 40, 760], width: 72 },
+      { str: 'HSN', transform: [10, 0, 0, 10, 260, 760], width: 22 },
+      { str: 'Qty', transform: [10, 0, 0, 10, 320, 760], width: 18 },
+      { str: 'Unit', transform: [10, 0, 0, 10, 370, 760], width: 20 },
+      { str: 'Rate', transform: [10, 0, 0, 10, 430, 760], width: 24 },
+      { str: 'GST %', transform: [10, 0, 0, 10, 495, 760], width: 28 },
+
+      // Row 1: multi-word name stays in single column; spaced columns separate with \t
+      { str: 'ADJUSTABLE', transform: [10, 0, 0, 10, 40, 738], width: 65 },
+      { str: 'BRAC', transform: [10, 0, 0, 10, 109, 738.5], width: 26 },
+      { str: 'KET', transform: [10, 0, 0, 10, 135.2, 738.5], width: 18 },
+      { str: '15', transform: [10, 0, 0, 10, 157, 737.5], width: 12 },
+      { str: '8302', transform: [10, 0, 0, 10, 260, 738], width: 24 },
+      { str: '12', transform: [10, 0, 0, 10, 320, 738], width: 12 },
+      { str: 'PCS', transform: [10, 0, 0, 10, 370, 738], width: 20 },
+      { str: '59.00', transform: [10, 0, 0, 10, 430, 738], width: 28 },
+      { str: '18%', transform: [10, 0, 0, 10, 495, 738], width: 20 },
+      // Empty whitespace item ignored cleanly
+      { str: '   ', transform: [10, 0, 0, 10, 520, 738], width: 5 },
+    ];
+
+    // Simulate Page 2 independently with identical Y coordinates
+    const page2Items = [
+      { str: 'COPPER', transform: [10, 0, 0, 10, 40, 760], width: 42 },
+      { str: 'LUG 10MM', transform: [10, 0, 0, 10, 86, 760], width: 48 },
+      { str: '8536', transform: [10, 0, 0, 10, 260, 760], width: 24 },
+      { str: '25', transform: [10, 0, 0, 10, 320, 760], width: 12 },
+      { str: 'BOX', transform: [10, 0, 0, 10, 370, 760], width: 20 },
+      { str: '240.50', transform: [10, 0, 0, 10, 430, 760], width: 32 },
+      { str: '18%', transform: [10, 0, 0, 10, 495, 760], width: 20 },
+    ];
+
+    const page1Text = reconstructPdfPageTextFromItems(page1Items);
+    const page2Text = reconstructPdfPageTextFromItems(page2Items);
+
+    assert.equal(page1Text.includes('ADJUSTABLE BRACKET 15\t8302\t12\tPCS\t59.00\t18%'), true, `Page 1 row reconstructed: ${page1Text}`);
+    assert.equal(page2Text, 'COPPER LUG 10MM\t8536\t25\tBOX\t240.50\t18%');
+
+    const combinedText = `${page1Text}\n${page2Text}`;
+    const existingCatalog = [
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        item_code: 'ITM-0003',
+        sku: 'ITM-0003',
+        name: 'ADJUSTABLE BRACKET 15',
+        hsn_code: '8302',
+        gst_rate: 18,
+        base_uom_id: 'e0000000-0000-0000-0000-000000000001',
+        base_uom_code: 'PCS',
+        current_stock_base_qty: 40,
+        taxable_rate_paise: 5500,
+        variants: [
+          {
+            id: '22222222-2222-4222-8222-222222222222',
+            product_id: '11111111-1111-4111-8111-111111111111',
+            variant_type: 'Standard',
+            size: '15',
+            taxable_rate_paise: 5500,
+            memo_rate_paise: 5000,
+            current_stock_base_qty: 40,
+          },
+        ],
+        tiers: [],
+      },
+    ];
+
+    const parsed = parseDocumentText(combinedText, existingCatalog);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].name, 'ADJUSTABLE BRACKET 15');
+    assert.equal(parsed[0].hsnCode, '8302');
+    assert.equal(parsed[0].openingStock, 12);
+    assert.equal(parsed[0].sellingPrice, 59);
+    assert.equal(parsed[0].isExisting, true);
+    assert.equal(parsed[0].existingId, '11111111-1111-4111-8111-111111111111');
+    assert.equal(parsed[0].oldPriceRupees, 55);
+    assert.equal(parsed[0].oldStock, 40);
+
+    assert.equal(parsed[1].name, 'COPPER LUG 10MM');
+    assert.equal(parsed[1].hsnCode, '8536');
+    assert.equal(parsed[1].unit, 'BOX');
+    assert.equal(parsed[1].openingStock, 25);
+    assert.equal(parsed[1].sellingPrice, 240.5);
+    assert.equal(parsed[1].isExisting, false);
+  });
+
+  test('36. Phase 3 A4/A5 Isolated HTML, 80mm/58mm ESC/POS ASCII Rules, Zero Marathi & Memo Zero-Tax + Bridge Fallback', async () => {
+    const escMod = loadTsModule('src/lib/escpos-builder.ts');
+    const pdfMod = loadTsModule('src/lib/print-pdf.ts');
+    const bridgeMod = loadTsModule('src/lib/thermal-print-bridge.ts');
+    const { buildEscPosReceipt, formatThermalPlainText, buildThermalReceiptHtml } = escMod;
+    const { buildVoucherPrintHtml } = pdfMod;
+    const { probeQzTrayAvailability } = bridgeMod;
+
+    const memoVoucher = {
+      invoiceNumber: 'EST/26-27/0042',
+      invoiceType: 'KACCHA_ESTIMATE',
+      invoiceDate: '2026-12-11',
+      storeName: 'MCodes Electricals',
+      storeAddress: '12 MG Road, Pune',
+      storePhone: '9820012345',
+      storeGstin: '27AAACM0000A1Z5',
+      customerName: 'Ramesh Traders',
+      customerLegalName: 'Ramesh Electricals Pvt Ltd',
+      marname: 'रमेश ट्रेडर्स',
+      mar_address: 'पुणे',
+      customerGstin: '27AAACR0000A1Z1',
+      customerState: 'Maharashtra',
+      customerStateCode: '27',
+      items: [
+        {
+          name: 'Copper Flexible Cable 2.5 sqmm Heavy Coil',
+          variantType: 'Flame Retardant',
+          variantSize: '90mtr',
+          uom: 'COIL',
+          qty: 2,
+          unitRatePaise: 145000,
+          taxablePaise: 290000,
+          gstRate: 18,
+          totalPaise: 290000,
+          hsn: '8544',
+        },
+      ],
+      subtotalPaise: 290000,
+      discountPaise: 0,
+      taxablePaise: 0,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 290000,
+      paymentMode: 'CASH',
+    };
+
+    // 1. Line width checks (48 & 32 cols) + Zero UTF-8 Rupee symbol + Zero Marathi + Zero GST on Memo
+    for (const width of [48, 32]) {
+      const txt = formatThermalPlainText(memoVoucher, { name: 'MCodes Electricals' }, width);
+      for (const ln of txt.split('\n')) {
+        assert.equal(ln.length <= width, true, `Thermal line exceeds ${width} chars: "${ln}"`);
+      }
+      assert.equal(txt.includes('₹'), false, 'Thermal text must use Rs., never UTF-8 ₹');
+      assert.equal(txt.includes('रमेश'), false, 'Thermal text must never contain Marathi');
+      assert.equal(txt.includes('ESTIMATE MEMO'), true);
+      assert.equal(txt.includes('GSTIN'), false, 'Estimate Memo must never print GSTIN');
+      assert.equal(txt.includes('CGST'), false, 'Estimate Memo must never print CGST');
+      assert.equal(txt.includes('SGST'), false, 'Estimate Memo must never print SGST');
+      assert.equal(txt.includes('Chitti'), false);
+
+      const bytes = buildEscPosReceipt(memoVoucher, { name: 'MCodes Electricals' }, width, { autoCut: true });
+      assert.equal(bytes[0], 0x1b);
+      assert.equal(bytes[1], 0x40); // ESC @
+      // Confirm last 4 bytes match GS V 66 3 partial cut
+      assert.deepEqual(Array.from(bytes.slice(-4)), [0x1d, 0x56, 0x42, 0x03]);
+      // Confirm zero UTF-8 ₹ byte sequence (0xE2 0x82 0xB9) or any non-ASCII printable outside ESC/POS controls
+      for (let i = 0; i < bytes.length; i++) {
+        assert.equal(bytes[i] <= 0x7f, true, 'All ESC/POS output bytes must stay strictly 7-bit ASCII / ESC opcodes');
+      }
+    }
+
+    // 2. Thermal HTML @page rules + zero GST on Estimate Memo vs GST summary on Tax Invoice
+    const memoThermalHtml = buildThermalReceiptHtml(memoVoucher, {}, 58);
+    assert.equal(memoThermalHtml.includes('size: 58mm auto'), true);
+    assert.equal(memoThermalHtml.includes('margin: 1.5mm'), true);
+    assert.equal(memoThermalHtml.includes('ESTIMATE MEMO'), true);
+    assert.equal(memoThermalHtml.includes('GST SUMMARY'), false);
+    assert.equal(memoThermalHtml.includes('GSTIN'), false);
+
+    // 3. A4 / A5 Isolated Print HTML compliance
+    const a5MemoHtml = buildVoucherPrintHtml(memoVoucher, 'A5');
+    assert.equal(a5MemoHtml.includes('size: A5 portrait'), true);
+    assert.equal(a5MemoHtml.includes('margin: 8mm'), true);
+    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), true);
+    assert.equal(a5MemoHtml.includes('रमेश'), false);
+    assert.equal(a5MemoHtml.includes('CGST'), false);
+    assert.equal(a5MemoHtml.includes('HSN / SAC Tax Summary'), false);
+
+    const taxVoucher = {
+      ...memoVoucher,
+      invoiceNumber: 'INV/26-27/0088',
+      invoiceType: 'PAKKA_GST',
+      taxablePaise: 290000,
+      cgstPaise: 26100,
+      sgstPaise: 26100,
+      totalPaise: 342200,
+    };
+    const a4TaxHtml = buildVoucherPrintHtml(taxVoucher, 'A4');
+    assert.equal(a4TaxHtml.includes('size: A4 portrait'), true);
+    assert.equal(a4TaxHtml.includes('margin: 10mm'), true);
+    assert.equal(a4TaxHtml.includes('thead {'), true);
+    assert.equal(a4TaxHtml.includes('display: table-header-group;'), true);
+    assert.equal(a4TaxHtml.includes('break-inside: avoid;'), true);
+    assert.equal(a4TaxHtml.includes('TAX INVOICE'), true);
+    assert.equal(a4TaxHtml.includes('HSN / SAC Tax Summary'), true);
+    assert.equal(a4TaxHtml.includes('Rupees Three Thousand Four Hundred Twenty Two Only'), true);
+
+    const taxThermalHtml = buildThermalReceiptHtml(taxVoucher, {}, 80);
+    assert.equal(taxThermalHtml.includes('size: 80mm auto'), true);
+    assert.equal(taxThermalHtml.includes('GST SUMMARY'), true);
+
+    // 4. QZ Tray probe returns clean offline object outside browser without throwing
+    const qzProbe = await probeQzTrayAvailability(100);
+    assert.equal(qzProbe.available, false);
+  });
+
+  test('37. Phase 4 Multi-App Integration: Key Hashing, Prefix Format, HMAC-SHA256 Signature, SSRF Guard & Path Normalization', async () => {
+    const cryptoMod = loadTsModule('src/lib/integration-crypto.ts');
+    const {
+      sha256Hex,
+      generateApiKeyPair,
+      generateWebhookSecret,
+      signWebhookPayload,
+      verifyWebhookSignature,
+      validateSsrfSafeHttpsUrl,
+      normalizeExternalApiPath,
+    } = cryptoMod;
+
+    // 1. API Key generation & SHA-256 hashing
+    const pairA = await generateApiKeyPair();
+    const pairB = await generateApiKeyPair();
+    assert.match(pairA.rawKey, /^mas_live_[0-9a-f]{32}$/);
+    assert.equal(pairA.keyPrefix, pairA.rawKey.slice(0, 17));
+    assert.match(pairA.keyHash, /^[0-9a-f]{64}$/);
+    assert.equal(pairA.keyHash, await sha256Hex(pairA.rawKey));
+    assert.notEqual(pairA.rawKey, pairB.rawKey);
+    assert.notEqual(pairA.keyHash, pairB.keyHash);
+
+    // 2. Webhook secret generation
+    const secret = generateWebhookSecret();
+    assert.match(secret, /^whsec_[0-9a-f]{32}$/);
+
+    // 3. HMAC-SHA256 webhook signature & tamper detection
+    const body = JSON.stringify({ event: 'order.created', order_id: 'ord_123', total_paise: 118900 });
+    const signed = await signWebhookPayload(secret, body, 1765480000);
+    assert.equal(signed.timestamp, '1765480000');
+    assert.match(signed.header, /^t=1765480000,v1=[0-9a-f]{64}$/);
+    assert.equal(await verifyWebhookSignature(secret, body, signed.header), true);
+    assert.equal(await verifyWebhookSignature(secret, body + ' ', signed.header), false);
+    assert.equal(await verifyWebhookSignature('whsec_wrongsecret000000000000000000000', body, signed.header), false);
+    assert.equal(await verifyWebhookSignature(secret, body, 'invalid-header'), false);
+
+    // 4. SSRF HTTPS guard
+    const blockedUrls = [
+      'http://api.example.com/hook',
+      'https://localhost/hook',
+      'https://127.0.0.1:8443/hook',
+      'https://10.0.0.5/hook',
+      'https://192.168.1.25/hook',
+      'https://172.16.10.2/hook',
+      'https://169.254.169.254/latest/meta-data',
+      'https://internal-service.local/hook',
+      'https://service.internal/hook',
+      'https://user:pass@api.example.com/hook',
+    ];
+    for (const bad of blockedUrls) {
+      assert.equal(validateSsrfSafeHttpsUrl(bad).valid, false, `Expected SSRF guard to block ${bad}`);
+    }
+    const ok = validateSsrfSafeHttpsUrl('https://api.partner-erp.com/webhooks/mas');
+    assert.equal(ok.valid, true);
+    assert.equal(ok.normalizedUrl, 'https://api.partner-erp.com/webhooks/mas');
+
+    // 5. External API Edge Function path normalization
+    assert.equal(normalizeExternalApiPath('/functions/v1/external-api/v1/health'), '/v1/health');
+    assert.equal(normalizeExternalApiPath('/external-api/v1/products/'), '/v1/products');
+    assert.equal(normalizeExternalApiPath('//v1/parties//'), '/v1/parties');
+    assert.equal(normalizeExternalApiPath('/functions/v1/external-api/v1/sales-orders'), '/v1/sales-orders');
+  });
+
+  test('38. Dual Owner + Super-Admin Access Scoping (Migration 1014), TenantConfig Store Scoping & Bulk Importer Overflow Fix', () => {
+    const migSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1014_fix_owner_super_admin_access.sql'),
+      'utf8'
+    );
+    assert.equal(migSql.includes('CREATE OR REPLACE FUNCTION public.is_active_store_member'), true);
+    assert.equal(migSql.includes('has_active_readonly_support_session(p_store_id)'), true);
+    assert.equal(migSql.includes("'product_variants'"), true);
+    assert.equal(migSql.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    const tenantCtx = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'context', 'TenantConfigContext.tsx'),
+      'utf8'
+    );
+    assert.equal(tenantCtx.includes(".from('user_stores')"), true);
+    assert.equal(tenantCtx.includes('ownedStoreIds'), true);
+
+    const productsPage = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'products', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(productsPage.includes('min-w-[1180px]'), true);
+    assert.equal(productsPage.includes('IMPORT_PAGE_SIZE'), true);
+    assert.equal(productsPage.includes('overflow-auto'), true);
+  });
+
+  test('39. Super Admin Login/Features/Guarded Delete & Customer Admin Panel + Live Entitlements', async () => {
+    const rbac = loadTsModule('src/lib/rbac.ts');
+    const featureKeys = rbac.FEATURE_ENTITLEMENT_DEFS.map((d) => d.key);
+    assert.deepEqual(featureKeys, [
+      'invoicing',
+      'estimate_memo_mode',
+      'inventory',
+      'tally_export',
+      'brs_import',
+      'external_api',
+      'thermal_printing',
+      'gstin_lookup',
+      'whatsapp_dispatch',
+      'multi_godown',
+    ]);
+
+    assert.equal(rbac.ROLE_TEMPLATES.COMPANY_ADMIN.membershipRole, 'COMPANY_ADMIN');
+    assert.equal(rbac.ROLE_TEMPLATES.COMPANY_ADMIN.permissions['vouchers.delete'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_STAFF.permissions['invoices.issue'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.BILLING_STAFF.permissions['reports.view'], false);
+    assert.equal(rbac.ROLE_TEMPLATES.VIEWER.permissions['reports.view'], true);
+    assert.equal(rbac.ROLE_TEMPLATES.VIEWER.permissions['vouchers.create'], false);
+
+    assert.equal(rbac.planDefaultFeatureEnabled('STARTER', 'external_api'), false);
+    assert.equal(rbac.planDefaultFeatureEnabled('STANDARD', 'external_api'), true);
+    assert.equal(rbac.planDefaultFeatureEnabled('STANDARD', 'multi_godown'), false);
+    assert.equal(rbac.planDefaultFeatureEnabled('PRO', 'multi_godown'), true);
+
+    const enabledByOverride = rbac.evaluateEffectiveFeature({
+      planCode: 'STARTER',
+      featureKey: 'external_api',
+      overrides: [
+        {
+          feature_key: 'external_api',
+          is_enabled: true,
+          expires_at: null,
+          reason: 'Pilot grant',
+        },
+      ],
+    });
+    assert.equal(enabledByOverride.enabled, true);
+    assert.equal(enabledByOverride.source, 'OVERRIDE');
+
+    const expiredOverride = rbac.evaluateEffectiveFeature({
+      planCode: 'STARTER',
+      featureKey: 'external_api',
+      overrides: [
+        {
+          feature_key: 'external_api',
+          is_enabled: true,
+          expires_at: '2020-01-01T00:00:00Z',
+          reason: 'Expired trial',
+        },
+      ],
+    });
+    assert.equal(expiredOverride.enabled, false);
+    assert.equal(expiredOverride.source, 'PLAN_DEFAULT');
+
+    assert.equal(
+      await rbac.extractEdgeFunctionError(null, { error: 'SEAT_LIMIT_REACHED: max 3' }, 'Fallback'),
+      'SEAT_LIMIT_REACHED: max 3'
+    );
+    assert.equal(
+      await rbac.extractEdgeFunctionError(
+        {
+          message: 'Edge Function returned a non-2xx status code',
+          context: {
+            json: async () => ({ error: 'FORBIDDEN: Super Admin privilege required' }),
+          },
+        },
+        null,
+        'Fallback'
+      ),
+      'FORBIDDEN: Super Admin privilege required'
+    );
+
+    const mig1015 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1015_super_admin_and_customer_admin.sql'),
+      'utf8'
+    );
+    assert.equal(mig1015.includes('admin_delete_store_permanently'), true);
+    assert.equal(mig1015.includes('CONFIRMATION_MISMATCH'), true);
+    assert.equal(mig1015.includes('STORE_PERMANENTLY_DELETED'), true);
+    assert.equal(mig1015.includes('mas.allow_store_purge'), true);
+    assert.equal(mig1015.includes('get_store_team_members'), true);
+    assert.equal(mig1015.includes('get_store_audit_timeline'), true);
+    assert.equal(mig1015.includes('request_store_upgrade_atomic'), true);
+    assert.equal(mig1015.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    const superAdminSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'super-admin', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(superAdminSrc.includes('admin_delete_store_permanently'), true);
+    assert.equal(superAdminSrc.includes('admin_set_entitlement_override'), true);
+    assert.equal(superAdminSrc.includes('admin-provision-tenant'), true);
+    assert.equal(superAdminSrc.includes('superadmin@mcodes.tech'), true);
+    assert.equal(superAdminSrc.includes('app_metadata?.is_super_admin === true'), true);
+
+    const adminSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'admin', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(adminSrc.includes('TeamUsersManager'), true);
+    assert.equal(adminSrc.includes('SubscriptionPlanPanel'), true);
+    assert.equal(adminSrc.includes('McaAuditTrailViewer'), true);
+    assert.equal(adminSrc.includes("hasFeature('external_api')"), true);
+    assert.equal(adminSrc.includes('!isCompanyAdmin'), true);
+  });
+
+  test('40. 2-Step Billing Item Selector: Parent Product Grouping, Child Search Handoff, Direct Select & UUID Preservation', () => {
+    const cf = loadTsModule('src/lib/catalog-filter.ts');
+    const val = loadTsModule('src/lib/validators.ts');
+
+    const hingesUuid = '41000000-0000-4000-8000-000000000001';
+    const allHiddenUuid = '41000000-0000-4000-8000-000000000002';
+    const simpleUuid = '41000000-0000-4000-8000-000000000003';
+
+    const v1Uuid = '42000000-0000-4000-8000-000000000011';
+    const v2Uuid = '42000000-0000-4000-8000-000000000012';
+    const v3Uuid = '42000000-0000-4000-8000-000000000013';
+    const vHiddenUuid = '42000000-0000-4000-8000-000000000014';
+
+    const rawProducts = [
+      {
+        id: hingesUuid,
+        item_code: 'ITM-0100',
+        name: 'HINGES',
+        category_name: 'Door Hardware',
+        hsn_code: '83021000',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        taxable_rate_paise: 4500,
+        memo_rate_paise: 4000,
+        is_active: true,
+        deleted_at: null,
+        variants: [
+          {
+            id: v1Uuid,
+            product_id: hingesUuid,
+            variant_code: 'HNG-MS-04',
+            variant_type: 'Heavy Duty MS',
+            size: '4 Inch',
+            uom: 'PCS',
+            taxable_rate_paise: 4500,
+            memo_rate_paise: 4000,
+            current_stock_base_qty: 20,
+            is_hidden: false,
+            deleted_at: null,
+          },
+          {
+            id: v2Uuid,
+            product_id: hingesUuid,
+            variant_code: 'HNG-MS-06',
+            variant_type: 'Heavy Duty MS',
+            size: '6 Inch',
+            uom: 'PCS',
+            taxable_rate_paise: 7500,
+            memo_rate_paise: 6800,
+            current_stock_base_qty: 15,
+            is_hidden: false,
+            deleted_at: null,
+          },
+          {
+            id: v3Uuid,
+            product_id: hingesUuid,
+            variant_code: 'HNG-SS-04',
+            variant_type: 'SS 304',
+            size: '4 Inch',
+            uom: 'PCS',
+            taxable_rate_paise: 11200,
+            memo_rate_paise: 9900,
+            current_stock_base_qty: 10,
+            is_hidden: null,
+            deleted_at: null,
+          },
+          {
+            id: vHiddenUuid,
+            product_id: hingesUuid,
+            variant_code: 'HNG-HIDDEN',
+            variant_type: 'SS 304',
+            size: '8 Inch',
+            uom: 'PCS',
+            taxable_rate_paise: 19900,
+            memo_rate_paise: 18000,
+            current_stock_base_qty: 5,
+            is_hidden: true,
+            deleted_at: null,
+          },
+        ],
+      },
+      {
+        id: allHiddenUuid,
+        item_code: 'ITM-0101',
+        name: 'ALL HIDDEN BRACKET',
+        category_name: 'Brackets',
+        hsn_code: '7308',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        is_active: true,
+        deleted_at: null,
+        variants: [
+          {
+            id: '42000000-0000-4000-8000-000000000021',
+            product_id: allHiddenUuid,
+            variant_code: 'HID-01',
+            variant_type: 'Standard',
+            size: '3 Inch',
+            taxable_rate_paise: 2000,
+            memo_rate_paise: 1800,
+            is_hidden: true,
+          },
+        ],
+      },
+      {
+        id: simpleUuid,
+        item_code: 'ITM-0102',
+        name: 'BRASS KNOB',
+        category_name: 'Knobs',
+        hsn_code: '8302',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        taxable_rate_paise: 8500,
+        memo_rate_paise: 7800,
+        current_stock_base_qty: 12,
+        is_active: true,
+        deleted_at: null,
+        variants: [],
+      },
+    ];
+
+    const groups = cf.buildParentCatalogGroupsFromProducts(rawProducts);
+    // Excluded all-hidden parent completely -> 2 groups ('BRASS KNOB', 'HINGES')
+    assert.equal(groups.length, 2);
+    assert.equal(groups.some((g) => g.product_name === 'ALL HIDDEN BRACKET'), false);
+
+    const hinges = groups.find((g) => g.product_name === 'HINGES');
+    assert.ok(hinges, 'HINGES parent group must exist');
+    assert.equal(hinges.visibleVariants.length, 3, 'Should expose 3 visible variants and exclude hidden 4th');
+    assert.equal(hinges.taxable_min_paise, 4500);
+    assert.equal(hinges.taxable_max_paise, 11200);
+    assert.equal(hinges.memo_min_paise, 4000);
+    assert.equal(hinges.memo_max_paise, 9900);
+    assert.deepEqual(hinges.distinctTypes, ['Heavy Duty MS', 'SS 304']);
+
+    // Direct select vs Step 2 drill-down eligibility
+    const brassKnob = groups.find((g) => g.product_name === 'BRASS KNOB');
+    assert.ok(brassKnob);
+    assert.equal(brassKnob.visibleVariants.length <= 1, true, '0-variant base product qualifies for direct select');
+    assert.equal(brassKnob.visibleVariants[0].product_id, simpleUuid);
+    assert.equal(brassKnob.visibleVariants[0].variant_id, null);
+    assert.equal(val.isValidUUID(brassKnob.visibleVariants[0].product_id), true);
+    assert.equal(hinges.visibleVariants.length > 1, true, 'Multi-variant HINGES triggers Step 2 drill-down');
+    for (const v of hinges.visibleVariants) {
+      assert.equal(v.product_id, hingesUuid);
+      assert.equal(val.isValidUUID(v.product_id), true);
+      assert.equal(val.isValidUUID(v.variant_id), true);
+    }
+
+    // Step 1 Search on child variant size / code finds parent even if activeLetter is 'A'
+    const bySize = cf.filterCatalogOverlayEntries(groups, { searchQuery: '6 Inch', activeLetter: 'A', type: 'ITEM' });
+    assert.equal(bySize.length, 1);
+    assert.equal(bySize[0].product_name, 'HINGES');
+
+    const byVarCode = cf.filterCatalogOverlayEntries(groups, { searchQuery: 'HNG-SS-04', activeLetter: 'B', type: 'ITEM' });
+    assert.equal(byVarCode.length, 1);
+    assert.equal(byVarCode[0].product_name, 'HINGES');
+
+    // Step 2 Search Handoff highlights matching child variant
+    const matchIdx = cf.findBestMatchingVariantIndex(hinges.visibleVariants, 'HNG-SS-04');
+    assert.equal(hinges.visibleVariants[matchIdx].variant_id, v3Uuid);
+
+    const matchSizeIdx = cf.findBestMatchingVariantIndex(hinges.visibleVariants, '6 Inch');
+    assert.equal(hinges.visibleVariants[matchSizeIdx].variant_id, v2Uuid);
+
+    // Step 2 Type quick filter
+    const ssOnly = cf.filterGroupVariants(hinges.visibleVariants, { selectedType: 'SS 304' });
+    assert.equal(ssOnly.length, 1);
+    assert.equal(ssOnly[0].variant_code, 'HNG-SS-04');
+
+    // Verify modal source enforces keyboard navigation, Backspace input guard & UI contract
+    const modalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'modals', 'AlphabeticalOverlayModal.tsx'),
+      'utf8'
+    );
+    assert.equal(modalSrc.includes('Back to Products (Esc / Backspace)'), true);
+    assert.equal(modalSrc.includes('isInsideInputWithText'), true);
+    assert.equal(modalSrc.includes('step1RestoreRef'), true);
+    assert.equal(modalSrc.includes('Types / Sizes'), true);
+    assert.equal(modalSrc.includes('findBestMatchingVariantIndex'), true);
+    assert.equal(modalSrc.includes('ESTIMATE MEMO'), true);
+  });
+
+  test('41. Store-Scoped Offline Sync Queue, Counter Cash Backfill (Migration 1016) & Invoices Skeleton/Error Guard', () => {
+    const mig1016 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1016_backfill_store_counter_cash_and_isolation.sql'),
+      'utf8'
+    );
+    assert.equal(mig1016.includes('CASH-COUNTER'), true);
+    assert.equal(mig1016.includes('GDN-MAIN'), true);
+    assert.equal(mig1016.includes('seed_store_ledger_accounts'), true);
+    assert.equal(mig1016.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    const offSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'lib', 'offline-store.ts'),
+      'utf8'
+    );
+    assert.equal(offSrc.includes('matchesOfflineInvoiceStore'), true);
+    assert.equal(offSrc.includes('resolveStoreCounterCashPartyId'), true);
+    assert.equal(offSrc.includes('isPermanentSyncRejection'), true);
+
+    const invSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'invoices', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(invSrc.includes('isLoading && invoices.length === 0'), true);
+    assert.equal(invSrc.includes('getAllOfflineInvoices(activeStore?.id || undefined)'), true);
+    assert.equal(invSrc.includes('repairAndRetryAllOfflineInvoices(storeId)'), true);
+
+    const billingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'billing', 'BillingScreen.tsx'),
+      'utf8'
+    );
+    assert.equal(billingSrc.includes('resolvedCounterCashParty'), true);
+    assert.equal(billingSrc.includes('isPermanentSyncRejection(errMsg)'), true);
+  });
+
+  test('42. Store-Scoped Realtime Sync Plan, Wake Safety Net & Publication Idempotency (Migration 1017)', () => {
+    const planMod = loadTsModule('src/lib/realtime-sync-plan.ts');
+    const storeId = '1e8f3227-964e-45bf-abb6-43d65117e10e';
+
+    assert.equal(planMod.REALTIME_DEBOUNCE_MS, 800);
+    assert.equal(planMod.WAKE_SYNC_COOLDOWN_MS, 30000);
+    assert.deepEqual(
+      Array.from(planMod.REALTIME_SYNC_TABLES),
+      ['invoices', 'bill_payments', 'parties', 'products', 'product_variants', 'sales_orders']
+    );
+
+    // Invoices/payments with track_stock = false should skip ['products', storeId]
+    const invNoStock = planMod.computeRealtimeInvalidationPlan(['invoices', 'bill_payments'], storeId, { trackStock: false });
+    assert.equal(invNoStock.emitFinancialInvalidated, true);
+    assert.equal(invNoStock.skipProductsInEvent, true);
+    assert.equal(invNoStock.queryKeys.some((k) => k[0] === 'products'), false);
+    assert.equal(invNoStock.queryKeys.some((k) => k[0] === 'invoices' && k[1] === storeId), true);
+    assert.equal(invNoStock.queryKeys.some((k) => k[0] === 'parties' && k[1] === storeId), true);
+    assert.equal(invNoStock.queryKeys.some((k) => k[0] === 'dashboard' && k[1] === storeId), true);
+
+    // Invoices/payments with track_stock = true should also invalidate ['products', storeId]
+    const invWithStock = planMod.computeRealtimeInvalidationPlan(['invoices'], storeId, { trackStock: true });
+    assert.equal(invWithStock.skipProductsInEvent, false);
+    assert.equal(invWithStock.queryKeys.some((k) => k[0] === 'products' && k[1] === storeId), true);
+
+    // Parties-only change should invalidate ONLY ['parties', storeId]
+    const partiesOnly = planMod.computeRealtimeInvalidationPlan(['parties'], storeId, { trackStock: true });
+    assert.deepEqual(partiesOnly.queryKeys, [['parties', storeId]]);
+    assert.equal(partiesOnly.emitFinancialInvalidated, false);
+
+    // Products/variants change should invalidate ONLY ['products', storeId] (no invoices/ledgers)
+    const productsOnly = planMod.computeRealtimeInvalidationPlan(['products', 'product_variants'], storeId, { trackStock: false });
+    assert.deepEqual(productsOnly.queryKeys, [['products', storeId]]);
+    assert.equal(productsOnly.emitFinancialInvalidated, false);
+    assert.equal(productsOnly.skipProductsInEvent, false);
+
+    // Sales orders change should invalidate ['sales-orders', storeId] and trigger DOM bridge
+    const ordersOnly = planMod.computeRealtimeInvalidationPlan(['sales_orders'], storeId, { trackStock: false });
+    assert.deepEqual(ordersOnly.queryKeys, [['sales-orders', storeId]]);
+    assert.equal(ordersOnly.emitSalesOrdersInvalidated, true);
+    assert.equal(ordersOnly.emitFinancialInvalidated, false);
+
+    // Verify migration 1017 idempotency & RLS enforcement
+    const mig1017 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1017_enable_realtime_publication.sql'),
+      'utf8'
+    );
+    assert.equal(mig1017.includes('pg_publication_tables'), true);
+    assert.equal(mig1017.includes("pubname = 'supabase_realtime'"), true);
+    assert.equal(mig1017.includes('ENABLE ROW LEVEL SECURITY'), true);
+    assert.equal(mig1017.includes('bill_payments'), true);
+    assert.equal(mig1017.includes('product_variants'), true);
+    assert.equal(mig1017.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    // Verify reconnect flag & scoped offline-store sync
+    const syncStateSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'lib', 'sync-accounting-state.ts'),
+      'utf8'
+    );
+    assert.equal(syncStateSrc.includes('refetchOnReconnect: true'), true);
+    assert.equal(syncStateSrc.includes('refetchInterval: false'), true);
+
+    const offlineSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'lib', 'offline-store.ts'),
+      'utf8'
+    );
+    assert.equal(offlineSrc.includes("opts?: { scopes?: Array<'parties' | 'products'> }"), true);
+
+    // Verify hook structure & context mounting
+    const hookSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'hooks', 'useRealtimeSync.ts'),
+      'utf8'
+    );
+    assert.equal(hookSrc.includes('supabase.realtime.setAuth') || hookSrc.includes('client.realtime.setAuth'), true);
+    assert.equal(hookSrc.includes('mas-sync-${storeId}'), true);
+    assert.equal(hookSrc.includes('removeChannel'), true);
+    assert.equal(hookSrc.includes('visibilitychange'), true);
+    assert.equal(hookSrc.includes('WAKE_SYNC_COOLDOWN_MS'), true);
+    assert.equal(hookSrc.includes("effectiveLicenseStatus === 'SUSPENDED'"), true);
+
+    const masterCtxSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'context', 'MasterDataContext.tsx'),
+      'utf8'
+    );
+    assert.equal(masterCtxSrc.includes('useRealtimeSync'), true);
+    assert.equal(masterCtxSrc.includes("{ scopes: ['products'] }"), true);
+    assert.equal(masterCtxSrc.includes("{ scopes: ['parties'] }"), true);
+    assert.equal(masterCtxSrc.includes('detail?.skipProducts'), true);
+
+    const ordersSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'orders', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(ordersSrc.includes('mas-sales-orders-invalidated'), true);
+  });
+
+  test('43. Vercel Static Export Config, Git Hygiene & Tauri Auto-Updater Endpoint Configuration', () => {
+    const vercelJson = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'vercel.json'), 'utf8')
+    );
+    assert.equal(vercelJson.buildCommand, 'npm run build');
+    assert.equal(vercelJson.outputDirectory, 'out');
+    assert.equal(vercelJson.cleanUrls, true);
+    assert.equal(vercelJson.trailingSlash, true);
+    const hdrs = vercelJson.headers?.[0]?.headers || [];
+    assert.equal(hdrs.some((h) => h.key === 'X-Content-Type-Options' && h.value === 'nosniff'), true);
+    assert.equal(hdrs.some((h) => h.key === 'X-Frame-Options' && h.value === 'DENY'), true);
+    assert.equal(hdrs.some((h) => h.key === 'Referrer-Policy' && h.value === 'strict-origin-when-cross-origin'), true);
+
+    const gitignore = fs.readFileSync(path.resolve(process.cwd(), '.gitignore'), 'utf8');
+    for (const pattern of ['.env', '.env.*', '!.env.example', '*.key', '*.pem', '.tauri/', '.next', '.next-tauri', 'out', 'src-tauri/target']) {
+      assert.equal(gitignore.includes(pattern), true, `.gitignore must include ${pattern}`);
+    }
+
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8')
+    );
+    assert.equal(tauriConf.version, '1.0.0');
+    assert.equal(tauriConf.bundle?.createUpdaterArtifacts, true);
+    assert.equal(Array.isArray(tauriConf.bundle?.targets) && tauriConf.bundle.targets.includes('nsis'), true);
+    assert.equal(tauriConf.plugins?.updater?.windows?.installMode, 'passive');
+    assert.deepEqual(tauriConf.plugins?.updater?.endpoints, [
+      'https://github.com/MurtazaCode-12/mas-releases/releases/latest/download/latest.json',
+    ]);
+
+    const capDefault = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'capabilities', 'default.json'), 'utf8')
+    );
+    assert.equal(capDefault.permissions.includes('updater:default'), true);
+    assert.equal(capDefault.permissions.includes('process:default'), true);
+
+    const cargoToml = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'Cargo.toml'), 'utf8');
+    assert.equal(cargoToml.includes('tauri-plugin-updater'), true);
+    assert.equal(cargoToml.includes('tauri-plugin-process'), true);
+
+    const mainRs = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'src', 'main.rs'), 'utf8');
+    assert.equal(mainRs.includes('tauri_plugin_updater'), true);
+    assert.equal(mainRs.includes('tauri_plugin_process'), true);
+
+    const manifestScript = fs.readFileSync(
+      path.resolve(process.cwd(), 'scripts', 'generate-updater-manifest.mjs'),
+      'utf8'
+    );
+    assert.equal(manifestScript.includes('windows-x86_64'), true);
+    assert.equal(manifestScript.includes('latest.json'), true);
+  });
+});

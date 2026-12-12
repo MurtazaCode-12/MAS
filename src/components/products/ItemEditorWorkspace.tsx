@@ -1,0 +1,1118 @@
+'use client';
+
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  Package,
+  Layers,
+  Plus,
+  Trash2,
+  Check,
+  X,
+  CornerDownLeft,
+  AlertCircle,
+  Eye,
+  EyeOff,
+} from 'lucide-react';
+import {
+  CachedProduct,
+  CachedProductVariant,
+  generateUUID,
+  isValidUUID,
+  generateNextItemCode,
+  generateVariantCode,
+  getUomIdByCode,
+} from '@/lib/offline-store';
+import { toPaise, toRupees, computePercentagePaise } from '@/lib/money';
+import { itemSchema, formatZodError } from '@/lib/validators';
+import { useTenantConfig } from '@/context/TenantConfigContext';
+
+export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'NOS', 'MTR', 'KG', 'PKT', 'ROLL', 'LTR'] as const;
+export const ITEM_GST_SLABS = [0, 5, 12, 18, 28] as const;
+
+const CATEGORY_OPTIONS = [
+  'Lighting & Fixtures',
+  'Switches & Sockets',
+  'Wires & Cables',
+  'Fittings & Valves',
+  'Distribution & MCB',
+  'General Hardware',
+];
+
+interface EditableVariantRow {
+  id: string;
+  variant_code: string;
+  variant_type: string;
+  size: string;
+  uom: string;
+  hsn_code: string;
+  gst_rate: number;
+  taxable_rate_str: string;
+  memo_rate_str: string;
+  purchase_rate_str: string;
+  stock_str: string;
+  is_hidden: boolean;
+}
+
+interface ItemEditorWorkspaceProps {
+  mode: 'CREATE' | 'EDIT';
+  initialProduct?: CachedProduct | null;
+  existingProducts: CachedProduct[];
+  trackStock: boolean;
+  onSave: (savedProduct: CachedProduct) => Promise<void> | void;
+  onDelete?: (product: CachedProduct) => void;
+  onClose: () => void;
+}
+
+function buildBlankRow(
+  itemCode: string,
+  rowIndex: number,
+  defaults?: Partial<EditableVariantRow>
+): EditableVariantRow {
+  return {
+    id: generateUUID(),
+    variant_code: generateVariantCode(itemCode, rowIndex),
+    variant_type: defaults?.variant_type ?? '',
+    size: defaults?.size ?? '',
+    uom: defaults?.uom ?? 'PCS',
+    hsn_code: defaults?.hsn_code ?? '',
+    gst_rate: defaults?.gst_rate ?? 18,
+    taxable_rate_str: defaults?.taxable_rate_str ?? '',
+    memo_rate_str: defaults?.memo_rate_str ?? '',
+    purchase_rate_str: defaults?.purchase_rate_str ?? '',
+    stock_str: defaults?.stock_str ?? '0',
+    is_hidden: defaults?.is_hidden ?? false,
+  };
+}
+
+export default function ItemEditorWorkspace({
+  mode,
+  initialProduct,
+  existingProducts,
+  trackStock,
+  onSave,
+  onDelete,
+  onClose,
+}: ItemEditorWorkspaceProps) {
+  const { isReadOnlyLicense } = useTenantConfig();
+  const itemCode =
+    mode === 'EDIT' && initialProduct
+      ? (initialProduct.item_code || initialProduct.sku || generateNextItemCode(existingProducts))
+      : generateNextItemCode(existingProducts);
+
+  const [itemName, setItemName] = useState<string>(initialProduct?.name || '');
+  const [categoryName, setCategoryName] = useState<string>(initialProduct?.category_name || 'General Hardware');
+  const [itemClass, setItemClass] = useState<'GOODS' | 'SERVICE' | 'BUNDLE'>(
+    ((initialProduct as any)?.item_class as 'GOODS' | 'SERVICE' | 'BUNDLE') || 'GOODS'
+  );
+  const [marathiEnabled, setMarathiEnabled] = useState<boolean>(
+    Boolean((initialProduct as any)?.marathi_enabled || (initialProduct as any)?.marathi_name)
+  );
+  const [marathiName, setMarathiName] = useState<string>((initialProduct as any)?.marathi_name || '');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [emptyEnterArmedRow, setEmptyEnterArmedRow] = useState<number | null>(null);
+  const [showHiddenTypes, setShowHiddenTypes] = useState<boolean>(true);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const [rows, setRows] = useState<EditableVariantRow[]>(() => {
+    if (mode === 'EDIT' && initialProduct) {
+      const defaultTier = initialProduct.tiers?.find((t) => t.is_default_sales_uom) || initialProduct.tiers?.[0];
+      const fallbackTaxable = initialProduct.taxable_rate_paise || defaultTier?.retail_price_paise || 0;
+      const fallbackMemo = initialProduct.memo_rate_paise || defaultTier?.memo_rate_paise || fallbackTaxable;
+      const fallbackPurchase = initialProduct.purchase_rate_paise || 0;
+      const fallbackUom = initialProduct.base_uom_code || defaultTier?.uom_code || 'PCS';
+      const fallbackHsn = initialProduct.hsn_code || '';
+      const fallbackGst = initialProduct.gst_rate ?? 18;
+
+      if (initialProduct.variants && initialProduct.variants.length > 0) {
+        return initialProduct.variants.map((v, idx) => ({
+          id: v.id || generateUUID(),
+          variant_code: v.variant_code || generateVariantCode(itemCode, idx),
+          variant_type: v.variant_type || 'Standard',
+          size: v.size || 'Standard',
+          uom: v.uom || fallbackUom,
+          hsn_code: v.hsn_code || fallbackHsn,
+          gst_rate: v.gst_rate ?? fallbackGst,
+          taxable_rate_str: v.taxable_rate_paise ? toRupees(v.taxable_rate_paise) : toRupees(fallbackTaxable),
+          memo_rate_str: v.memo_rate_paise ? toRupees(v.memo_rate_paise) : toRupees(fallbackMemo),
+          purchase_rate_str: v.purchase_rate_paise ? toRupees(v.purchase_rate_paise) : toRupees(fallbackPurchase),
+          stock_str: String(v.current_stock_base_qty ?? 0),
+          is_hidden: Boolean(v.is_hidden),
+        }));
+      }
+
+      return [
+        {
+          id: generateUUID(),
+          variant_code: generateVariantCode(itemCode, 0),
+          variant_type: 'Standard',
+          size: 'Standard',
+          uom: fallbackUom,
+          hsn_code: fallbackHsn,
+          gst_rate: fallbackGst,
+          taxable_rate_str: toRupees(fallbackTaxable),
+          memo_rate_str: toRupees(fallbackMemo),
+          purchase_rate_str: toRupees(fallbackPurchase),
+          stock_str: String(initialProduct.current_stock_base_qty ?? 0),
+          is_hidden: false,
+        },
+      ];
+    }
+
+    return [buildBlankRow(itemCode, 0)];
+  });
+
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  // Flat ref map for matrix cells: `${rowIdx}-${colIdx}`
+  const cellRefs = useRef<Record<string, HTMLInputElement | HTMLSelectElement | null>>({});
+
+  const maxColIdx = trackStock ? 8 : 7;
+
+  useEffect(() => {
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+      if (mode === 'EDIT') {
+        nameInputRef.current?.select();
+      }
+    }, 40);
+  }, [mode]);
+
+  const focusCell = useCallback((rowIdx: number, colIdx: number) => {
+    setTimeout(() => {
+      const el = cellRefs.current[`${rowIdx}-${colIdx}`];
+      if (el) {
+        el.focus();
+        if (el instanceof HTMLInputElement) {
+          el.select();
+        }
+      }
+    }, 15);
+  }, []);
+
+  const updateRowField = (rowIdx: number, field: keyof EditableVariantRow, value: string | number | boolean) => {
+    setEmptyEnterArmedRow(null);
+    setRows((prev) => {
+      const next = [...prev];
+      next[rowIdx] = { ...next[rowIdx], [field]: value };
+      return next;
+    });
+  };
+
+  const appendNewRowAndFocus = useCallback(
+    (sourceRow?: EditableVariantRow) => {
+      setRows((prev) => {
+        const nextIdx = prev.length;
+        const newRow = buildBlankRow(itemCode, nextIdx, {
+          uom: sourceRow?.uom || 'PCS',
+          hsn_code: sourceRow?.hsn_code || '',
+          gst_rate: sourceRow?.gst_rate ?? 18,
+        });
+        return [...prev, newRow];
+      });
+      setEmptyEnterArmedRow(null);
+      focusCell(rows.length, 0);
+    },
+    [itemCode, rows.length, focusCell]
+  );
+
+  const removeRow = (rowIdx: number) => {
+    setEmptyEnterArmedRow(null);
+    setRows((prev) => {
+      if (prev.length <= 1) return [buildBlankRow(itemCode, 0)];
+      const filtered = prev.filter((_, i) => i !== rowIdx);
+      return filtered.map((r, i) => ({
+        ...r,
+        variant_code: generateVariantCode(itemCode, i),
+      }));
+    });
+  };
+
+  const isRowBlankForSubmit = (r: EditableVariantRow): boolean => {
+    return (
+      !r.variant_type.trim() &&
+      !r.size.trim() &&
+      (!r.taxable_rate_str.trim() || parseFloat(r.taxable_rate_str) === 0) &&
+      (!r.memo_rate_str.trim() || parseFloat(r.memo_rate_str) === 0)
+    );
+  };
+
+  const handleSaveItem = useCallback(async () => {
+    if (isSaving) return;
+    setErrorMsg(null);
+
+    if (!itemName.trim()) {
+      setErrorMsg('Please enter an Item Name before saving.');
+      nameInputRef.current?.focus();
+      return;
+    }
+
+    // Filter out blank trailing empty rows if there is at least one populated row
+    let effectiveRows = rows.filter((r) => !isRowBlankForSubmit(r));
+    if (effectiveRows.length === 0) {
+      effectiveRows = [
+        {
+          ...rows[0],
+          variant_type: rows[0]?.variant_type.trim() || 'Standard',
+          size: rows[0]?.size.trim() || 'Standard',
+        },
+      ];
+    }
+
+    // Validate HSN codes if provided (allow blank or 4-8 digits)
+    for (let i = 0; i < effectiveRows.length; i++) {
+      const hsn = effectiveRows[i].hsn_code.trim();
+      if (hsn && !/^\d{4,8}$/.test(hsn)) {
+        setErrorMsg(`Row ${i + 1}: HSN / SAC Code must be 4 to 8 numeric digits (or leave blank).`);
+        focusCell(i, 3);
+        return;
+      }
+    }
+
+    setIsSaving(true);
+    try {
+      const productId =
+        mode === 'EDIT' && initialProduct && isValidUUID(initialProduct.id)
+          ? initialProduct.id
+          : generateUUID();
+
+      const preparedVariants: CachedProductVariant[] = effectiveRows.map((r, idx) => {
+        const taxablePaise = toPaise(parseFloat(r.taxable_rate_str) || 0);
+        const memoPaise = toPaise(
+          parseFloat(r.memo_rate_str !== '' ? r.memo_rate_str : r.taxable_rate_str) || 0
+        );
+        const purchasePaise = toPaise(parseFloat(r.purchase_rate_str) || 0);
+        const stockQty = trackStock ? Math.max(0, parseFloat(r.stock_str) || 0) : 0;
+        const vCode = generateVariantCode(itemCode, idx);
+
+        return {
+          id: isValidUUID(r.id) ? r.id : generateUUID(),
+          product_id: productId,
+          variant_code: vCode,
+          variant_type: r.variant_type.trim() || 'Standard',
+          size: r.size.trim() || 'Standard',
+          uom: r.uom || 'PCS',
+          sku: vCode,
+          hsn_code: r.hsn_code.trim(),
+          gst_rate: Number(r.gst_rate ?? 18),
+          purchase_rate_paise: purchasePaise,
+          taxable_rate_paise: taxablePaise,
+          memo_rate_paise: memoPaise,
+          current_stock_base_qty: stockQty,
+          is_hidden: Boolean(r.is_hidden),
+        };
+      });
+
+      const primary = preparedVariants[0];
+      const parsedItem = itemSchema.safeParse({
+        name: itemName,
+        taxable_rate_paise: primary.taxable_rate_paise,
+        memo_rate_paise: primary.memo_rate_paise,
+        gst_rate: primary.gst_rate,
+        variants: preparedVariants,
+      });
+      if (!parsedItem.success) {
+        setErrorMsg(formatZodError(parsedItem.error));
+        setIsSaving(false);
+        return;
+      }
+      const primaryUom = primary.uom || 'PCS';
+      const primaryUomId = getUomIdByCode(primaryUom);
+      const totalVariantStock = trackStock
+        ? preparedVariants.reduce((sum, v) => sum + (Number(v.current_stock_base_qty) || 0), 0)
+        : initialProduct?.current_stock_base_qty || 0;
+
+      const existingTiers = initialProduct?.tiers || [];
+      const updatedTiers =
+        existingTiers.length > 0
+          ? existingTiers.map((t) =>
+              t.is_default_sales_uom || t.tier_level === 1
+                ? {
+                    ...t,
+                    uom_id: primaryUomId,
+                    uom_code: primaryUom,
+                    uom_name: primaryUom,
+                    retail_price_paise: primary.taxable_rate_paise,
+                    taxable_rate_paise: primary.taxable_rate_paise,
+                    memo_rate_paise: primary.memo_rate_paise,
+                    wholesale_price_paise:
+                      primary.purchase_rate_paise && primary.purchase_rate_paise > 0
+                        ? primary.purchase_rate_paise
+                        : computePercentagePaise(primary.taxable_rate_paise, 90),
+                    mrp_paise: computePercentagePaise(primary.taxable_rate_paise, 115),
+                  }
+                : t
+            )
+          : [
+              {
+                uom_id: primaryUomId,
+                uom_code: primaryUom,
+                uom_name: primaryUom,
+                tier_level: 1,
+                conversion_multiplier: 1,
+                is_default_sales_uom: true,
+                retail_price_paise: primary.taxable_rate_paise,
+                taxable_rate_paise: primary.taxable_rate_paise,
+                memo_rate_paise: primary.memo_rate_paise,
+                wholesale_price_paise:
+                  primary.purchase_rate_paise && primary.purchase_rate_paise > 0
+                    ? primary.purchase_rate_paise
+                    : computePercentagePaise(primary.taxable_rate_paise, 90),
+                mrp_paise: computePercentagePaise(primary.taxable_rate_paise, 115),
+              },
+            ];
+
+      const savedProduct: CachedProduct = {
+        ...(initialProduct || {}),
+        id: productId,
+        item_code: itemCode,
+        sku: itemCode,
+        name: itemName.trim(),
+        category_name: categoryName.trim() || 'General Hardware',
+        ...(itemClass ? { item_class: itemClass } : {}),
+        ...(marathiEnabled && marathiName.trim()
+          ? { marathi_enabled: true, marathi_name: marathiName.trim() }
+          : { marathi_enabled: false }),
+        hsn_code: primary.hsn_code || initialProduct?.hsn_code || '',
+        gst_rate: primary.gst_rate ?? 18,
+        base_uom_id: primaryUomId,
+        base_uom_code: primaryUom,
+        current_stock_base_qty: totalVariantStock,
+        taxable_rate_paise: primary.taxable_rate_paise,
+        memo_rate_paise: primary.memo_rate_paise,
+        purchase_rate_paise: primary.purchase_rate_paise,
+        variants: preparedVariants,
+        sizes: [], // Canonical Type & Size matrix lives in variants without shadow sizes
+        tiers: updatedTiers,
+      };
+
+      await onSave(savedProduct);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to save item to Supabase.');
+    } finally {
+      setIsSaving(false);
+    }
+  }, [isSaving, itemName, rows, trackStock, mode, initialProduct, itemCode, categoryName, onSave, focusCell]);
+
+  const handleCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
+    rowIdx: number,
+    colIdx: number
+  ) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
+      e.preventDefault();
+      handleSaveItem();
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+
+      if (e.shiftKey) {
+        if (colIdx > 0) {
+          focusCell(rowIdx, colIdx - 1);
+        } else if (rowIdx > 0) {
+          focusCell(rowIdx - 1, maxColIdx);
+        } else {
+          nameInputRef.current?.focus();
+        }
+        return;
+      }
+
+      const currentRow = rows[rowIdx];
+      // Double-Enter on an empty row jumps straight to Save Item
+      if (colIdx === 0 && isRowBlankForSubmit(currentRow)) {
+        if (emptyEnterArmedRow === rowIdx) {
+          setEmptyEnterArmedRow(null);
+          saveButtonRef.current?.focus();
+          handleSaveItem();
+          return;
+        } else {
+          setEmptyEnterArmedRow(rowIdx);
+          return;
+        }
+      }
+
+      setEmptyEnterArmedRow(null);
+
+      if (colIdx < maxColIdx) {
+        focusCell(rowIdx, colIdx + 1);
+      } else {
+        // Last column (Stock if trackStock=true, Purchase Rate if trackStock=false)
+        if (rowIdx === rows.length - 1) {
+          appendNewRowAndFocus(currentRow);
+        } else {
+          focusCell(rowIdx + 1, 0);
+        }
+      }
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 mas-overlay-scrim flex items-center justify-center p-2 sm:p-4 select-none animate-in fade-in duration-150 ease-out"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onClose();
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          handleSaveItem();
+        }
+      }}
+    >
+      <div className="mas-editor-surface w-full sm:w-[96vw] max-w-7xl h-[94vh] sm:h-[92vh] bg-white rounded-xl border border-[#E2E8F0] shadow-2xl flex flex-col overflow-hidden">
+        {/* Top Workspace Header */}
+        <div className="bg-[#0F172A] text-white px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0 border-b border-slate-800">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="bg-[#1E40AF] p-2 rounded-lg shrink-0">
+              <Package className="w-5 h-5 text-white" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center space-x-2.5 flex-wrap">
+                <h2 className="font-bold text-base tracking-tight">
+                  {mode === 'EDIT' ? 'Edit Item Master' : 'Create New Item Master'}
+                </h2>
+                <span className="bg-[#1E40AF] text-white font-mono font-bold text-xs px-2.5 py-0.5 rounded-full">
+                  {itemCode}
+                </span>
+              </div>
+              <p className="hidden sm:flex text-xs text-slate-300 mt-0.5 items-center space-x-2">
+                <CornerDownLeft className="w-3.5 h-3.5 text-amber-400" />
+                <span>
+                  100% Enter-Driven Grid &bull; Double-Enter on empty row to Save &bull; Ctrl+S to Save
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors duration-150 cursor-pointer"
+            title="Close (Esc)"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Error / Armed Banner */}
+        {errorMsg && (
+          <div className="bg-[#FEF2F2] border-b border-red-200 text-[#B91C1C] px-4 sm:px-6 py-2.5 flex items-center space-x-2 text-sm font-semibold shrink-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+        {emptyEnterArmedRow !== null && !errorMsg && (
+          <div className="bg-[#FFFBEB] border-b border-amber-200 text-[#B45309] px-4 sm:px-6 py-2 flex items-center justify-between text-sm font-bold shrink-0">
+            <span>
+              Empty row #{emptyEnterArmedRow + 1} detected &mdash; press{' '}
+              <kbd className="bg-amber-200 px-1.5 py-0.5 rounded font-mono">Enter</kbd> once more to jump straight to{' '}
+              <strong>Save Item</strong>!
+            </span>
+          </div>
+        )}
+
+        {/* Top Card: Item Code, Product Name, Category, Item Class & Marathi Name Toggle */}
+        <div className="bg-[#F8FAFC] border-b border-[#E2E8F0] px-4 sm:px-6 py-4 grid grid-cols-12 gap-3 lg:gap-4 items-end shrink-0">
+          <div className="col-span-6 sm:col-span-4 lg:col-span-2">
+            <label className="block mas-label mb-1.5">Item Code</label>
+            <div className="h-[44px] lg:h-10 px-3 bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] flex items-center font-mono font-semibold text-[16px] text-[#0F172A] select-text">
+              {itemCode}
+            </div>
+          </div>
+
+          <div className="col-span-6 sm:col-span-4 lg:col-span-2">
+            <label className="block mas-label mb-1.5">Item Class</label>
+            <select
+              value={itemClass}
+              onChange={(e) => setItemClass(e.target.value as 'GOODS' | 'SERVICE' | 'BUNDLE')}
+              className="w-full h-[44px] lg:h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
+            >
+              <option value="GOODS">Goods</option>
+              <option value="SERVICE">Service</option>
+              <option value="BUNDLE">Bundle</option>
+            </select>
+          </div>
+
+          <div className="col-span-12 sm:col-span-4 lg:col-span-3">
+            <label className="block mas-label mb-1.5">Category</label>
+            <select
+              value={categoryName}
+              onChange={(e) => setCategoryName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  focusCell(0, 0);
+                }
+              }}
+              className="w-full h-[44px] lg:h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
+            >
+              {!CATEGORY_OPTIONS.includes(categoryName) && categoryName && (
+                <option value={categoryName}>{categoryName}</option>
+              )}
+              {CATEGORY_OPTIONS.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="col-span-12 lg:col-span-5">
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="mas-label">Product Name *</label>
+              <label className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#2563EB] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={marathiEnabled}
+                  onChange={(e) => setMarathiEnabled(e.target.checked)}
+                  className="w-4 h-4 rounded text-[#2563EB]"
+                />
+                <span>Marathi Name</span>
+              </label>
+            </div>
+            <input
+              ref={nameInputRef}
+              type="text"
+              value={itemName}
+              onChange={(e) => setItemName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (itemName.trim()) {
+                    focusCell(0, 0);
+                  }
+                }
+              }}
+              placeholder="e.g. Anchor Roma Modular Switch / Polycab Wire"
+              className="w-full h-[44px] lg:h-10 px-3.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring"
+            />
+          </div>
+
+          {marathiEnabled && (
+            <div className="col-span-12">
+              <label className="block mas-label mb-1">Marathi Display Name (मराठी नाव)</label>
+              <input
+                type="text"
+                value={marathiName}
+                onChange={(e) => setMarathiName(e.target.value)}
+                placeholder="e.g. पॉलिकॅब वायर १.५ मिमी"
+                className="w-full h-[48px] px-3.5 bg-white border border-slate-300 rounded-lg text-[16px] lg:text-[17px] font-medium text-[#0F172A] mas-focus-ring"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Adaptive Type & Size Matrix (Desktop Spreadsheet | Tablet Sticky Type+Size | Mobile Stacked Variant Cards) */}
+        <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-5 bg-[#F8FAFC] md:bg-white">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 shrink-0">
+            <div className="flex items-center space-x-2">
+              <Layers className="w-4 h-4 text-[#1E40AF]" />
+              <h3 className="text-sm font-bold uppercase text-[#0F172A] tracking-wide">
+                Type &amp; Size Matrix ({rows.length} {rows.length === 1 ? 'Variant' : 'Variants'})
+              </h3>
+              <span className="hidden lg:inline text-xs text-[#475569]">
+                (Enter advances cell-by-cell; Enter on last cell appends next row)
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowHiddenTypes((prev) => !prev)}
+                className={`min-h-[44px] lg:h-10 px-3 rounded-[6px] border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  showHiddenTypes
+                    ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#2563EB]/40'
+                    : 'bg-white text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9]'
+                }`}
+                title="Toggle visibility of hidden variant types in this table"
+              >
+                {showHiddenTypes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                <span>Show Hidden Types ({rows.filter((r) => r.is_hidden).length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => appendNewRowAndFocus(rows[rows.length - 1])}
+                className="min-h-[44px] lg:h-10 bg-[#EFF6FF] hover:bg-blue-100 text-[#1E40AF] border border-blue-200 px-3.5 py-1.5 rounded-[6px] font-bold text-xs inline-flex items-center space-x-1.5 cursor-pointer transition-colors duration-150"
+              >
+                <Plus className="w-4 h-4" />
+                <span>+ Add Variant Row</span>
+              </button>
+            </div>
+          </div>
+
+          {/* MOBILE (<768px): Stacked Editable Variant Cards */}
+          <div className="md:hidden flex-1 overflow-y-auto space-y-3 pr-0.5">
+            {rows
+              .map((row, rIdx) => ({ row, rIdx }))
+              .filter(({ row }) => showHiddenTypes || !row.is_hidden)
+              .map(({ row, rIdx }) => (
+              <div
+                key={`mob-var-${row.id}`}
+                className={`border border-[#E2E8F0] rounded-[6px] p-4 space-y-3 ${
+                  row.is_hidden ? 'bg-[#F8FAFC] opacity-80' : 'bg-white'
+                }`}
+              >
+                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono font-bold bg-[#EFF6FF] text-[#1E40AF] px-2.5 py-0.5 rounded-full">
+                      Variant #{rIdx + 1}
+                    </span>
+                    <span className="text-xs font-mono font-semibold text-[#475569]">
+                      {generateVariantCode(itemCode, rIdx)}
+                    </span>
+                    {row.is_hidden && (
+                      <span className="text-[10px] font-bold uppercase bg-slate-200 text-[#475569] px-2 py-0.5 rounded-full">
+                        HIDDEN
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => updateRowField(rIdx, 'is_hidden', !row.is_hidden)}
+                      className={`min-h-[44px] px-2.5 rounded-[6px] border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
+                        row.is_hidden
+                          ? 'border-slate-300 bg-slate-100 text-[#475569]'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {row.is_hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{row.is_hidden ? 'Hidden' : 'Visible'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeRow(rIdx)}
+                      className="min-h-[44px] min-w-[44px] rounded-[6px] border border-red-200 bg-[#FEF2F2] text-[#B91C1C] flex items-center justify-center cursor-pointer"
+                      title="Remove Variant"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block mas-label mb-1">1. Type</label>
+                    <input
+                      type="text"
+                      value={row.variant_type}
+                      onChange={(e) => updateRowField(rIdx, 'variant_type', e.target.value)}
+                      placeholder="Heavy Duty"
+                      className="w-full h-[48px] px-3 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">2. Size</label>
+                    <input
+                      type="text"
+                      value={row.size}
+                      onChange={(e) => updateRowField(rIdx, 'size', e.target.value)}
+                      placeholder="15 Inch"
+                      className="w-full h-[48px] px-3 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">3. Unit</label>
+                    <select
+                      value={row.uom}
+                      onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
+                      className="w-full h-[48px] px-2.5 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    >
+                      {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
+                        <option value={row.uom}>{row.uom}</option>
+                      )}
+                      {ITEM_UOM_OPTIONS.map((u) => (
+                        <option key={u} value={u}>{u}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">4. HSN / SAC</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={8}
+                      value={row.hsn_code}
+                      onChange={(e) => updateRowField(rIdx, 'hsn_code', e.target.value.replace(/\D/g, ''))}
+                      placeholder="8536"
+                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">5. GST %</label>
+                    <select
+                      value={row.gst_rate}
+                      onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
+                      className="w-full h-[48px] px-2.5 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    >
+                      {ITEM_GST_SLABS.map((slab) => (
+                        <option key={slab} value={slab}>{slab}%</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">6. Tax Invoice Rate ₹</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={row.taxable_rate_str}
+                      onChange={(e) => updateRowField(rIdx, 'taxable_rate_str', e.target.value)}
+                      placeholder="0.00"
+                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#047857] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">7. Estimate Memo Rate ₹</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={row.memo_rate_str}
+                      onChange={(e) => updateRowField(rIdx, 'memo_rate_str', e.target.value)}
+                      placeholder="0.00"
+                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#1E40AF] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mas-label mb-1">8. Cost Rate ₹</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={row.purchase_rate_str}
+                      onChange={(e) => updateRowField(rIdx, 'purchase_rate_str', e.target.value)}
+                      placeholder="0.00"
+                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                    />
+                  </div>
+                  {trackStock && (
+                    <div className="col-span-2">
+                      <label className="block mas-label mb-1">9. Stock Qty</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={row.stock_str}
+                        onChange={(e) => updateRowField(rIdx, 'stock_str', e.target.value)}
+                        placeholder="0"
+                        className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* DESKTOP (>=1024px) & TABLET (768-1023px Sticky Type+Size Columns) MATRIX */}
+          <div className="hidden md:block flex-1 overflow-auto border border-[#E2E8F0] rounded-[6px]">
+            <table className="w-full text-left border-collapse min-w-[1140px]">
+              <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] sticky top-0 z-30 text-[12px] font-semibold text-[#475569]">
+                <tr>
+                  <th className="py-3 px-2.5 w-[155px] min-w-[155px] border-r border-[#E2E8F0] md:sticky md:left-0 lg:static md:z-30 bg-slate-50">
+                    1. Type
+                  </th>
+                  <th className="py-3 px-2.5 w-[135px] min-w-[135px] border-r border-[#E2E8F0] md:sticky md:left-[155px] lg:static md:z-30 bg-slate-50 md:shadow-[4px_0_8px_-4px_rgba(15,23,42,0.14)] lg:shadow-none">
+                    2. Size
+                  </th>
+                  <th className="py-3 px-2.5 w-28 border-r border-[#E2E8F0]">Var Code</th>
+                  <th className="py-3 px-2 w-24 border-r border-[#E2E8F0]">3. Unit</th>
+                  <th className="py-3 px-2 w-28 border-r border-[#E2E8F0]">4. HSN / SAC</th>
+                  <th className="py-3 px-2 w-24 border-r border-[#E2E8F0]">5. GST %</th>
+                  <th className="py-3 px-2.5 w-32 text-right border-r border-[#E2E8F0] bg-[#ECFDF5]/60 text-[#047857]">
+                    6. Tax Invoice ₹
+                  </th>
+                  <th className="py-3 px-2.5 w-32 text-right border-r border-[#E2E8F0] bg-[#EFF6FF]/60 text-[#1E40AF]">
+                    7. Estimate Memo ₹
+                  </th>
+                  <th className="py-3 px-2.5 w-32 text-right border-r border-[#E2E8F0]">
+                    8. Cost Rate ₹
+                  </th>
+                  {trackStock && (
+                    <th className="py-3 px-2.5 w-28 text-right border-r border-[#E2E8F0] bg-[#FFFBEB]/60 text-[#B45309]">
+                      9. Stock
+                    </th>
+                  )}
+                  <th className="py-3 px-2 w-28 text-center border-r border-[#E2E8F0]">Visibility</th>
+                  <th className="py-3 px-2 w-14 text-center">Del</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {rows
+                  .map((row, rIdx) => ({ row, rIdx }))
+                  .filter(({ row }) => showHiddenTypes || !row.is_hidden)
+                  .map(({ row, rIdx }) => (
+                  <tr
+                    key={row.id}
+                    className={`h-[44px] transition-colors ${
+                      emptyEnterArmedRow === rIdx
+                        ? 'bg-[#FFFBEB]'
+                        : row.is_hidden
+                        ? 'bg-[#F8FAFC] opacity-75 hover:bg-[#F1F5F9]'
+                        : 'bg-white hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    {/* 1. Type (Sticky on Tablet 768-1023px) */}
+                    <td className="p-1.5 border-r border-[#E2E8F0] md:sticky md:left-0 lg:static md:z-20 bg-white">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          ref={(el) => {
+                            cellRefs.current[`${rIdx}-0`] = el;
+                          }}
+                          type="text"
+                          value={row.variant_type}
+                          onChange={(e) => updateRowField(rIdx, 'variant_type', e.target.value)}
+                          onKeyDown={(e) => handleCellKeyDown(e, rIdx, 0)}
+                          placeholder="Heavy Duty MS"
+                          className="w-full h-10 px-2.5 text-[15px] font-semibold text-[#0F172A] bg-white border border-[#E2E8F0] rounded-[6px] mas-focus-ring"
+                        />
+                        {row.is_hidden && (
+                          <span className="shrink-0 text-[10px] font-bold uppercase bg-slate-200 text-[#475569] px-2 py-0.5 rounded-full">
+                            HIDDEN
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* 2. Size (Sticky on Tablet 768-1023px with subtle right divider shadow) */}
+                    <td className="p-1.5 border-r border-[#E2E8F0] md:sticky md:left-[155px] lg:static md:z-20 bg-white md:shadow-[4px_0_8px_-4px_rgba(15,23,42,0.14)] lg:shadow-none">
+                      <input
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-1`] = el;
+                        }}
+                        type="text"
+                        value={row.size}
+                        onChange={(e) => updateRowField(rIdx, 'size', e.target.value)}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 1)}
+                        placeholder="15 Inch"
+                        className="w-full h-11 px-2.5 text-[16px] lg:text-[17px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
+                    </td>
+
+                    {/* Auto-generated Variant Code */}
+                    <td className="px-2.5 py-1.5 border-r border-[#E2E8F0] font-mono text-xs font-bold text-[#475569] bg-slate-50/70 whitespace-nowrap">
+                      {generateVariantCode(itemCode, rIdx)}
+                    </td>
+
+                    {/* 3. Unit (UOM) */}
+                    <td className="p-1.5 border-r border-[#E2E8F0]">
+                      <select
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-2`] = el;
+                        }}
+                        value={row.uom}
+                        onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 2)}
+                        className="w-full h-11 px-2 text-[16px] font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
+                      >
+                        {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
+                          <option value={row.uom}>{row.uom}</option>
+                        )}
+                        {ITEM_UOM_OPTIONS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+
+                    {/* 4. HSN / SAC Code */}
+                    <td className="p-1.5 border-r border-[#E2E8F0]">
+                      <input
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-3`] = el;
+                        }}
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={8}
+                        value={row.hsn_code}
+                        onChange={(e) => updateRowField(rIdx, 'hsn_code', e.target.value.replace(/\D/g, ''))}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 3)}
+                        placeholder="8536"
+                        className="w-full h-11 px-2 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
+                    </td>
+
+                    {/* 5. GST % */}
+                    <td className="p-1.5 border-r border-[#E2E8F0]">
+                      <select
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-4`] = el;
+                        }}
+                        value={row.gst_rate}
+                        onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 4)}
+                        className="w-full h-11 px-1.5 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
+                      >
+                        {ITEM_GST_SLABS.map((slab) => (
+                          <option key={slab} value={slab}>
+                            {slab}%
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+
+                    {/* 6. Tax Invoice Rate */}
+                    <td className="p-1.5 border-r border-[#E2E8F0] bg-[#ECFDF5]/30">
+                      <input
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-5`] = el;
+                        }}
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={row.taxable_rate_str}
+                        onChange={(e) => updateRowField(rIdx, 'taxable_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 5)}
+                        placeholder="0.00"
+                        className="w-full h-11 px-2.5 text-[16px] font-mono font-bold text-right tabular-nums text-[#047857] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
+                    </td>
+
+                    {/* 7. Estimate Memo Rate */}
+                    <td className="p-1.5 border-r border-[#E2E8F0] bg-[#EFF6FF]/30">
+                      <input
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-6`] = el;
+                        }}
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={row.memo_rate_str}
+                        onChange={(e) => updateRowField(rIdx, 'memo_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 6)}
+                        placeholder="0.00"
+                        className="w-full h-11 px-2.5 text-[16px] font-mono font-bold text-right tabular-nums text-[#1E40AF] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
+                    </td>
+
+                    {/* 8. Cost Rate */}
+                    <td className="p-1.5 border-r border-[#E2E8F0]">
+                      <input
+                        ref={(el) => {
+                          cellRefs.current[`${rIdx}-7`] = el;
+                        }}
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={row.purchase_rate_str}
+                        onChange={(e) => updateRowField(rIdx, 'purchase_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleCellKeyDown(e, rIdx, 7)}
+                        placeholder="0.00"
+                        className="w-full h-11 px-2.5 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
+                    </td>
+
+                    {/* 9. Stock Qty (only when trackStock === true) */}
+                    {trackStock && (
+                      <td className="p-1.5 border-r border-[#E2E8F0] bg-[#FFFBEB]/30">
+                        <input
+                          ref={(el) => {
+                            cellRefs.current[`${rIdx}-8`] = el;
+                          }}
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={row.stock_str}
+                          onChange={(e) => updateRowField(rIdx, 'stock_str', e.target.value)}
+                          onKeyDown={(e) => handleCellKeyDown(e, rIdx, 8)}
+                          placeholder="0"
+                          className="w-full h-11 px-2.5 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                        />
+                      </td>
+                    )}
+
+                    {/* Visibility Toggle Switch (Visible / Hidden) */}
+                    <td className="p-1.5 text-center border-r border-[#E2E8F0]">
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        role="switch"
+                        aria-checked={!row.is_hidden}
+                        onClick={() => updateRowField(rIdx, 'is_hidden', !row.is_hidden)}
+                        className={`min-h-[36px] px-2.5 rounded-[6px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                          row.is_hidden
+                            ? 'bg-slate-100 border-slate-300 text-[#475569] hover:bg-slate-200'
+                            : 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                        }`}
+                        title={row.is_hidden ? 'Hidden from Billing & Pickers — click to show' : 'Visible in Billing & Pickers — click to hide'}
+                      >
+                        {row.is_hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{row.is_hidden ? 'Hidden' : 'Visible'}</span>
+                      </button>
+                    </td>
+
+                    {/* Delete Row */}
+                    <td className="p-1.5 text-center">
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={() => removeRow(rIdx)}
+                        className="min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] inline-flex items-center justify-center text-slate-400 hover:text-[#B91C1C] rounded-lg hover:bg-[#FEF2F2] transition-colors cursor-pointer"
+                        title="Remove Variant Row"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Footer Action Bar */}
+        <div className="bg-[#F8FAFC] border-t border-[#E2E8F0] px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div>
+            {mode === 'EDIT' && initialProduct && onDelete ? (
+              <button
+                type="button"
+                onClick={() => onDelete(initialProduct)}
+                className="min-h-[44px] px-4 py-2 border border-red-200 bg-[#FEF2F2] text-[#B91C1C] hover:bg-red-100 rounded-lg font-bold text-sm flex items-center space-x-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete Item</span>
+              </button>
+            ) : (
+              <span className="text-xs text-[#475569] font-medium">
+                {trackStock
+                  ? 'Stock Tracking Active: Stock column saved per variant.'
+                  : 'Non-Stock Mode: Stock columns hidden across Item Master and Billing.'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center space-x-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] lg:h-10 px-4 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] rounded-[6px] font-semibold text-xs cursor-pointer"
+            >
+              Cancel (Esc)
+            </button>
+            <button
+              ref={saveButtonRef}
+              type="button"
+              disabled={isSaving || isReadOnlyLicense}
+              onClick={handleSaveItem}
+              title={isReadOnlyLicense ? 'Disabled in Read-Only Support / Restricted Mode' : undefined}
+              className="min-h-[44px] lg:h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[6px] font-semibold text-xs flex items-center space-x-2 cursor-pointer transition-colors duration-150 ease-out"
+            >
+              <Check className="w-4 h-4" />
+              <span>{isSaving ? 'Saving...' : mode === 'EDIT' ? 'Save Item Changes' : 'Save Item'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
