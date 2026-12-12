@@ -20,6 +20,7 @@ import {
 import { syncPendingInvoices, getPendingOfflineInvoices } from '@/lib/offline-store';
 import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { normalizeAppPath } from '@/lib/route-path';
 import { useAuth } from '@/context/AuthContext';
 import { MasLogo } from '@/components/BrandLogo';
 
@@ -68,7 +69,7 @@ interface HeaderProps {
 }
 
 export default function Header({ onOpenSidebar }: HeaderProps) {
-  const pathname = usePathname();
+  const pathname = normalizeAppPath(usePathname());
   const router = useRouter();
   const { user, profile, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading, signOut } = useAuth();
   const headerRef = useRef<HTMLElement>(null);

@@ -25,13 +25,14 @@ import {
 import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { isRouteEnabled } from '@/config/feature-flags';
+import { normalizeAppPath } from '@/lib/route-path';
 
 /**
  * Mobile Phone (<768px) Bottom 5-Tab Navigation Bar (`60px` + safe area)
  * Tabs: Billing, All Bills, Parties, Stock, More drawer (Accounts/Tally/Reports/Settings).
  */
 export default function MobileBottomNav() {
-  const pathname = usePathname();
+  const pathname = normalizeAppPath(usePathname());
   const { user, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading, signOut } = useAuth();
   const { activeStore, storesList, switchActiveStore, hasFeature } = useTenantConfig();
   const [moreOpen, setMoreOpen] = useState(false);

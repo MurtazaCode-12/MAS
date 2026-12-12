@@ -143,8 +143,8 @@ interface StaffRoleContextType {
 const StaffRoleContext = createContext<StaffRoleContextType | null>(null);
 
 export function StaffRoleProvider({ children }: { children: React.ReactNode }) {
-  const { activeStore } = useTenantConfig();
-  const { user, isSuperAdmin } = useAuth();
+  const { activeStore, isLoading: isTenantLoading } = useTenantConfig();
+  const { user, session, isAuthInitialized, isSuperAdmin } = useAuth();
   const [activeStaff, setActiveStaff] = useState<StaffMember>(INITIAL_DEFAULT_STAFF);
   const [staffMembers, setStaffMembers] = useState<StaffMember[]>([INITIAL_DEFAULT_STAFF]);
   const [membershipRole, setMembershipRole] = useState<UserStoreRole | null>('OWNER');
@@ -154,6 +154,20 @@ export function StaffRoleProvider({ children }: { children: React.ReactNode }) {
 
   const refreshStaffList = useCallback(async () => {
     if (!activeStore?.id) return;
+    if (!isAuthInitialized || isTenantLoading || !user?.id || (isSupabaseConfigured() && !session?.access_token)) {
+      const fallbackOwner: StaffMember = {
+        ...INITIAL_DEFAULT_STAFF,
+        store_id: activeStore.id,
+        name: activeStore.owner_name || 'Store Owner',
+      };
+      setStaffMembers([fallbackOwner]);
+      setActiveStaff(fallbackOwner);
+      setMembershipRole('OWNER');
+      setMemberStatus('ACTIVE');
+      setRawPermissionsJson({ ...ALL_TRUE_PERMISSIONS });
+      setIsLoading(false);
+      return;
+    }
     setIsLoading(true);
 
     try {
@@ -247,7 +261,7 @@ export function StaffRoleProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsLoading(false);
     }
-  }, [activeStore?.id, activeStore?.owner_name, user?.id, user?.email, isSuperAdmin]);
+  }, [activeStore?.id, activeStore?.owner_name, user?.id, user?.email, session?.access_token, isAuthInitialized, isTenantLoading, isSuperAdmin]);
 
   useEffect(() => {
     refreshStaffList();

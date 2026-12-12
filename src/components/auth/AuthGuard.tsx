@@ -7,10 +7,11 @@ import { useStaffRole } from '@/context/StaffRoleContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { ShieldAlert, Loader2, LogOut, PhoneCall } from 'lucide-react';
 import { MasLogo } from '@/components/BrandLogo';
+import { normalizeAppPath } from '@/lib/route-path';
 
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const pathname = usePathname();
+  const pathname = normalizeAppPath(usePathname());
   const { user, profile, isLoading, isProfileLoading, isAuthInitialized, isSuperAdmin, isMfaVerified, mfaFactorId, signOut } = useAuth();
   const { activeStaff, isCompanyAdmin } = useStaffRole();
   const { activeStore, lifecycleState, isLoading: isTenantLoading } = useTenantConfig();
@@ -124,19 +125,19 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
-  // Block rendering private routes until authenticated
-  if (!user) {
-    return null;
-  }
-
-  // Block rendering until MFA verified if user has TOTP enabled
-  if (mfaFactorId && !isMfaVerified) {
-    return null;
-  }
-
-  // Block rendering other pages until onboarding is complete
-  if (needsOnboarding && pathname !== '/onboarding' && pathname !== '/super-admin') {
-    return null;
+  // Block rendering private routes until authenticated (render spinner instead of blank page while redirecting)
+  if (!user || (mfaFactorId && !isMfaVerified) || (needsOnboarding && pathname !== '/onboarding' && pathname !== '/super-admin')) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center text-slate-300">
+        <div className="flex flex-col items-center space-y-4">
+          <MasLogo variant="dark" />
+          <div className="flex items-center space-x-2 text-xs font-semibold tracking-wider text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+            <span>REDIRECTING TO SECURE WORKSPACE...</span>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   // Full-screen Hard Lock Screen for SUSPENDED / REVOKED / Expired past grace_until (Super Admin bypasses)

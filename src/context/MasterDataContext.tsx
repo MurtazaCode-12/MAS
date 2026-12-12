@@ -23,6 +23,8 @@ import {
   INITIAL_MOCK_AREAS 
 } from '@/lib/mock-data';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useAuth } from '@/context/AuthContext';
+import { isSupabaseConfigured } from '@/lib/supabase';
 import { useRealtimeSync } from '@/hooks/useRealtimeSync';
 import { CustomerOverlayRecord, ItemOverlayRecord } from '@/components/modals/AlphabeticalOverlayModal';
 import { buildCatalogEntriesFromProducts } from '@/lib/catalog-filter';
@@ -135,8 +137,16 @@ const MasterDataContext = createContext<MasterDataContextValue | null>(null);
 
 export function MasterDataProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
+  const { user, session, isAuthInitialized } = useAuth();
   const { activeStore, effectiveLicenseStatus, isStockTrackingEnabled, isLoading: isTenantLoading } = useTenantConfig();
   const activeStoreId = activeStore?.id || INITIAL_MOCK_STORE.id;
+  const canFetchCatalog = Boolean(
+    isAuthInitialized &&
+      user?.id &&
+      (session?.access_token || !isSupabaseConfigured()) &&
+      !isTenantLoading &&
+      activeStore?.id
+  );
 
   // Store-scoped single-channel Supabase Realtime + wake-from-sleep safety net
   useRealtimeSync({
@@ -167,6 +177,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       });
       return normalized.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     },
+    enabled: canFetchCatalog,
     staleTime: Infinity,
     gcTime: 1000 * 60 * 60,
     refetchInterval: false,
@@ -182,6 +193,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       const list = await getCachedParties();
       return [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
     },
+    enabled: canFetchCatalog,
     staleTime: Infinity,
     gcTime: 1000 * 60 * 60,
     refetchInterval: false,
@@ -213,6 +225,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
   }, [products, parties, customerOverlayRecords, itemOverlayRecords, isReady]);
 
   const loadData = useCallback(async () => {
+    if (!canFetchCatalog) return;
     try {
       await syncMasterDataFromSupabase(activeStoreId).catch(() => undefined);
       await Promise.all([
@@ -222,7 +235,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
     } catch (e) {
       console.warn('Error refreshing master data:', e);
     }
-  }, [queryClient, activeStoreId]);
+  }, [queryClient, activeStoreId, canFetchCatalog]);
 
   useEffect(() => {
     const handleInvalidation = (event?: Event) => {

@@ -23,6 +23,7 @@ import { useStaffRole } from '@/context/StaffRoleContext';
 import { FeatureKey, ModularPermissionKey } from '@/lib/rbac';
 import { isRouteEnabled } from '@/config/feature-flags';
 import { MasLogo } from '@/components/BrandLogo';
+import { normalizeAppPath } from '@/lib/route-path';
 
 interface SidebarSubItem {
   href: string;
@@ -53,7 +54,7 @@ interface SidebarProps {
 }
 
 export default function Sidebar({ tabletOpen, onCloseTablet }: SidebarProps) {
-  const pathname = usePathname();
+  const pathname = normalizeAppPath(usePathname());
   const { user, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading } = useAuth();
   const { isModuleEnabled, isStockTrackingEnabled, hasFeature } = useTenantConfig();
   const { isCompanyAdmin, hasModularPermission } = useStaffRole();

@@ -2292,4 +2292,37 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(manifestScript.includes('windows-x86_64'), true);
     assert.equal(manifestScript.includes('latest.json'), true);
   });
+
+  test('44. Trailing-Slash Route Normalization & Unauthenticated Supabase Query Gate', () => {
+    const { normalizeAppPath } = loadTsModule('src/lib/route-path.ts');
+    assert.equal(normalizeAppPath('/'), '/');
+    assert.equal(normalizeAppPath('/login/'), '/login');
+    assert.equal(normalizeAppPath('/login'), '/login');
+    assert.equal(normalizeAppPath('/super-admin/'), '/super-admin');
+    assert.equal(normalizeAppPath('/settings/staff/'), '/settings/staff');
+    assert.equal(normalizeAppPath(null), '/');
+
+    for (const rel of [
+      'src/components/auth/AuthGuard.tsx',
+      'src/components/layout/AppShell.tsx',
+      'src/components/layout/Header.tsx',
+      'src/components/layout/MobileBottomNav.tsx',
+      'src/components/layout/Sidebar.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(src.includes('normalizeAppPath'), true, `${rel} must normalize trailing slashes on usePathname()`);
+    }
+
+    const masterCtx = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'context', 'MasterDataContext.tsx'),
+      'utf8'
+    );
+    assert.equal(masterCtx.includes('enabled: canFetchCatalog'), true);
+
+    const staffCtx = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'context', 'StaffRoleContext.tsx'),
+      'utf8'
+    );
+    assert.equal(staffCtx.includes('!isAuthInitialized || isTenantLoading || !user?.id'), true);
+  });
 });

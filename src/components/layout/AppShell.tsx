@@ -11,11 +11,12 @@ import KeyboardFooterBar from '@/components/layout/KeyboardFooterBar';
 import MobileBottomNav from '@/components/layout/MobileBottomNav';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuth } from '@/context/AuthContext';
+import { normalizeAppPath } from '@/lib/route-path';
 
 const AUTH_PAGES = ['/login', '/signup', '/onboarding'];
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname();
+  const pathname = normalizeAppPath(usePathname());
   const { user, isSuperAdmin, mfaFactorId, isMfaVerified } = useAuth();
   const isStrictSuperAdmin = Boolean(isSuperAdmin === true && user?.app_metadata?.is_super_admin === true);
   const isStandaloneSuperAdminGate =
