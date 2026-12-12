@@ -13,6 +13,7 @@ import {
   replaceLocalProductsCache,
   replaceLocalPartiesCache,
   syncMasterDataFromSupabase,
+  flushPendingSyncQueue,
   generateUUID,
   isValidUUID,
 } from '@/lib/offline-store';
@@ -138,7 +139,7 @@ const MasterDataContext = createContext<MasterDataContextValue | null>(null);
 export function MasterDataProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const { user, session, isAuthInitialized } = useAuth();
-  const { activeStore, effectiveLicenseStatus, isStockTrackingEnabled, isLoading: isTenantLoading } = useTenantConfig();
+  const { activeStore, effectiveLicenseStatus, isStockTrackingEnabled, isReadOnlyLicense, isLoading: isTenantLoading } = useTenantConfig();
   const activeStoreId = activeStore?.id || INITIAL_MOCK_STORE.id;
   const canFetchCatalog = Boolean(
     isAuthInitialized &&
@@ -250,19 +251,70 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
         queryClient.invalidateQueries({ queryKey: ['parties', activeStoreId] });
       }
     };
+    const handleMasterQueueUpdated = (event?: Event) => {
+      const detail = (
+        event as
+          | CustomEvent<{
+              storeId?: string;
+              synced?: number;
+              syncedParties?: number;
+              syncedProducts?: number;
+              action?: string;
+            }>
+          | undefined
+      )?.detail;
+      if (detail?.storeId && detail.storeId !== activeStoreId) return;
+      if ((detail?.synced && detail.synced > 0) || detail?.action === 'discarded') {
+        if ((detail?.syncedProducts ?? 0) > 0 || detail?.action === 'discarded') {
+          queryClient.invalidateQueries({ queryKey: ['products', activeStoreId] });
+        }
+        if ((detail?.syncedParties ?? 0) > 0 || detail?.action === 'discarded') {
+          queryClient.invalidateQueries({ queryKey: ['parties', activeStoreId] });
+        }
+      }
+    };
     if (typeof window !== 'undefined') {
       window.addEventListener('mas-financial-invalidated', handleInvalidation);
       window.addEventListener('mas-party-ledger-invalidated', handleInvalidation);
       window.addEventListener('mas-bill-wise-outstanding-invalidated', handleInvalidation);
       window.addEventListener('mas-store-changed', handleInvalidation);
+      window.addEventListener('mas-master-queue-updated', handleMasterQueueUpdated);
       return () => {
         window.removeEventListener('mas-financial-invalidated', handleInvalidation);
         window.removeEventListener('mas-party-ledger-invalidated', handleInvalidation);
         window.removeEventListener('mas-bill-wise-outstanding-invalidated', handleInvalidation);
         window.removeEventListener('mas-store-changed', handleInvalidation);
+        window.removeEventListener('mas-master-queue-updated', handleMasterQueueUpdated);
       };
     }
   }, [queryClient, activeStoreId]);
+
+  // Auto-flush store-scoped offline master queue on startup, reconnect, focus, and wake-from-sleep
+  useEffect(() => {
+    if (!canFetchCatalog || isReadOnlyLicense || typeof window === 'undefined') return;
+
+    const triggerQueueFlush = () => {
+      if (navigator.onLine) {
+        void flushPendingSyncQueue(activeStoreId, { silentOfflineToast: true });
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerQueueFlush();
+      }
+    };
+
+    triggerQueueFlush();
+    window.addEventListener('online', triggerQueueFlush);
+    window.addEventListener('focus', triggerQueueFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', triggerQueueFlush);
+      window.removeEventListener('focus', triggerQueueFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [canFetchCatalog, activeStoreId, isReadOnlyLicense]);
 
   const setProductsState = useCallback(async (action: CachedProduct[] | ((prev: CachedProduct[]) => CachedProduct[])) => {
     queryClient.setQueryData<CachedProduct[]>(['products', activeStoreId], (prev = masterDataMemoryStore.products) => {

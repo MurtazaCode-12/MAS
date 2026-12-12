@@ -16,8 +16,22 @@ import {
   LogOut,
   Menu,
   ChevronDown,
+  CheckCircle2,
+  AlertTriangle,
+  Clock,
+  Trash2,
+  X,
 } from 'lucide-react';
-import { syncPendingInvoices, getPendingOfflineInvoices } from '@/lib/offline-store';
+import {
+  syncPendingInvoices,
+  getPendingOfflineInvoices,
+  flushPendingSyncQueue,
+  getPendingSyncQueueItems,
+  retryPendingSyncItem,
+  discardPendingSyncItem,
+  PendingSyncQueueRecord,
+} from '@/lib/offline-store';
+import { formatUserError } from '@/lib/format-user-error';
 import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { normalizeAppPath } from '@/lib/route-path';
@@ -76,7 +90,14 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
 
   const [isOnline, setIsOnline] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
+  const [masterQueueItems, setMasterQueueItems] = useState<PendingSyncQueueRecord[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [syncToast, setSyncToast] = useState<{
+    type: 'info' | 'success' | 'error' | 'warning';
+    message: string;
+  } | null>(null);
+  const [busyQueueId, setBusyQueueId] = useState<string | null>(null);
   const [showHelp, setShowHelp] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
@@ -121,11 +142,25 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     const handleSyncUpdated = () => {
       checkPending();
     };
+    let toastTimer: number | null = null;
+    const handleSyncToast = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ type?: 'info' | 'success' | 'error' | 'warning'; message?: string }>
+      )?.detail;
+      if (!detail?.message) return;
+      setSyncToast({ type: detail.type || 'info', message: detail.message });
+      if (toastTimer) window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => setSyncToast(null), 5000);
+    };
+
     window.addEventListener('mas-sync-updated', handleSyncUpdated);
+    window.addEventListener('mas-master-queue-updated', handleSyncUpdated);
+    window.addEventListener('mas-sync-toast', handleSyncToast);
 
     const handleOutsideClick = (e: MouseEvent) => {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setUserMenuOpen(false);
+        setSyncPopoverOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
@@ -133,6 +168,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setUserMenuOpen(false);
+        setSyncPopoverOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -144,22 +180,30 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('mas-sync-updated', handleSyncUpdated);
+      window.removeEventListener('mas-master-queue-updated', handleSyncUpdated);
+      window.removeEventListener('mas-sync-toast', handleSyncToast);
       document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleKeyDown);
+      if (toastTimer) window.clearTimeout(toastTimer);
       clearInterval(interval);
     };
   }, [activeStore?.id]);
 
   useEffect(() => {
     setUserMenuOpen(false);
+    setSyncPopoverOpen(false);
   }, [pathname]);
 
   const checkPending = async () => {
     try {
-      const pending = await getPendingOfflineInvoices(activeStore?.id || undefined);
-      setPendingCount(pending.length);
+      const [pendingInv, queueRows] = await Promise.all([
+        getPendingOfflineInvoices(activeStore?.id || undefined),
+        getPendingSyncQueueItems(activeStore?.id || undefined),
+      ]);
+      setPendingCount(pendingInv.length);
+      setMasterQueueItems(queueRows);
     } catch {
-      // Ignore
+      // Ignore IndexedDB transient errors
     }
   };
 
@@ -167,12 +211,45 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     if (isSyncing) return;
     setIsSyncing(true);
     try {
+      await flushPendingSyncQueue(activeStore?.id || undefined);
       await syncPendingInvoices(true, activeStore?.id || undefined);
       await checkPending();
+    } catch (err) {
+      setSyncToast({ type: 'error', message: formatUserError(err).message });
     } finally {
       setIsSyncing(false);
     }
   };
+
+  const handleRetryQueueItem = async (queueId: string) => {
+    if (busyQueueId) return;
+    setBusyQueueId(queueId);
+    try {
+      await retryPendingSyncItem(queueId);
+      await checkPending();
+    } catch (err) {
+      setSyncToast({ type: 'error', message: formatUserError(err).message });
+    } finally {
+      setBusyQueueId(null);
+    }
+  };
+
+  const handleDiscardQueueItem = async (queueId: string) => {
+    if (busyQueueId) return;
+    setBusyQueueId(queueId);
+    try {
+      await discardPendingSyncItem(queueId);
+      await checkPending();
+    } catch (err) {
+      setSyncToast({ type: 'error', message: formatUserError(err).message });
+    } finally {
+      setBusyQueueId(null);
+    }
+  };
+
+  const masterFailedItems = masterQueueItems.filter((q) => q.status === 'failed');
+  const masterPendingItems = masterQueueItems.filter((q) => q.status === 'pending');
+  const totalPendingCount = masterPendingItems.length + pendingCount;
 
   const openCommandSearch = () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));
@@ -211,25 +288,184 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             {activePageTitle}
           </h1>
 
-          {/* Slim status notice ONLY when offline or pending offline sync exists */}
-          {(!isOnline || pendingCount > 0) && (
-            <button
-              type="button"
-              onClick={triggerSync}
-              disabled={isSyncing}
-              title="Offline queue status — click to sync"
-              className={`hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0 cursor-pointer ${
-                !isOnline
-                  ? 'mas-pill-partial border border-amber-200'
-                  : 'bg-[#EFF6FF] text-[#2563EB] border border-blue-200'
-              }`}
-            >
-              {!isOnline ? <WifiOff className="w-3 h-3" /> : <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />}
-              <span className="tabular-nums">
-                {!isOnline ? 'Offline' : `${pendingCount} Queued`}
-              </span>
-            </button>
-          )}
+          {/* Sync Status Pill & Actionable Recovery Popover */}
+          <div className="relative">
+            {(() => {
+              let pillClass =
+                'bg-[#ECFDF5] text-[#047857] border border-emerald-200 hover:bg-emerald-100/70';
+              let pillIcon = isSyncing ? (
+                <RefreshCw className="w-3 h-3 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-3 h-3" />
+              );
+              let pillLabel = isSyncing ? 'Syncing...' : 'Synced';
+
+              if (masterFailedItems.length > 0) {
+                pillClass =
+                  'bg-[#FEF2F2] text-[#B91C1C] border border-red-200 hover:bg-red-100/70';
+                pillIcon = <AlertTriangle className="w-3 h-3" />;
+                pillLabel = `${masterFailedItems.length} Sync Failed`;
+              } else if (!isOnline) {
+                pillClass =
+                  'bg-[#F1F5F9] text-[#475569] border border-[#CBD5E1] hover:bg-slate-200/70';
+                pillIcon = <WifiOff className="w-3 h-3" />;
+                pillLabel =
+                  totalPendingCount > 0 ? `Offline Mode (${totalPendingCount})` : 'Offline Mode';
+              } else if (totalPendingCount > 0) {
+                pillClass =
+                  'bg-[#FFFBEB] text-[#B45309] border border-amber-200 hover:bg-amber-100/70';
+                pillIcon = isSyncing ? (
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Clock className="w-3 h-3" />
+                );
+                pillLabel = `${totalPendingCount} Pending Sync`;
+              }
+
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    setSyncPopoverOpen((prev) => !prev);
+                  }}
+                  aria-expanded={syncPopoverOpen}
+                  title="Cloud sync status & offline queue recovery"
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 h-7 rounded-[6px] text-[11px] font-semibold shrink-0 cursor-pointer transition-colors ${pillClass}`}
+                >
+                  {pillIcon}
+                  <span className="tabular-nums whitespace-nowrap">{pillLabel}</span>
+                </button>
+              );
+            })()}
+
+            {syncPopoverOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-0 top-full mt-1.5 w-80 sm:w-96 bg-white border border-[#E2E8F0] rounded-[6px] p-3 z-[120] space-y-2.5 text-[12px]"
+              >
+                <div className="flex items-center justify-between pb-2 border-b border-[#E2E8F0]">
+                  <div>
+                    <div className="font-semibold text-[#0F172A]">Cloud Sync &amp; Queue</div>
+                    <div className="text-[11px] text-[#475569]">
+                      {isOnline
+                        ? `${masterQueueItems.length} queued change(s), ${pendingCount} bill(s)`
+                        : 'Offline — changes saved locally until reconnect'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={triggerSync}
+                      disabled={isSyncing || !isOnline}
+                      className="h-8 px-2.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+                      <span>Sync Now</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSyncPopoverOpen(false)}
+                      aria-label="Close sync popover"
+                      className="h-8 w-8 rounded-[6px] border border-[#E2E8F0] hover:bg-[#F1F5F9] flex items-center justify-center text-[#475569] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {masterQueueItems.length === 0 && pendingCount === 0 ? (
+                  <div className="py-3 text-center text-[#047857] font-medium flex items-center justify-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>All parties, items, and bills are synced.</span>
+                  </div>
+                ) : (
+                  <div className="max-h-64 overflow-y-auto space-y-2 pr-0.5">
+                    {masterQueueItems.map((item) => {
+                      const isFailed = item.status === 'failed';
+                      const isBusy = busyQueueId === item.queue_id;
+                      return (
+                        <div
+                          key={item.queue_id}
+                          className={`p-2 rounded-[6px] border text-[11px] space-y-1.5 ${
+                            isFailed
+                              ? 'bg-[#FEF2F2] border-red-200'
+                              : 'bg-[#FFFBEB] border-amber-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#0F172A] truncate">
+                                {item.entity_label || item.entity_id}
+                              </div>
+                              <div className="text-[10px] uppercase tracking-wider text-[#475569]">
+                                {item.entity_type.replace(/_/g, ' ')} •{' '}
+                                {isFailed ? 'Failed' : 'Pending'}
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                isFailed
+                                  ? 'bg-red-100 text-[#B91C1C]'
+                                  : 'bg-amber-100 text-[#B45309]'
+                              }`}
+                            >
+                              {isFailed ? 'FAILED' : 'QUEUED'}
+                            </span>
+                          </div>
+
+                          {isFailed && item.last_error && (
+                            <div className="text-[#B91C1C] font-medium leading-snug">
+                              {item.last_error}
+                            </div>
+                          )}
+
+                          {isFailed && (
+                            <div className="flex items-center justify-end gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleDiscardQueueItem(item.queue_id)}
+                                className="h-7 px-2 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#FEF2F2] text-[#B91C1C] font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Discard</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleRetryQueueItem(item.queue_id)}
+                                className="h-7 px-2.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold flex items-center gap-1 cursor-pointer"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
+                                <span>Retry</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {pendingCount > 0 && (
+                      <div className="p-2 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-[#0F172A]">
+                          {pendingCount} offline invoice(s) queued
+                        </span>
+                        <button
+                          type="button"
+                          onClick={triggerSync}
+                          disabled={isSyncing || !isOnline}
+                          className="text-[#2563EB] font-semibold hover:underline cursor-pointer"
+                        >
+                          Sync
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Right: Company Switcher + Ctrl+K Search + User Avatar Menu */}
@@ -394,6 +630,31 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       </header>
 
       {showHelp && <HotkeysHelpModal onClose={() => setShowHelp(false)} />}
+
+      {syncToast && (
+        <div
+          role="status"
+          className={`fixed bottom-12 right-4 z-[130] max-w-sm rounded-[6px] border px-3.5 py-2.5 text-[12px] font-medium flex items-start gap-2 no-print ${
+            syncToast.type === 'error'
+              ? 'bg-[#FEF2F2] border-red-200 text-[#B91C1C]'
+              : syncToast.type === 'warning'
+              ? 'bg-[#FFFBEB] border-amber-200 text-[#B45309]'
+              : syncToast.type === 'success'
+              ? 'bg-[#ECFDF5] border-emerald-200 text-[#047857]'
+              : 'bg-white border-[#E2E8F0] text-[#0F172A]'
+          }`}
+        >
+          <span className="flex-1 leading-snug">{syncToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setSyncToast(null)}
+            aria-label="Dismiss notification"
+            className="text-current opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </>
   );
 }

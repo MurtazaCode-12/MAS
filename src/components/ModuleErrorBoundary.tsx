@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { AlertTriangle, RotateCw } from 'lucide-react';
+import { formatUserError } from '@/lib/format-user-error';
 
 interface ModuleErrorBoundaryProps {
   moduleName: string;
@@ -27,9 +28,10 @@ export class ModuleErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): ModuleErrorBoundaryState {
+    const formatted = formatUserError(error);
     return {
       hasError: true,
-      errorMessage: error?.message || 'An unexpected rendering error occurred.',
+      errorMessage: formatted.message || 'An unexpected rendering error occurred.',
     };
   }
 

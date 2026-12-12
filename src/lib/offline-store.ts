@@ -1,6 +1,12 @@
+import Decimal from 'decimal.js';
 import { openDB, DBSchema, IDBPDatabase } from 'idb';
 import { supabase, isSupabaseConfigured } from './supabase';
 import { INITIAL_MOCK_STORE } from './mock-data';
+import {
+  formatUserError,
+  isAuthExpiredError,
+  isNetworkOfflineError,
+} from './format-user-error';
 
 export const UOM_MAP: Record<string, string> = {
   PCS: 'e0000000-0000-0000-0000-000000000001',
@@ -359,6 +365,43 @@ export interface OfflineInvoiceRecord {
   server_response?: any;
 }
 
+export type SyncQueueEntityType =
+  | 'party'
+  | 'party_opening_bill'
+  | 'product'
+  | 'product_variant';
+
+export type SyncQueueStatus = 'pending' | 'failed';
+
+export interface PendingSyncQueueRecord {
+  queue_id: string;
+  store_id: string;
+  entity_type: SyncQueueEntityType;
+  entity_id: string;
+  entity_label?: string;
+  payload: Record<string, any>;
+  status: SyncQueueStatus;
+  retry_count: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  reconcile_bill_ids?: string[];
+  local_party?: CachedParty;
+  local_product?: CachedProduct;
+  local_variant?: CachedProductVariant;
+  local_opening_bill?: PartyOpeningBill;
+}
+
+export interface FlushQueueResult {
+  synced: number;
+  syncedParties: number;
+  syncedProducts: number;
+  pending: number;
+  failed: number;
+  offline: boolean;
+  blockedReason?: string;
+}
+
 interface MASDatabase extends DBSchema {
   products: {
     key: string;
@@ -379,10 +422,15 @@ interface MASDatabase extends DBSchema {
     key: string;
     value: { id: string; saved_at: string; data: any };
   };
+  pending_sync_queue: {
+    key: string;
+    value: PendingSyncQueueRecord;
+    indexes: { 'by-store': string; 'by-status': string; 'by-created': string };
+  };
 }
 
 const DB_NAME = 'mas_accounting_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<MASDatabase>> | null = null;
 
@@ -421,10 +469,211 @@ export async function getDB(): Promise<IDBPDatabase<MASDatabase>> {
         if (!db.objectStoreNames.contains('drafts')) {
           db.createObjectStore('drafts', { keyPath: 'id' });
         }
+
+        // Store-scoped dependency-ordered master sync queue
+        if (!db.objectStoreNames.contains('pending_sync_queue')) {
+          const qStore = db.createObjectStore('pending_sync_queue', { keyPath: 'queue_id' });
+          qStore.createIndex('by-store', 'store_id');
+          qStore.createIndex('by-status', 'status');
+          qStore.createIndex('by-created', 'created_at');
+        }
       },
     });
   }
   return dbPromise;
+}
+
+// ----------------------------------------------------------------------------
+// Store-Scoped Write Lock Guard (Read-Only Support / Restricted / Suspended)
+// ----------------------------------------------------------------------------
+const storeWriteLockReasons = new Map<string, string>();
+
+export function setStoreWriteLock(storeId: string, reason: string | null): void {
+  if (!storeId) return;
+  if (reason) {
+    storeWriteLockReasons.set(storeId, reason);
+  } else {
+    storeWriteLockReasons.delete(storeId);
+  }
+}
+
+export function getStoreWriteLock(storeId?: string): string | null {
+  if (!storeId) return null;
+  return storeWriteLockReasons.get(storeId) || null;
+}
+
+export function assertMasterWriteAllowed(storeId: string, overrideReason?: string | null): void {
+  const reason = overrideReason || getStoreWriteLock(storeId);
+  if (reason) {
+    throw new Error(reason);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Pure Dependency Ordering, Sanitization & Merge Helpers (Testable in Node)
+// ----------------------------------------------------------------------------
+export const SYNC_DEPENDENCY_ORDER: Record<SyncQueueEntityType, number> = {
+  party: 1,
+  party_opening_bill: 2,
+  product: 3,
+  product_variant: 4,
+};
+
+const LOCAL_QUEUE_METADATA_KEYS = new Set([
+  'queue_id',
+  'sync_status',
+  'retry_count',
+  'last_error',
+  'status',
+  'local_party',
+  'local_product',
+  'local_variant',
+  'local_opening_bill',
+  'reconcile_bill_ids',
+  'opening_bills',
+  'variants',
+  'sizes',
+  'tiers',
+]);
+
+export function sanitizeSupabaseUpsertPayload<T extends Record<string, any>>(
+  payload: T
+): Record<string, any> {
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(payload || {})) {
+    if (LOCAL_QUEUE_METADATA_KEYS.has(k)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+export function sortQueueItemsByDependency(
+  items: PendingSyncQueueRecord[]
+): PendingSyncQueueRecord[] {
+  return [...items].sort((a, b) => {
+    const rankA = SYNC_DEPENDENCY_ORDER[a.entity_type] ?? 99;
+    const rankB = SYNC_DEPENDENCY_ORDER[b.entity_type] ?? 99;
+    if (rankA !== rankB) return rankA - rankB;
+    const tA = Date.parse(a.created_at || '') || 0;
+    const tB = Date.parse(b.created_at || '') || 0;
+    if (tA !== tB) return tA - tB;
+    return a.queue_id.localeCompare(b.queue_id);
+  });
+}
+
+export function mergePendingQueueIntoParties(
+  serverParties: CachedParty[],
+  queueItems: PendingSyncQueueRecord[],
+  storeId: string
+): CachedParty[] {
+  const map = new Map<string, CachedParty>();
+  for (const p of serverParties) {
+    map.set(p.id, p);
+  }
+  const scopedSorted = sortQueueItemsByDependency(
+    (queueItems || []).filter((q) => q.store_id === storeId)
+  );
+  for (const q of scopedSorted) {
+    if (q.entity_type === 'party' && q.local_party) {
+      const existing = map.get(q.local_party.id);
+      map.set(q.local_party.id, {
+        ...(existing || {}),
+        ...q.local_party,
+        store_id: storeId,
+      });
+    } else if (q.entity_type === 'party_opening_bill' && q.local_opening_bill) {
+      const parent = map.get(q.local_opening_bill.party_id);
+      if (parent) {
+        const prevBills = Array.isArray(parent.opening_bills) ? [...parent.opening_bills] : [];
+        const idx = prevBills.findIndex((b) => b.id === q.local_opening_bill!.id);
+        if (idx >= 0) {
+          prevBills[idx] = q.local_opening_bill;
+        } else {
+          prevBills.push(q.local_opening_bill);
+        }
+        map.set(parent.id, { ...parent, opening_bills: prevBills });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+export function mergePendingQueueIntoProducts(
+  serverProducts: CachedProduct[],
+  queueItems: PendingSyncQueueRecord[],
+  storeId: string
+): CachedProduct[] {
+  const map = new Map<string, CachedProduct>();
+  for (const p of serverProducts) {
+    map.set(p.id, { ...p, sizes: [] });
+  }
+  const scopedSorted = sortQueueItemsByDependency(
+    (queueItems || []).filter((q) => q.store_id === storeId)
+  );
+  for (const q of scopedSorted) {
+    if (q.entity_type === 'product' && q.local_product) {
+      const existing = map.get(q.local_product.id);
+      const mergedVariantMap = new Map<string, CachedProductVariant>();
+      for (const v of existing?.variants || []) {
+        mergedVariantMap.set(v.id, v);
+      }
+      for (const v of q.local_product.variants || []) {
+        mergedVariantMap.set(v.id, { ...v, product_id: q.local_product.id, store_id: storeId });
+      }
+      map.set(q.local_product.id, {
+        ...(existing || {}),
+        ...q.local_product,
+        sizes: [],
+        variants: Array.from(mergedVariantMap.values()),
+      });
+    } else if (q.entity_type === 'product_variant' && q.local_variant) {
+      const parent = map.get(q.local_variant.product_id);
+      if (parent) {
+        const prevVars = Array.isArray(parent.variants) ? [...parent.variants] : [];
+        const nextVar = { ...q.local_variant, store_id: storeId };
+        const idx = prevVars.findIndex((v) => v.id === nextVar.id);
+        if (idx >= 0) {
+          prevVars[idx] = nextVar;
+        } else {
+          prevVars.push(nextVar);
+        }
+        map.set(parent.id, { ...parent, sizes: [], variants: prevVars });
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+function createTimeoutSignal(ms: number): { signal: AbortSignal; cleanup: () => void } {
+  if (typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function') {
+    return { signal: (AbortSignal as any).timeout(ms), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('TimeoutError: Request timed out')), ms);
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+let lastOfflineToastAt = 0;
+function emitSyncToast(
+  type: 'info' | 'success' | 'error' | 'warning',
+  message: string,
+  options?: { debounceOffline?: boolean }
+): void {
+  if (typeof window === 'undefined') return;
+  if (options?.debounceOffline) {
+    const now = Date.now();
+    if (now - lastOfflineToastAt < 15000) return;
+    lastOfflineToastAt = now;
+  }
+  window.dispatchEvent(new CustomEvent('mas-sync-toast', { detail: { type, message, timestamp: Date.now() } }));
+}
+
+function emitMasterQueueUpdated(detail?: Record<string, any>): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('mas-master-queue-updated', { detail: detail || {} }));
 }
 
 // ----------------------------------------------------------------------------
@@ -455,111 +704,520 @@ export async function removeCachedProductLocal(productId: string): Promise<void>
   await removeCachedProductsLocal([productId]);
 }
 
+function isFiniteNumericInput(val: unknown): boolean {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return false;
+  if (typeof val === 'number') return Number.isFinite(val);
+  try {
+    const trimmed = String(val).trim();
+    if (!trimmed) return false;
+    return new Decimal(trimmed).isFinite();
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizePaise(val: unknown): number {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return 0;
+  try {
+    const raw =
+      typeof val === 'bigint'
+        ? val.toString()
+        : typeof val === 'string'
+        ? val.trim()
+        : val;
+    if (raw === '' || raw === null || raw === undefined) return 0;
+    if (typeof raw === 'number' && !Number.isFinite(raw)) return 0;
+    const d = new Decimal(raw as Decimal.Value);
+    if (!d.isFinite()) return 0;
+    const rounded = d.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
+    return Object.is(rounded, -0) ? 0 : rounded;
+  } catch {
+    return 0;
+  }
+}
+
+export function sanitizeNumber(val: unknown, fallback = 0): number {
+  const safeFallback = Number.isFinite(fallback) ? (Object.is(fallback, -0) ? 0 : fallback) : 0;
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+    return safeFallback;
+  }
+  try {
+    const raw =
+      typeof val === 'bigint'
+        ? val.toString()
+        : typeof val === 'string'
+        ? val.trim()
+        : val;
+    if (raw === '' || raw === null || raw === undefined) return safeFallback;
+    if (typeof raw === 'number' && !Number.isFinite(raw)) return safeFallback;
+    const d = new Decimal(raw as Decimal.Value);
+    if (!d.isFinite()) return safeFallback;
+    const num = d.toNumber();
+    return Object.is(num, -0) ? 0 : num;
+  } catch {
+    return safeFallback;
+  }
+}
+
+export function sanitizeProductPayload(
+  product: Record<string, any>,
+  variants?: Array<Record<string, any>> | null,
+  explicitStoreId?: string
+): Record<string, any> {
+  const variantList = Array.isArray(variants)
+    ? variants
+    : Array.isArray(product?.variants)
+    ? product.variants
+    : [];
+  const firstVisibleVariant =
+    variantList.find((v) => v && !v.is_hidden && !v.deleted_at && v.is_active !== false) ||
+    variantList[0] ||
+    null;
+
+  const targetStoreId = getActiveStoreIdFallback(explicitStoreId || product?.store_id);
+  const rawVarTax =
+    firstVisibleVariant?.taxable_rate_paise ??
+    firstVisibleVariant?.rate ??
+    firstVisibleVariant?.retail_price_paise;
+  const rawParentTax = product?.taxable_rate_paise ?? product?.retail_price_paise;
+
+  const taxablePaise =
+    isFiniteNumericInput(rawParentTax) && sanitizePaise(rawParentTax) > 0
+      ? Math.max(0, sanitizePaise(rawParentTax))
+      : isFiniteNumericInput(rawVarTax)
+      ? Math.max(0, sanitizePaise(rawVarTax))
+      : Math.max(0, sanitizePaise(rawParentTax));
+
+  const rawVarMemo =
+    firstVisibleVariant?.memo_rate_paise ?? firstVisibleVariant?.memo_rate;
+  const rawParentMemo = product?.memo_rate_paise;
+  const memoPaise =
+    isFiniteNumericInput(rawParentMemo) && sanitizePaise(rawParentMemo) > 0
+      ? Math.max(0, sanitizePaise(rawParentMemo))
+      : isFiniteNumericInput(rawVarMemo) && sanitizePaise(rawVarMemo) > 0
+      ? Math.max(0, sanitizePaise(rawVarMemo))
+      : isFiniteNumericInput(rawParentMemo) || isFiniteNumericInput(rawVarMemo)
+      ? Math.max(0, sanitizePaise(rawParentMemo ?? rawVarMemo))
+      : taxablePaise;
+
+  const rawCost =
+    product?.last_purchase_cost_paise ??
+    product?.purchase_rate_paise ??
+    product?.cost_rate_paise ??
+    firstVisibleVariant?.purchase_rate_paise ??
+    firstVisibleVariant?.cost_rate_paise;
+  const lastPurchaseCostPaise = Math.max(0, sanitizePaise(rawCost));
+
+  const rawGst = isFiniteNumericInput(product?.gst_rate)
+    ? product.gst_rate
+    : firstVisibleVariant?.gst_rate;
+  const gstRate = Math.max(0, sanitizeNumber(rawGst, 18));
+
+  const rawStock = isFiniteNumericInput(product?.current_stock_base_qty)
+    ? product.current_stock_base_qty
+    : isFiniteNumericInput(product?.stock_qty)
+    ? product.stock_qty
+    : firstVisibleVariant?.current_stock_base_qty;
+  const stockQty = Math.max(0, sanitizeNumber(rawStock, 0));
+
+  const reorderQty = Math.max(0, sanitizeNumber(product?.reorder_level_qty, 10));
+
+  const cleanName = String(product?.name || '').trim() || 'Unnamed Item';
+  const cleanCode = product?.item_code || product?.sku || null;
+  const cleanSku = String(product?.item_code || product?.sku || cleanName).trim() || 'ITM';
+  const cleanHsn =
+    String(product?.hsn_code || firstVisibleVariant?.hsn_code || '85390000').trim() ||
+    '85390000';
+  const baseUomId =
+    product?.base_uom_id && String(product.base_uom_id).length === 36
+      ? product.base_uom_id
+      : getUomIdByCode(product?.base_uom_code);
+
+  return sanitizeSupabaseUpsertPayload({
+    id: isValidUUID(product?.id) ? product.id : generateUUID(),
+    store_id: targetStoreId,
+    category_id: product?.category_id || null,
+    category_name: product?.category_name || null,
+    item_code: cleanCode,
+    sku: cleanSku,
+    name: cleanName,
+    hsn_code: cleanHsn,
+    gst_rate: gstRate,
+    base_uom_id: baseUomId,
+    current_stock_base_qty: stockQty,
+    taxable_rate_paise: taxablePaise,
+    memo_rate_paise: memoPaise,
+    last_purchase_cost_paise: lastPurchaseCostPaise,
+    reorder_level_qty: reorderQty,
+    is_active: product?.is_active !== false,
+    deleted_at: null,
+  });
+}
+
+export function sanitizeVariantPayload(
+  variant: Record<string, any>,
+  parentProduct?: Record<string, any> | null,
+  explicitStoreId?: string,
+  index = 0
+): Record<string, any> {
+  const targetStoreId = getActiveStoreIdFallback(
+    explicitStoreId || variant?.store_id || parentProduct?.store_id
+  );
+  const prodId = isValidUUID(variant?.product_id)
+    ? variant.product_id
+    : isValidUUID(parentProduct?.id)
+    ? parentProduct!.id
+    : '';
+  const vCode =
+    variant?.variant_code ||
+    generateVariantCode(parentProduct?.item_code || parentProduct?.sku || 'ITM-0001', index);
+
+  const rawTax =
+    variant?.taxable_rate_paise ??
+    variant?.rate ??
+    variant?.retail_price_paise ??
+    parentProduct?.taxable_rate_paise;
+  const taxablePaise = Math.max(0, sanitizePaise(rawTax));
+
+  const rawMemo =
+    variant?.memo_rate_paise ?? variant?.memo_rate ?? rawTax ?? parentProduct?.memo_rate_paise;
+  const memoPaise = Math.max(0, sanitizePaise(rawMemo));
+
+  const rawCost =
+    variant?.purchase_rate_paise ??
+    variant?.cost_rate_paise ??
+    parentProduct?.purchase_rate_paise ??
+    parentProduct?.last_purchase_cost_paise;
+  const purchasePaise = Math.max(0, sanitizePaise(rawCost));
+
+  const rawGst = isFiniteNumericInput(variant?.gst_rate)
+    ? variant.gst_rate
+    : parentProduct?.gst_rate;
+  const gstRate = Math.max(0, sanitizeNumber(rawGst, 18));
+
+  const rawStock = isFiniteNumericInput(variant?.current_stock_base_qty)
+    ? variant.current_stock_base_qty
+    : variant?.stock_qty;
+  const stockQty = Math.max(0, sanitizeNumber(rawStock, 0));
+
+  return sanitizeSupabaseUpsertPayload({
+    id: isValidUUID(variant?.id) ? variant.id : generateUUID(),
+    store_id: targetStoreId,
+    product_id: prodId,
+    variant_code: vCode,
+    variant_type: String(variant?.variant_type || variant?.type || 'Standard').trim() || 'Standard',
+    size: String(variant?.size || 'Standard').trim() || 'Standard',
+    uom:
+      String(variant?.uom || parentProduct?.base_uom_code || 'PCS').trim().toUpperCase() ||
+      'PCS',
+    sku: String(variant?.sku || vCode).trim() || vCode,
+    hsn_code: String(variant?.hsn_code ?? parentProduct?.hsn_code ?? '').trim(),
+    gst_rate: gstRate,
+    purchase_rate_paise: purchasePaise,
+    taxable_rate_paise: taxablePaise,
+    memo_rate_paise: memoPaise,
+    current_stock_base_qty: stockQty,
+    is_hidden: Boolean(variant?.is_hidden),
+    is_active: variant?.is_active !== false,
+    deleted_at: null,
+  });
+}
+
+export function sanitizePartyPayload(
+  party: Record<string, any>,
+  explicitStoreId?: string
+): Record<string, any> {
+  const effectiveStoreId = getActiveStoreIdFallback(explicitStoreId || party?.store_id);
+  const rawOpeningMag = sanitizePaise(party?.opening_balance_paise);
+  const signedOpeningPaise =
+    party?.opening_balance_type === 'CR'
+      ? rawOpeningMag === 0
+        ? 0
+        : -Math.abs(rawOpeningMag)
+      : Math.abs(rawOpeningMag);
+
+  const creditLimitPaise = Math.max(0, sanitizePaise(party?.credit_limit_paise));
+  const currentBalancePaise = sanitizePaise(party?.current_balance_paise);
+  const creditDays = Math.max(
+    0,
+    Math.trunc(sanitizeNumber(party?.credit_days ?? party?.credit_limit_days, 0))
+  );
+  const followupDays = Math.max(0, Math.trunc(sanitizeNumber(party?.followup_days, 0)));
+
+  const partyName = String(party?.name || '').trim() || 'Unnamed Party';
+  const partyCode = String(party?.code || party?.ac_code || '').trim() || `CUST-${Date.now().toString().slice(-4)}`;
+  const partyType = party?.party_type || party?.account_type || 'CUSTOMER';
+  const accountType = party?.account_type || party?.party_type || 'CUSTOMER';
+
+  return sanitizeSupabaseUpsertPayload({
+    id: isValidUUID(party?.id) ? party.id : generateUUID(),
+    store_id: effectiveStoreId,
+    code: partyCode,
+    ac_code: party?.ac_code || null,
+    short_code: party?.short_code || null,
+    name: partyName,
+    display_name: party?.display_name || party?.trade_name || partyName,
+    legal_name: party?.legal_name || partyName,
+    trade_name: party?.trade_name || party?.display_name || partyName,
+    party_type: partyType,
+    account_type: accountType,
+    group_name:
+      party?.group_name ||
+      (accountType === 'SUPPLIER' ? 'Sundry Creditors' : 'Sundry Debtors'),
+    category: party?.category || null,
+    goods_or_service: party?.goods_or_service || 'GOODS',
+    grade: party?.grade || '0',
+    account_status:
+      party?.account_status || (party?.is_blacklisted ? 'BLACKLISTED' : 'OPEN'),
+    marathi_enabled: Boolean(party?.marathi_enabled),
+    marname: party?.marname || null,
+    mar_address: party?.mar_address || null,
+    gst_status: party?.gst_status || 'ACTIVE',
+    gst_type: party?.gst_type || (party?.gstin ? 'Regular' : 'Unregistered'),
+    einvoice_enabled: Boolean(party?.einvoice_enabled),
+    logo_url: party?.logo_url || null,
+    gstin: party?.gstin || null,
+    pan_no: party?.pan_no || null,
+    gid_no: party?.gid_no || null,
+    fssai_no: party?.fssai_no || null,
+    firm_reg_no: party?.firm_reg_no || null,
+    tcs_applicable: party?.tcs_applicable || 'No',
+    phone: party?.phone || party?.whatsapp_no || null,
+    whatsapp_no: party?.whatsapp_no || party?.phone || null,
+    email: party?.email || party?.contacts_json?.accounts_person?.email || null,
+    address_line1: party?.address_line1 || party?.office_address || null,
+    address_line2: party?.address_line2 || null,
+    office_address: party?.office_address || party?.address_line1 || null,
+    residence_address: party?.residence_address || null,
+    city: party?.city || null,
+    state: party?.state || null,
+    state_code: party?.state_code || '27',
+    pincode: party?.pincode || null,
+    billing_address: party?.billing_address || party?.office_address || null,
+    shipping_same_as_billing: party?.shipping_same_as_billing ?? true,
+    shipping_address: party?.shipping_address || null,
+    district_id: isValidUUID(party?.district_id) ? party.district_id : null,
+    district_name: party?.district_name || null,
+    area_id: isValidUUID(party?.area_id) ? party.area_id : null,
+    main_area: party?.main_area || null,
+    area_name: party?.area_name || null,
+    booking_station:
+      party?.booking_station || party?.logistics_details?.booking_station || null,
+    opening_balance_paise: signedOpeningPaise,
+    opening_balance_type: party?.opening_balance_type || 'DR',
+    credit_limit_paise: creditLimitPaise,
+    credit_days: creditDays,
+    credit_limit_days: creditDays,
+    followup_days: followupDays,
+    current_balance_paise: currentBalancePaise,
+    tips: party?.tips || null,
+    credit_hold: Boolean(party?.credit_hold),
+    credit_hold_reason: party?.credit_hold_reason || null,
+    is_blacklisted: Boolean(
+      party?.is_blacklisted || party?.account_status === 'BLACKLISTED'
+    ),
+    blacklist_reason: party?.blacklist_reason || null,
+    is_active: party?.account_status !== 'CLOSE' && party?.is_active !== false,
+    deleted_at: null,
+    pricing_tier: party?.pricing_tier || 'RETAILER',
+    contacts_json: party?.contacts_json || {},
+    bank_details: party?.bank_details || {},
+    logistics_details: party?.logistics_details || {},
+    site_details: Array.isArray(party?.site_details) ? party.site_details : [],
+    other_details: party?.other_details || {},
+    documents_meta: Array.isArray(party?.documents_meta) ? party.documents_meta : [],
+    vehicle_names: Array.isArray(party?.vehicle_names) ? party.vehicle_names : [],
+    promotional_prefs: party?.promotional_prefs || {},
+    updated_at: new Date().toISOString(),
+  });
+}
+
+export function sanitizeOpeningBillPayload(
+  b: Record<string, any>,
+  partyId?: string,
+  explicitStoreId?: string
+): Record<string, any> {
+  const effectiveStoreId = getActiveStoreIdFallback(explicitStoreId || b?.store_id);
+  const originalPaise = Math.max(0, sanitizePaise(b?.original_amount_paise));
+  const paidPaise = Math.max(0, sanitizePaise(b?.paid_amount_paise));
+  const computedStatus =
+    paidPaise >= originalPaise && originalPaise > 0
+      ? 'PAID'
+      : paidPaise > 0
+      ? 'PARTIAL'
+      : 'UNPAID';
+
+  return sanitizeSupabaseUpsertPayload({
+    id: isValidUUID(b?.id) ? b.id : generateUUID(),
+    store_id: effectiveStoreId,
+    party_id: isValidUUID(partyId) ? partyId : b?.party_id,
+    bill_no: String(b?.bill_no || '').trim() || 'OB-1',
+    bill_date: b?.bill_date || new Date().toISOString().split('T')[0],
+    due_date: b?.due_date || null,
+    scope: b?.scope === 'MEMO' ? 'MEMO' : 'TAX',
+    original_amount_paise: originalPaise,
+    paid_amount_paise: paidPaise,
+    status: computedStatus,
+    updated_at: new Date().toISOString(),
+  });
+}
+
+function buildProductSupabasePayload(
+  p: CachedProduct,
+  storeId: string
+): Record<string, any> {
+  return sanitizeProductPayload(p, p.variants, storeId);
+}
+
+function buildVariantSupabasePayload(
+  v: CachedProductVariant,
+  prod: Pick<
+    CachedProduct,
+    'id' | 'item_code' | 'sku' | 'base_uom_code' | 'hsn_code' | 'gst_rate' | 'taxable_rate_paise' | 'memo_rate_paise' | 'purchase_rate_paise'
+  >,
+  storeId: string,
+  index = 0
+): Record<string, any> {
+  return sanitizeVariantPayload(v, prod, storeId, index);
+}
+
 export async function cacheProducts(
   products: CachedProduct[],
-  options?: { storeId?: string; syncRemote?: boolean; replaceAllLocal?: boolean }
+  options?: {
+    storeId?: string;
+    syncRemote?: boolean;
+    replaceAllLocal?: boolean;
+    readOnlyReason?: string;
+    deferFlush?: boolean;
+  }
 ): Promise<void> {
+  const targetStoreId = getActiveStoreIdFallback(options?.storeId);
+  const shouldQueueRemote = options?.syncRemote !== false;
+
+  if (shouldQueueRemote) {
+    assertMasterWriteAllowed(targetStoreId, options?.readOnlyReason);
+  }
+
   const normalizedProducts: CachedProduct[] = products.map((prod) => {
     const prodUuid = isValidUUID(prod.id) ? prod.id : generateUUID();
+    const cleanVariants = prod.variants?.map((v, idx) => {
+      const vId = isValidUUID(v.id) ? v.id : generateUUID();
+      const sanitizedVar = sanitizeVariantPayload(
+        { ...v, id: vId, product_id: prodUuid },
+        prod,
+        targetStoreId,
+        idx
+      );
+      return {
+        ...v,
+        id: vId,
+        store_id: targetStoreId,
+        product_id: prodUuid,
+        variant_code: sanitizedVar.variant_code,
+        variant_type: sanitizedVar.variant_type,
+        size: sanitizedVar.size,
+        uom: sanitizedVar.uom,
+        sku: sanitizedVar.sku,
+        hsn_code: sanitizedVar.hsn_code,
+        gst_rate: sanitizedVar.gst_rate,
+        purchase_rate_paise: sanitizedVar.purchase_rate_paise,
+        taxable_rate_paise: sanitizedVar.taxable_rate_paise,
+        memo_rate_paise: sanitizedVar.memo_rate_paise,
+        current_stock_base_qty: sanitizedVar.current_stock_base_qty,
+      };
+    });
+    const sanitizedParent = sanitizeProductPayload(prod, cleanVariants, targetStoreId);
     return {
       ...prod,
       id: prodUuid,
+      taxable_rate_paise: sanitizedParent.taxable_rate_paise,
+      memo_rate_paise: sanitizedParent.memo_rate_paise,
+      purchase_rate_paise: sanitizedParent.last_purchase_cost_paise,
+      gst_rate: sanitizedParent.gst_rate,
+      current_stock_base_qty: sanitizedParent.current_stock_base_qty,
       sizes: [],
-      variants: prod.variants?.map((v) => ({
-        ...v,
-        id: isValidUUID(v.id) ? v.id : generateUUID(),
-        product_id: prodUuid,
-      })),
+      variants: cleanVariants,
     };
   });
 
-  // Strict DB-First Persistence when syncRemote is enabled
-  if (options?.syncRemote !== false && isSupabaseConfigured() && supabase) {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new Error('Offline: Connect to Supabase before saving catalog changes.');
-    }
+  const db = await getDB();
+  const prodTx = db.transaction('products', 'readwrite');
+  if (options?.replaceAllLocal) {
+    await prodTx.store.clear();
+  }
+  for (const prod of normalizedProducts) {
+    await prodTx.store.put(prod);
+  }
+  await prodTx.done;
 
-    const targetStoreId = getActiveStoreIdFallback(options?.storeId);
-    const records = normalizedProducts.map((p) => ({
-      id: p.id,
-      store_id: targetStoreId,
-      category_id: p.category_id || null,
-      category_name: p.category_name || null,
-      item_code: p.item_code || p.sku || null,
-      sku: p.item_code || p.sku,
-      name: p.name,
-      hsn_code: p.hsn_code || '85390000',
-      gst_rate: p.gst_rate ?? 18,
-      base_uom_id: p.base_uom_id && p.base_uom_id.length === 36 ? p.base_uom_id : getUomIdByCode(p.base_uom_code),
-      current_stock_base_qty: p.current_stock_base_qty || 0,
-      taxable_rate_paise: p.taxable_rate_paise || null,
-      memo_rate_paise: p.memo_rate_paise || null,
-      is_active: true,
-      deleted_at: null,
-    }));
+  if (shouldQueueRemote && isSupabaseConfigured() && normalizedProducts.length > 0) {
+    const nowIso = new Date().toISOString();
+    const existingAll = await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId);
+    const existingByQueueId = new Map(existingAll.map((item) => [item.queue_id, item]));
 
-    if (records.length > 0) {
-      const { error: prodUpsertErr } = await supabase
-        .from('products')
-        .upsert(records, { onConflict: 'id' });
-      if (prodUpsertErr) {
-        throw new Error(`Failed saving product(s) to Supabase: ${formatSupabaseError(prodUpsertErr)}`);
-      }
-    }
-
-    // Upsert strictly into canonical public.product_variants
-    const allVariants: any[] = [];
+    const qTx = db.transaction('pending_sync_queue', 'readwrite');
     for (const p of normalizedProducts) {
+      const prodQueueId = `product:${p.id}`;
+      const existingProdQ = existingByQueueId.get(prodQueueId);
+      await qTx.store.put({
+        queue_id: prodQueueId,
+        store_id: targetStoreId,
+        entity_type: 'product',
+        entity_id: p.id,
+        entity_label: `${p.item_code || p.sku || 'Item'} — ${p.name}`,
+        payload: buildProductSupabasePayload(p, targetStoreId),
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        created_at: existingProdQ?.created_at || nowIso,
+        updated_at: nowIso,
+        local_product: p,
+      });
+
       if (p.variants && p.variants.length > 0) {
         for (let i = 0; i < p.variants.length; i++) {
           const v = p.variants[i];
-          const vCode = v.variant_code || generateVariantCode(p.item_code || p.sku, i);
-          allVariants.push({
-            id: v.id,
+          const varQueueId = `product_variant:${v.id}`;
+          const existingVarQ = existingByQueueId.get(varQueueId);
+          await qTx.store.put({
+            queue_id: varQueueId,
             store_id: targetStoreId,
-            product_id: p.id,
-            variant_code: vCode,
-            variant_type: v.variant_type || 'Standard',
-            size: v.size || 'Standard',
-            uom: v.uom || p.base_uom_code || 'PCS',
-            sku: v.sku || vCode,
-            hsn_code: v.hsn_code || p.hsn_code || '',
-            gst_rate: v.gst_rate ?? p.gst_rate ?? 0,
-            purchase_rate_paise: v.purchase_rate_paise || 0,
-            taxable_rate_paise: v.taxable_rate_paise || 0,
-            memo_rate_paise: v.memo_rate_paise || 0,
-            current_stock_base_qty: v.current_stock_base_qty || 0,
-            is_hidden: Boolean(v.is_hidden),
-            is_active: true,
-            deleted_at: null,
+            entity_type: 'product_variant',
+            entity_id: v.id,
+            entity_label: `${p.name} — ${v.variant_type || 'Standard'} (${v.size || 'Standard'})`,
+            payload: buildVariantSupabasePayload(v, p, targetStoreId, i),
+            status: 'pending',
+            retry_count: 0,
+            last_error: null,
+            created_at: existingVarQ?.created_at || nowIso,
+            updated_at: nowIso,
+            local_variant: v,
           });
         }
       }
     }
+    await qTx.done;
 
-    if (allVariants.length > 0) {
-      const { error: varUpsertErr } = await supabase
-        .from('product_variants')
-        .upsert(allVariants, { onConflict: 'id' });
-      if (varUpsertErr) {
-        throw new Error(`Failed saving product variants to Supabase: ${formatSupabaseError(varUpsertErr)}`);
-      }
+    emitMasterQueueUpdated({ storeId: targetStoreId, action: 'enqueued_products' });
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitSyncToast(
+        'info',
+        'Saved locally — will sync automatically when connection improves.',
+        { debounceOffline: true }
+      );
+    } else if (!options?.deferFlush) {
+      void flushPendingSyncQueue(targetStoreId);
     }
   }
-
-  // Only update IndexedDB AFTER Supabase confirms zero errors
-  const db = await getDB();
-  const tx = db.transaction('products', 'readwrite');
-  if (options?.replaceAllLocal) {
-    await tx.store.clear();
-  }
-  for (const prod of normalizedProducts) {
-    await tx.store.put(prod);
-  }
-  await tx.done;
 }
 
-export async function saveProductSizes(productId: string, sizes: CachedProductSize[], storeId?: string): Promise<void> {
+export async function saveProductSizes(
+  productId: string,
+  sizes: CachedProductSize[],
+  storeId?: string,
+  options?: { syncRemote?: boolean; readOnlyReason?: string; deferFlush?: boolean }
+): Promise<void> {
   // Route legacy size callers directly to canonical public.product_variants
   const mapped: CachedProductVariant[] = (sizes || []).map((s) => ({
     id: isValidUUID(s.id) ? s.id : generateUUID(),
@@ -580,66 +1238,104 @@ export async function saveProductSizes(productId: string, sizes: CachedProductSi
     is_active: s.is_active,
     deleted_at: s.deleted_at,
   }));
-  await saveProductVariants(productId, mapped, storeId);
+  await saveProductVariants(productId, mapped, storeId, options);
 }
 
-export async function saveProductVariants(productId: string, variants: CachedProductVariant[], storeId?: string): Promise<void> {
+export async function saveProductVariants(
+  productId: string,
+  variants: CachedProductVariant[],
+  storeId?: string,
+  options?: { syncRemote?: boolean; readOnlyReason?: string; deferFlush?: boolean }
+): Promise<void> {
+  const targetStoreId = getActiveStoreIdFallback(storeId);
+  const shouldQueueRemote = options?.syncRemote !== false;
+
+  if (shouldQueueRemote) {
+    assertMasterWriteAllowed(targetStoreId, options?.readOnlyReason);
+  }
+
   const db = await getDB();
   const prod = await db.get('products', productId);
 
   const normalizedVariants: CachedProductVariant[] = variants.map((v, idx) => {
-    const vCode = v.variant_code || generateVariantCode(prod?.item_code || prod?.sku || 'ITM-0001', idx);
+    const vId = isValidUUID(v.id) ? v.id : generateUUID();
+    const sanitized = sanitizeVariantPayload(
+      { ...v, id: vId, product_id: productId },
+      prod,
+      targetStoreId,
+      idx
+    );
     return {
       ...v,
-      id: isValidUUID(v.id) ? v.id : generateUUID(),
+      id: vId,
+      store_id: targetStoreId,
       product_id: productId,
-      variant_code: vCode,
-      variant_type: v.variant_type || 'Standard',
-      size: v.size || 'Standard',
+      variant_code: sanitized.variant_code,
+      variant_type: sanitized.variant_type,
+      size: sanitized.size,
+      uom: sanitized.uom,
+      sku: sanitized.sku,
+      hsn_code: sanitized.hsn_code,
+      gst_rate: sanitized.gst_rate,
+      purchase_rate_paise: sanitized.purchase_rate_paise,
+      taxable_rate_paise: sanitized.taxable_rate_paise,
+      memo_rate_paise: sanitized.memo_rate_paise,
+      current_stock_base_qty: sanitized.current_stock_base_qty,
     };
   });
 
-  if (isSupabaseConfigured() && supabase) {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new Error('Offline: Connect to Supabase before saving item variants.');
-    }
-
-    const targetStoreId = getActiveStoreIdFallback(storeId);
-    const records = normalizedVariants.map((v) => ({
-      id: v.id,
-      store_id: targetStoreId,
-      product_id: productId,
-      variant_code: v.variant_code,
-      variant_type: v.variant_type || 'Standard',
-      size: v.size || 'Standard',
-      uom: v.uom || prod?.base_uom_code || 'PCS',
-      sku: v.sku || v.variant_code,
-      hsn_code: v.hsn_code || prod?.hsn_code || '',
-      gst_rate: v.gst_rate ?? prod?.gst_rate ?? 0,
-      purchase_rate_paise: v.purchase_rate_paise || 0,
-      taxable_rate_paise: v.taxable_rate_paise || 0,
-      memo_rate_paise: v.memo_rate_paise || 0,
-      current_stock_base_qty: v.current_stock_base_qty || 0,
-      is_hidden: Boolean(v.is_hidden),
-      is_active: true,
-      deleted_at: null,
-    }));
-
-    if (records.length > 0) {
-      const { error } = await supabase
-        .from('product_variants')
-        .upsert(records, { onConflict: 'id' });
-      if (error) {
-        throw new Error(`Failed saving item variants to Supabase: ${formatSupabaseError(error)}`);
-      }
-    }
-  }
-
-  // Only update IndexedDB AFTER Supabase confirms zero errors
   if (prod) {
     prod.variants = normalizedVariants;
     prod.sizes = [];
     await db.put('products', prod);
+  }
+
+  if (shouldQueueRemote && isSupabaseConfigured() && normalizedVariants.length > 0) {
+    const nowIso = new Date().toISOString();
+    const existingAll = await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId);
+    const existingByQueueId = new Map(existingAll.map((item) => [item.queue_id, item]));
+    const fallbackProdMeta = prod || {
+      id: productId,
+      item_code: 'ITM-0001',
+      sku: 'ITM-0001',
+      base_uom_code: 'PCS',
+      hsn_code: '',
+      gst_rate: 0,
+    };
+
+    const qTx = db.transaction('pending_sync_queue', 'readwrite');
+    for (let i = 0; i < normalizedVariants.length; i++) {
+      const v = normalizedVariants[i];
+      const varQueueId = `product_variant:${v.id}`;
+      const existingVarQ = existingByQueueId.get(varQueueId);
+      await qTx.store.put({
+        queue_id: varQueueId,
+        store_id: targetStoreId,
+        entity_type: 'product_variant',
+        entity_id: v.id,
+        entity_label: `${prod?.name || 'Item'} — ${v.variant_type || 'Standard'} (${v.size || 'Standard'})`,
+        payload: buildVariantSupabasePayload(v, fallbackProdMeta, targetStoreId, i),
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        created_at: existingVarQ?.created_at || nowIso,
+        updated_at: nowIso,
+        local_variant: v,
+      });
+    }
+    await qTx.done;
+
+    emitMasterQueueUpdated({ storeId: targetStoreId, action: 'enqueued_variants' });
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitSyncToast(
+        'info',
+        'Saved locally — will sync automatically when connection improves.',
+        { debounceOffline: true }
+      );
+    } else if (!options?.deferFlush) {
+      void flushPendingSyncQueue(targetStoreId);
+    }
   }
 }
 
@@ -747,173 +1443,141 @@ export async function cacheParties(parties: CachedParty[]): Promise<void> {
   await tx.done;
 }
 
+function buildPartySupabasePayload(
+  party: CachedParty,
+  effectiveStoreId: string
+): Record<string, any> {
+  return sanitizePartyPayload(party, effectiveStoreId);
+}
+
+function buildOpeningBillSupabasePayload(
+  b: PartyOpeningBill,
+  partyId: string,
+  effectiveStoreId: string
+): Record<string, any> {
+  return sanitizeOpeningBillPayload(b, partyId, effectiveStoreId);
+}
+
 export async function addCachedParty(
   party: CachedParty,
   storeId?: string,
-  options?: { syncRemote?: boolean }
+  options?: { syncRemote?: boolean; readOnlyReason?: string; deferFlush?: boolean }
 ): Promise<void> {
   const effectiveStoreId = getActiveStoreIdFallback(storeId || party.store_id);
-  const partyWithStore: CachedParty = { ...party, store_id: effectiveStoreId };
+  const shouldQueueRemote = options?.syncRemote !== false;
 
-  // Strict DB-First Persistence when syncRemote is enabled
-  if (options?.syncRemote !== false && isSupabaseConfigured() && supabase) {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new Error('Offline: Connect to Supabase before saving customer or supplier accounts.');
-    }
-
-    const signedOpeningPaise =
-      party.opening_balance_type === 'CR'
-        ? -Math.abs(party.opening_balance_paise || 0)
-        : Math.abs(party.opening_balance_paise || 0);
-
-    const upsertPayload = {
-      id: party.id,
-      store_id: effectiveStoreId,
-      code: party.code,
-      ac_code: party.ac_code || null,
-      short_code: party.short_code || null,
-      name: party.name,
-      display_name: party.display_name || party.trade_name || party.name,
-      legal_name: party.legal_name || party.name,
-      trade_name: party.trade_name || party.display_name || party.name,
-      party_type: party.party_type || party.account_type || 'CUSTOMER',
-      account_type: party.account_type || party.party_type || 'CUSTOMER',
-      group_name: party.group_name || ((party.account_type || party.party_type) === 'SUPPLIER' ? 'Sundry Creditors' : 'Sundry Debtors'),
-      category: party.category || null,
-      goods_or_service: party.goods_or_service || 'GOODS',
-      grade: party.grade || '0',
-      account_status: party.account_status || (party.is_blacklisted ? 'BLACKLISTED' : 'OPEN'),
-      marathi_enabled: Boolean(party.marathi_enabled),
-      marname: party.marname || null,
-      mar_address: party.mar_address || null,
-      gst_status: party.gst_status || 'ACTIVE',
-      gst_type: party.gst_type || (party.gstin ? 'Regular' : 'Unregistered'),
-      einvoice_enabled: Boolean(party.einvoice_enabled),
-      logo_url: party.logo_url || null,
-      gstin: party.gstin || null,
-      pan_no: party.pan_no || null,
-      gid_no: party.gid_no || null,
-      fssai_no: party.fssai_no || null,
-      firm_reg_no: party.firm_reg_no || null,
-      tcs_applicable: party.tcs_applicable || 'No',
-      phone: party.phone || party.whatsapp_no || null,
-      whatsapp_no: party.whatsapp_no || party.phone || null,
-      email: party.email || party.contacts_json?.accounts_person?.email || null,
-      address_line1: party.address_line1 || party.office_address || null,
-      address_line2: party.address_line2 || null,
-      office_address: party.office_address || party.address_line1 || null,
-      residence_address: party.residence_address || null,
-      city: party.city || null,
-      state: party.state || null,
-      state_code: party.state_code || '27',
-      pincode: party.pincode || null,
-      billing_address: party.billing_address || party.office_address || null,
-      shipping_same_as_billing: party.shipping_same_as_billing ?? true,
-      shipping_address: party.shipping_address || null,
-      district_id: isValidUUID(party.district_id) ? party.district_id : null,
-      district_name: party.district_name || null,
-      area_id: isValidUUID(party.area_id) ? party.area_id : null,
-      main_area: party.main_area || null,
-      area_name: party.area_name || null,
-      booking_station: party.booking_station || party.logistics_details?.booking_station || null,
-      opening_balance_paise: signedOpeningPaise,
-      opening_balance_type: party.opening_balance_type || 'DR',
-      credit_limit_paise: party.credit_limit_paise || 0,
-      credit_days: party.credit_days ?? party.credit_limit_days ?? 0,
-      credit_limit_days: party.credit_limit_days ?? party.credit_days ?? 0,
-      followup_days: party.followup_days ?? 0,
-      current_balance_paise: party.current_balance_paise || 0,
-      tips: party.tips || null,
-      credit_hold: Boolean(party.credit_hold),
-      credit_hold_reason: party.credit_hold_reason || null,
-      is_blacklisted: Boolean(party.is_blacklisted || party.account_status === 'BLACKLISTED'),
-      blacklist_reason: party.blacklist_reason || null,
-      is_active: party.account_status !== 'CLOSE',
-      deleted_at: null,
-      pricing_tier: party.pricing_tier || 'RETAILER',
-      contacts_json: party.contacts_json || {},
-      bank_details: party.bank_details || {},
-      logistics_details: party.logistics_details || {},
-      site_details: party.site_details || [],
-      other_details: party.other_details || {},
-      documents_meta: party.documents_meta || [],
-      vehicle_names: party.vehicle_names || [],
-      promotional_prefs: party.promotional_prefs || {},
-      updated_at: new Date().toISOString(),
-    };
-
-    let { error } = await supabase.from('parties').upsert(upsertPayload, { onConflict: 'id' });
-    if (error && (error.code === '42703' || `${error.message || ''}`.toLowerCase().includes('logo_url') || `${error.message || ''}`.toLowerCase().includes('einvoice_enabled'))) {
-      const { einvoice_enabled: _e, logo_url: _l, ...fallbackPayload } = upsertPayload;
-      const retry = await supabase.from('parties').upsert(fallbackPayload, { onConflict: 'id' });
-      error = retry.error;
-    }
-    if (error) {
-      throw new Error(`Failed saving party to Supabase: ${formatSupabaseError(error)}`);
-    }
-
-    // Persist Bill-Wise Opening Breakup rows if provided (check every error loudly)
-    if (Array.isArray(party.opening_bills)) {
-      const cleanBills = party.opening_bills.filter((b) => b.bill_no.trim() && b.original_amount_paise >= 0);
-      const keepIds = cleanBills.map((b) => b.id).filter(Boolean);
-
-      const { data: existingRows, error: fetchBillsErr } = await supabase
-        .from('party_opening_bills')
-        .select('id, paid_amount_paise')
-        .eq('party_id', party.id)
-        .eq('store_id', effectiveStoreId);
-
-      if (fetchBillsErr) {
-        throw new Error(`Failed reading opening bills from Supabase: ${formatSupabaseError(fetchBillsErr)}`);
-      }
-
-      if (existingRows) {
-        const removedIds = existingRows
-          .filter((r) => !keepIds.includes(r.id) && Number(r.paid_amount_paise || 0) === 0)
-          .map((r) => r.id);
-        if (removedIds.length > 0) {
-          const { error: delBillsErr } = await supabase
-            .from('party_opening_bills')
-            .delete()
-            .in('id', removedIds);
-          if (delBillsErr) {
-            throw new Error(`Failed removing old opening bills: ${formatSupabaseError(delBillsErr)}`);
-          }
-        }
-      }
-
-      if (cleanBills.length > 0) {
-        const { error: upsertBillsErr } = await supabase.from('party_opening_bills').upsert(
-          cleanBills.map((b) => ({
-            id: b.id,
-            store_id: effectiveStoreId,
-            party_id: party.id,
-            bill_no: b.bill_no.trim(),
-            bill_date: b.bill_date || new Date().toISOString().split('T')[0],
-            due_date: b.due_date || null,
-            scope: b.scope === 'MEMO' ? 'MEMO' : 'TAX',
-            original_amount_paise: Math.max(0, Math.round(b.original_amount_paise || 0)),
-            paid_amount_paise: Math.max(0, Math.round(b.paid_amount_paise || 0)),
-            status:
-              (b.paid_amount_paise || 0) >= (b.original_amount_paise || 0) && b.original_amount_paise > 0
-                ? 'PAID'
-                : (b.paid_amount_paise || 0) > 0
-                ? 'PARTIAL'
-                : 'UNPAID',
-            updated_at: new Date().toISOString(),
-          })),
-          { onConflict: 'id' }
-        );
-        if (upsertBillsErr) {
-          throw new Error(`Failed saving opening bills to Supabase: ${formatSupabaseError(upsertBillsErr)}`);
-        }
-      }
-    }
+  if (shouldQueueRemote) {
+    assertMasterWriteAllowed(effectiveStoreId, options?.readOnlyReason);
   }
 
-  // Only update IndexedDB AFTER Supabase confirms zero errors
+  const normalizedPartyId = isValidUUID(party.id) ? party.id : generateUUID();
+  const cleanBills: PartyOpeningBill[] = Array.isArray(party.opening_bills)
+    ? party.opening_bills
+        .filter((b) => b.bill_no.trim() && sanitizePaise(b.original_amount_paise) >= 0)
+        .map((b) => ({
+          ...b,
+          id: isValidUUID(b.id) ? b.id : generateUUID(),
+          party_id: normalizedPartyId,
+          store_id: effectiveStoreId,
+          original_amount_paise: Math.max(0, sanitizePaise(b.original_amount_paise)),
+          paid_amount_paise: Math.max(0, sanitizePaise(b.paid_amount_paise)),
+        }))
+    : [];
+
+  const sanitizedPartyRow = sanitizePartyPayload(
+    { ...party, id: normalizedPartyId },
+    effectiveStoreId
+  );
+
+  const partyWithStore: CachedParty = {
+    ...party,
+    id: normalizedPartyId,
+    store_id: effectiveStoreId,
+    opening_balance_paise: sanitizedPartyRow.opening_balance_paise,
+    credit_limit_paise: sanitizedPartyRow.credit_limit_paise,
+    current_balance_paise: sanitizedPartyRow.current_balance_paise,
+    credit_days: sanitizedPartyRow.credit_days,
+    credit_limit_days: sanitizedPartyRow.credit_limit_days,
+    followup_days: sanitizedPartyRow.followup_days,
+    ...(Array.isArray(party.opening_bills) ? { opening_bills: cleanBills } : {}),
+  };
+
   const db = await getDB();
   await db.put('parties', partyWithStore);
+
+  if (shouldQueueRemote && isSupabaseConfigured()) {
+    const nowIso = new Date().toISOString();
+    const existingAll = await db.getAllFromIndex('pending_sync_queue', 'by-store', effectiveStoreId);
+    const existingByQueueId = new Map(existingAll.map((item) => [item.queue_id, item]));
+
+    const qTx = db.transaction('pending_sync_queue', 'readwrite');
+    const partyQueueId = `party:${partyWithStore.id}`;
+    const existingPartyQ = existingByQueueId.get(partyQueueId);
+
+    // If user removed any previously queued opening bill locally, prune orphaned queue row
+    if (Array.isArray(party.opening_bills)) {
+      const keepBillSet = new Set(cleanBills.map((b) => b.id));
+      for (const existingItem of existingAll) {
+        if (
+          existingItem.entity_type === 'party_opening_bill' &&
+          existingItem.payload?.party_id === partyWithStore.id &&
+          !keepBillSet.has(existingItem.entity_id)
+        ) {
+          await qTx.store.delete(existingItem.queue_id);
+        }
+      }
+    }
+
+    await qTx.store.put({
+      queue_id: partyQueueId,
+      store_id: effectiveStoreId,
+      entity_type: 'party',
+      entity_id: partyWithStore.id,
+      entity_label: `${partyWithStore.ac_code || partyWithStore.code || 'Party'} — ${partyWithStore.name}`,
+      payload: buildPartySupabasePayload(partyWithStore, effectiveStoreId),
+      status: 'pending',
+      retry_count: 0,
+      last_error: null,
+      created_at: existingPartyQ?.created_at || nowIso,
+      updated_at: nowIso,
+      reconcile_bill_ids: Array.isArray(party.opening_bills)
+        ? cleanBills.map((b) => b.id)
+        : undefined,
+      local_party: partyWithStore,
+    });
+
+    for (const bill of cleanBills) {
+      const billQueueId = `party_opening_bill:${bill.id}`;
+      const existingBillQ = existingByQueueId.get(billQueueId);
+      await qTx.store.put({
+        queue_id: billQueueId,
+        store_id: effectiveStoreId,
+        entity_type: 'party_opening_bill',
+        entity_id: bill.id,
+        entity_label: `Opening Bill ${bill.bill_no} (${partyWithStore.name})`,
+        payload: buildOpeningBillSupabasePayload(bill, partyWithStore.id, effectiveStoreId),
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        created_at: existingBillQ?.created_at || nowIso,
+        updated_at: nowIso,
+        local_opening_bill: bill,
+      });
+    }
+
+    await qTx.done;
+    emitMasterQueueUpdated({ storeId: effectiveStoreId, action: 'enqueued_party' });
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      emitSyncToast(
+        'info',
+        'Saved locally — will sync automatically when connection improves.',
+        { debounceOffline: true }
+      );
+    } else if (!options?.deferFlush) {
+      void flushPendingSyncQueue(effectiveStoreId);
+    }
+  }
 }
 
 export async function getCachedParties(): Promise<CachedParty[]> {
@@ -927,6 +1591,525 @@ export async function getCachedParties(): Promise<CachedParty[]> {
 }
 
 // ----------------------------------------------------------------------------
+// Store-Scoped Dependency-Ordered Sync Worker & Queue Helpers
+// ----------------------------------------------------------------------------
+const inFlightQueueFlushes = new Map<string, Promise<FlushQueueResult>>();
+const queueFlushRerunRequested = new Set<string>();
+const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function getPendingSyncQueueItems(storeId?: string): Promise<PendingSyncQueueRecord[]> {
+  try {
+    const targetStoreId = getActiveStoreIdFallback(storeId);
+    const db = await getDB();
+    const items = await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId);
+    return sortQueueItemsByDependency(items);
+  } catch (err) {
+    console.error('Error reading pending_sync_queue:', err);
+    return [];
+  }
+}
+
+export async function isEntityQueuedInSyncQueue(
+  storeId: string,
+  refs: { partyId?: string; productIds?: string[]; variantIds?: string[] }
+): Promise<{
+  blocked: boolean;
+  hasPending: boolean;
+  hasFailed: boolean;
+  blockingLabels: string[];
+}> {
+  try {
+    const items = await getPendingSyncQueueItems(storeId);
+    const prodSet = new Set((refs.productIds || []).filter(Boolean));
+    const varSet = new Set((refs.variantIds || []).filter(Boolean));
+
+    const matching = items.filter((item) => {
+      if (item.entity_type === 'party' && refs.partyId && item.entity_id === refs.partyId) {
+        return true;
+      }
+      if (item.entity_type === 'product' && prodSet.has(item.entity_id)) {
+        return true;
+      }
+      if (item.entity_type === 'product_variant' && varSet.has(item.entity_id)) {
+        return true;
+      }
+      return false;
+    });
+
+    if (matching.length === 0) {
+      return { blocked: false, hasPending: false, hasFailed: false, blockingLabels: [] };
+    }
+
+    return {
+      blocked: true,
+      hasPending: matching.some((m) => m.status === 'pending'),
+      hasFailed: matching.some((m) => m.status === 'failed'),
+      blockingLabels: matching.map((m) => m.entity_label || m.entity_type),
+    };
+  } catch {
+    return { blocked: false, hasPending: false, hasFailed: false, blockingLabels: [] };
+  }
+}
+
+async function upsertQueueItemToSupabase(item: PendingSyncQueueRecord): Promise<void> {
+  if (!supabase) throw new Error('Supabase client is unavailable.');
+
+  const timeout = createTimeoutSignal(10_000);
+
+  try {
+    if (item.entity_type === 'party') {
+      const cleanPayload = sanitizePartyPayload(
+        item.payload || item.local_party || {},
+        item.store_id
+      );
+      let { error } = await supabase
+        .from('parties')
+        .upsert(cleanPayload, { onConflict: 'id' })
+        .abortSignal(timeout.signal);
+
+      if (
+        error &&
+        (error.code === '42703' ||
+          `${error.message || ''}`.toLowerCase().includes('logo_url') ||
+          `${error.message || ''}`.toLowerCase().includes('einvoice_enabled'))
+      ) {
+        const { einvoice_enabled: _e, logo_url: _l, ...fallbackPayload } = cleanPayload;
+        const retry = await supabase
+          .from('parties')
+          .upsert(fallbackPayload, { onConflict: 'id' })
+          .abortSignal(timeout.signal);
+        error = retry.error;
+      }
+
+      if (error) throw error;
+
+      // Reconcile removed unpaid opening bills cleanly when present
+      if (Array.isArray(item.reconcile_bill_ids)) {
+        const keepIds = item.reconcile_bill_ids;
+        const { data: existingRows, error: fetchBillsErr } = await supabase
+          .from('party_opening_bills')
+          .select('id, paid_amount_paise')
+          .eq('party_id', item.entity_id)
+          .eq('store_id', item.store_id)
+          .abortSignal(timeout.signal);
+
+        if (fetchBillsErr) throw fetchBillsErr;
+
+        if (existingRows && existingRows.length > 0) {
+          const removedIds = existingRows
+            .filter((r) => !keepIds.includes(r.id) && Number(r.paid_amount_paise || 0) === 0)
+            .map((r) => r.id);
+          if (removedIds.length > 0) {
+            const { error: delBillsErr } = await supabase
+              .from('party_opening_bills')
+              .delete()
+              .in('id', removedIds)
+              .abortSignal(timeout.signal);
+            if (delBillsErr) throw delBillsErr;
+          }
+        }
+      }
+      return;
+    }
+
+    if (item.entity_type === 'party_opening_bill') {
+      const cleanPayload = sanitizeOpeningBillPayload(
+        item.payload || item.local_opening_bill || {},
+        item.payload?.party_id || item.local_opening_bill?.party_id,
+        item.store_id
+      );
+      const { error } = await supabase
+        .from('party_opening_bills')
+        .upsert(cleanPayload, { onConflict: 'id' })
+        .abortSignal(timeout.signal);
+      if (error) throw error;
+      return;
+    }
+
+    if (item.entity_type === 'product') {
+      const db = await getDB();
+      const localProd = item.local_product || (await db.get('products', item.entity_id));
+      const cleanPayload = sanitizeProductPayload(
+        item.payload || localProd || {},
+        localProd?.variants,
+        item.store_id
+      );
+      const { error } = await supabase
+        .from('products')
+        .upsert(cleanPayload, { onConflict: 'id' })
+        .abortSignal(timeout.signal);
+      if (error) throw error;
+      return;
+    }
+
+    if (item.entity_type === 'product_variant') {
+      const db = await getDB();
+      const parentProdId = item.payload?.product_id || item.local_variant?.product_id;
+      const parentProd = parentProdId ? await db.get('products', parentProdId) : null;
+      const cleanPayload = sanitizeVariantPayload(
+        item.payload || item.local_variant || {},
+        parentProd,
+        item.store_id
+      );
+      const { error } = await supabase
+        .from('product_variants')
+        .upsert(cleanPayload, { onConflict: 'id' })
+        .abortSignal(timeout.signal);
+      if (error) throw error;
+      return;
+    }
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+async function runFlushPendingSyncQueueInternal(
+  targetStoreId: string,
+  opts?: { retryFailed?: boolean; silentOfflineToast?: boolean }
+): Promise<FlushQueueResult> {
+  const db = await getDB();
+  const initialAll = sortQueueItemsByDependency(
+    await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId)
+  );
+
+  if (initialAll.length === 0) {
+    return { synced: 0, syncedParties: 0, syncedProducts: 0, pending: 0, failed: 0, offline: false };
+  }
+
+  const writeLock = getStoreWriteLock(targetStoreId);
+  if (writeLock) {
+    return {
+      synced: 0,
+      syncedParties: 0,
+      syncedProducts: 0,
+      pending: initialAll.filter((i) => i.status === 'pending').length,
+      failed: initialAll.filter((i) => i.status === 'failed').length,
+      offline: false,
+      blockedReason: writeLock,
+    };
+  }
+
+  if (!isSupabaseConfigured() || !supabase) {
+    return {
+      synced: 0,
+      syncedParties: 0,
+      syncedProducts: 0,
+      pending: initialAll.filter((i) => i.status === 'pending').length,
+      failed: initialAll.filter((i) => i.status === 'failed').length,
+      offline: true,
+    };
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    const pendingCnt = initialAll.filter((i) => i.status === 'pending').length;
+    if (pendingCnt > 0 && !opts?.silentOfflineToast) {
+      emitSyncToast(
+        'info',
+        'Saved locally — will sync automatically when connection improves.',
+        { debounceOffline: true }
+      );
+    }
+    emitMasterQueueUpdated({ storeId: targetStoreId, offline: true });
+    return {
+      synced: 0,
+      syncedParties: 0,
+      syncedProducts: 0,
+      pending: pendingCnt,
+      failed: initialAll.filter((i) => i.status === 'failed').length,
+      offline: true,
+    };
+  }
+
+  const failedPartyIds = new Set<string>();
+  const failedProductIds = new Set<string>();
+  for (const row of initialAll) {
+    if (row.status === 'failed' && !opts?.retryFailed) {
+      if (row.entity_type === 'party') failedPartyIds.add(row.entity_id);
+      if (row.entity_type === 'product') failedProductIds.add(row.entity_id);
+    }
+  }
+
+  const candidates = initialAll.filter((item) =>
+    opts?.retryFailed ? true : item.status === 'pending'
+  );
+
+  let synced = 0;
+  let syncedParties = 0;
+  let syncedProducts = 0;
+  let authRefreshedThisPass = false;
+  let offlineDetected = false;
+
+  const NETWORK_BACKOFF_MS = [1500, 4000];
+
+  for (const item of candidates) {
+    if (offlineDetected) break;
+
+    if (item.entity_type === 'party_opening_bill' && failedPartyIds.has(item.payload?.party_id)) {
+      continue;
+    }
+    if (item.entity_type === 'product_variant' && failedProductIds.has(item.payload?.product_id)) {
+      continue;
+    }
+
+    let completed = false;
+    for (let attempt = 0; attempt <= NETWORK_BACKOFF_MS.length; attempt++) {
+      try {
+        await upsertQueueItemToSupabase(item);
+        await db.delete('pending_sync_queue', item.queue_id);
+        synced++;
+        if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
+          syncedParties++;
+        } else {
+          syncedProducts++;
+        }
+        completed = true;
+        break;
+      } catch (err: any) {
+        if (isAuthExpiredError(err)) {
+          if (!authRefreshedThisPass && supabase) {
+            authRefreshedThisPass = true;
+            try {
+              const { data: refreshData, error: refreshErr } = await supabase.auth.refreshSession();
+              if (!refreshErr && refreshData?.session?.access_token) {
+                supabase.realtime?.setAuth?.(refreshData.session.access_token);
+                try {
+                  await upsertQueueItemToSupabase(item);
+                  await db.delete('pending_sync_queue', item.queue_id);
+                  synced++;
+                  if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
+                    syncedParties++;
+                  } else {
+                    syncedProducts++;
+                  }
+                  completed = true;
+                  break;
+                } catch (retryErr: any) {
+                  err = retryErr;
+                }
+              }
+            } catch {
+              // Refresh failed cleanly
+            }
+          }
+
+          const formattedAuth = formatUserError(err);
+          await db.put('pending_sync_queue', {
+            ...item,
+            status: 'pending',
+            last_error: null,
+            updated_at: new Date().toISOString(),
+          });
+          emitSyncToast('error', formattedAuth.message);
+          offlineDetected = true;
+          break;
+        }
+
+        if (isNetworkOfflineError(err)) {
+          if (attempt < NETWORK_BACKOFF_MS.length) {
+            await sleepMs(NETWORK_BACKOFF_MS[attempt]);
+            if (typeof navigator !== 'undefined' && !navigator.onLine) {
+              // Network dropped completely while waiting
+              attempt = NETWORK_BACKOFF_MS.length;
+            } else {
+              continue;
+            }
+          }
+
+          await db.put('pending_sync_queue', {
+            ...item,
+            status: 'pending',
+            retry_count: (item.retry_count || 0) + 1,
+            last_error: null,
+            updated_at: new Date().toISOString(),
+          });
+          if (!opts?.silentOfflineToast) {
+            emitSyncToast(
+              'info',
+              'Saved locally — will sync automatically when connection improves.',
+              { debounceOffline: true }
+            );
+          }
+          offlineDetected = true;
+          break;
+        }
+
+        // Permanent validation / security / constraint failure
+        const formatted = formatUserError(err);
+        await db.put('pending_sync_queue', {
+          ...item,
+          status: 'failed',
+          retry_count: (item.retry_count || 0) + 1,
+          last_error: formatted.message,
+          updated_at: new Date().toISOString(),
+        });
+        if (item.entity_type === 'party') failedPartyIds.add(item.entity_id);
+        if (item.entity_type === 'product') failedProductIds.add(item.entity_id);
+        emitSyncToast('error', `${item.entity_label ? `${item.entity_label}: ` : ''}${formatted.message}`);
+        break;
+      }
+    }
+
+    if (completed && (item.entity_type === 'party' || item.entity_type === 'product')) {
+      if (item.entity_type === 'party') failedPartyIds.delete(item.entity_id);
+      if (item.entity_type === 'product') failedProductIds.delete(item.entity_id);
+    }
+  }
+
+  const remaining = await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId);
+  const result: FlushQueueResult = {
+    synced,
+    syncedParties,
+    syncedProducts,
+    pending: remaining.filter((i) => i.status === 'pending').length,
+    failed: remaining.filter((i) => i.status === 'failed').length,
+    offline: offlineDetected,
+  };
+
+  emitMasterQueueUpdated({ storeId: targetStoreId, ...result });
+
+  if (synced > 0 && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('mas-financial-invalidated', {
+        detail: {
+          skipProducts: syncedProducts === 0,
+          skipParties: syncedParties === 0,
+          source: 'OFFLINE_QUEUE_FLUSH',
+          timestamp: Date.now(),
+        },
+      })
+    );
+  }
+
+  return result;
+}
+
+export async function flushPendingSyncQueue(
+  explicitStoreId?: string | null,
+  opts?: { retryFailed?: boolean; silentOfflineToast?: boolean }
+): Promise<FlushQueueResult> {
+  const targetStoreId = getActiveStoreIdFallback(explicitStoreId || undefined);
+
+  const existing = inFlightQueueFlushes.get(targetStoreId);
+  if (existing) {
+    queueFlushRerunRequested.add(targetStoreId);
+    const firstResult = await existing;
+    if (queueFlushRerunRequested.has(targetStoreId)) {
+      queueFlushRerunRequested.delete(targetStoreId);
+      return flushPendingSyncQueue(targetStoreId, opts);
+    }
+    return firstResult;
+  }
+
+  const promise = runFlushPendingSyncQueueInternal(targetStoreId, opts).finally(() => {
+    inFlightQueueFlushes.delete(targetStoreId);
+  });
+  inFlightQueueFlushes.set(targetStoreId, promise);
+
+  const res = await promise;
+  if (queueFlushRerunRequested.has(targetStoreId)) {
+    queueFlushRerunRequested.delete(targetStoreId);
+    return flushPendingSyncQueue(targetStoreId, opts);
+  }
+  return res;
+}
+
+export async function retryPendingSyncItem(queueId: string): Promise<FlushQueueResult> {
+  const db = await getDB();
+  const item = await db.get('pending_sync_queue', queueId);
+  if (!item) {
+    return { synced: 0, syncedParties: 0, syncedProducts: 0, pending: 0, failed: 0, offline: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  await db.put('pending_sync_queue', {
+    ...item,
+    status: 'pending',
+    last_error: null,
+    updated_at: nowIso,
+  });
+
+  // Also reset failed parent in queue if user retries a child bill or variant
+  if (item.entity_type === 'party_opening_bill' && item.payload?.party_id) {
+    const parentQ = await db.get('pending_sync_queue', `party:${item.payload.party_id}`);
+    if (parentQ && parentQ.status === 'failed') {
+      await db.put('pending_sync_queue', {
+        ...parentQ,
+        status: 'pending',
+        last_error: null,
+        updated_at: nowIso,
+      });
+    }
+  } else if (item.entity_type === 'product_variant' && item.payload?.product_id) {
+    const parentQ = await db.get('pending_sync_queue', `product:${item.payload.product_id}`);
+    if (parentQ && parentQ.status === 'failed') {
+      await db.put('pending_sync_queue', {
+        ...parentQ,
+        status: 'pending',
+        last_error: null,
+        updated_at: nowIso,
+      });
+    }
+  }
+
+  emitMasterQueueUpdated({ storeId: item.store_id, action: 'retry_queued' });
+  return flushPendingSyncQueue(item.store_id, { retryFailed: false });
+}
+
+export async function discardPendingSyncItem(queueId: string): Promise<void> {
+  const db = await getDB();
+  const item = await db.get('pending_sync_queue', queueId);
+  if (!item) return;
+
+  const storeItems = await db.getAllFromIndex('pending_sync_queue', 'by-store', item.store_id);
+  const tx = db.transaction('pending_sync_queue', 'readwrite');
+  await tx.store.delete(queueId);
+
+  // Clean orphaned child queue rows when discarding a failed parent
+  if (item.entity_type === 'party') {
+    for (const other of storeItems) {
+      if (other.entity_type === 'party_opening_bill' && other.payload?.party_id === item.entity_id) {
+        await tx.store.delete(other.queue_id);
+      }
+    }
+  } else if (item.entity_type === 'product') {
+    for (const other of storeItems) {
+      if (other.entity_type === 'product_variant' && other.payload?.product_id === item.entity_id) {
+        await tx.store.delete(other.queue_id);
+      }
+    }
+  }
+  await tx.done;
+
+  // Refresh local IndexedDB from authoritative server state so discarded failed drafts never linger
+  const scope: 'parties' | 'products' =
+    item.entity_type === 'party' || item.entity_type === 'party_opening_bill'
+      ? 'parties'
+      : 'products';
+
+  if (typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured() && supabase) {
+    await syncMasterDataFromSupabase(item.store_id, { scopes: [scope] });
+  } else if (item.entity_type === 'party') {
+    await db.delete('parties', item.entity_id);
+  } else if (item.entity_type === 'product') {
+    await db.delete('products', item.entity_id);
+  }
+
+  emitMasterQueueUpdated({ storeId: item.store_id, action: 'discarded' });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('mas-financial-invalidated', {
+        detail: {
+          skipProducts: scope !== 'products',
+          skipParties: scope !== 'parties',
+          source: 'QUEUE_DISCARDED',
+          timestamp: Date.now(),
+        },
+      })
+    );
+  }
+}
+
+// ----------------------------------------------------------------------------
 // Master Data Sync: Fetch Live Updates from Supabase to IndexedDB
 // ----------------------------------------------------------------------------
 function isMissingSoftDeleteColError(err: any): boolean {
@@ -935,14 +2118,25 @@ function isMissingSoftDeleteColError(err: any): boolean {
 }
 
 async function fetchAllPagedRows<T = any>(
-  buildPageQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>
+  buildPageQuery: (
+    from: number,
+    to: number,
+    signal: AbortSignal
+  ) => PromiseLike<{ data: T[] | null; error: any }>
 ): Promise<{ data: T[]; error: any }> {
   const PAGE_SIZE = 1000;
   const rows: T[] = [];
   let offset = 0;
 
   while (true) {
-    const { data, error } = await buildPageQuery(offset, offset + PAGE_SIZE - 1);
+    const timeout = createTimeoutSignal(15_000);
+    let pageRes: { data: T[] | null; error: any };
+    try {
+      pageRes = await buildPageQuery(offset, offset + PAGE_SIZE - 1, timeout.signal);
+    } finally {
+      timeout.cleanup();
+    }
+    const { data, error } = pageRes;
     if (error) {
       return { data: rows, error };
     }
@@ -992,21 +2186,24 @@ export async function syncMasterDataFromSupabase(
 
   const runSync = async (): Promise<{ productsCount: number; partiesCount: number; synced: boolean }> => {
   try {
+    // Flush queued offline writes first so local changes never get stale-overwritten
+    await flushPendingSyncQueue(targetStoreId, { silentOfflineToast: true }).catch(() => undefined);
+
     const emptyRes: { data: any[] | null; error: any } = { data: null, error: null };
     let [partyRes, prodRes, variantRes] = await Promise.all([
       syncParties
-        ? fetchAllPagedRows((from, to) =>
-            client.from('parties').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to)
+        ? fetchAllPagedRows((from, to, signal) =>
+            client.from('parties').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to).abortSignal(signal)
           )
         : Promise.resolve(emptyRes),
       syncProducts
-        ? fetchAllPagedRows((from, to) =>
-            client.from('products').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to)
+        ? fetchAllPagedRows((from, to, signal) =>
+            client.from('products').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to).abortSignal(signal)
           )
         : Promise.resolve(emptyRes),
       syncProducts
-        ? fetchAllPagedRows((from, to) =>
-            client.from('product_variants').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to)
+        ? fetchAllPagedRows((from, to, signal) =>
+            client.from('product_variants').select('*').eq('store_id', targetStoreId).is('deleted_at', null).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to).abortSignal(signal)
           )
         : Promise.resolve(emptyRes),
     ]);
@@ -1018,18 +2215,18 @@ export async function syncMasterDataFromSupabase(
     ) {
       [partyRes, prodRes, variantRes] = await Promise.all([
         syncParties
-          ? fetchAllPagedRows((from, to) =>
-              client.from('parties').select('*').eq('store_id', targetStoreId).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to)
+          ? fetchAllPagedRows((from, to, signal) =>
+              client.from('parties').select('*').eq('store_id', targetStoreId).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to).abortSignal(signal)
             )
           : Promise.resolve(emptyRes),
         syncProducts
-          ? fetchAllPagedRows((from, to) =>
-              client.from('products').select('*').eq('store_id', targetStoreId).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to)
+          ? fetchAllPagedRows((from, to, signal) =>
+              client.from('products').select('*').eq('store_id', targetStoreId).or('is_active.is.null,is_active.eq.true').order('id', { ascending: true }).range(from, to).abortSignal(signal)
             )
           : Promise.resolve(emptyRes),
         syncProducts
-          ? fetchAllPagedRows((from, to) =>
-              client.from('product_variants').select('*').eq('store_id', targetStoreId).order('id', { ascending: true }).range(from, to)
+          ? fetchAllPagedRows((from, to, signal) =>
+              client.from('product_variants').select('*').eq('store_id', targetStoreId).order('id', { ascending: true }).range(from, to).abortSignal(signal)
             )
           : Promise.resolve(emptyRes),
       ]);
@@ -1068,14 +2265,13 @@ export async function syncMasterDataFromSupabase(
     }
 
     const db = await getDB();
+    const remainingQueue = await db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId);
 
-    // Full reconciliation on parties (even when empty []) so deleted parties never resurrect from IndexedDB
+    // Full reconciliation on parties with merge-safe pending queue preservation
     if (syncParties && !partyRes.error && Array.isArray(partyRes.data)) {
-      const tx = db.transaction('parties', 'readwrite');
-      await tx.store.clear();
-      for (const row of partyRes.data) {
+      const serverParties: CachedParty[] = partyRes.data.map((row: any) => {
         const rawOpening = Number(row.opening_balance_paise || 0);
-        const party: CachedParty = {
+        return {
           id: row.id,
           store_id: row.store_id,
           code: row.code,
@@ -1151,19 +2347,27 @@ export async function syncMasterDataFromSupabase(
           last_followup_channel: row.last_followup_channel || undefined,
           last_followup_note: row.last_followup_note || undefined,
         };
+      });
+
+      const mergedParties = mergePendingQueueIntoParties(
+        serverParties,
+        remainingQueue,
+        targetStoreId
+      );
+      const tx = db.transaction('parties', 'readwrite');
+      await tx.store.clear();
+      for (const party of mergedParties) {
         await tx.store.put(party);
         partiesCount++;
       }
       await tx.done;
     }
 
-    // Guarded reconciliation on products (never clear IndexedDB unless BOTH products & variants succeeded)
+    // Guarded reconciliation on products with merge-safe pending queue preservation
     if (syncProducts && !prodRes.error && Array.isArray(prodRes.data) && !variantRes.error && Array.isArray(variantRes.data)) {
       const existingProds = await db.getAll('products');
       const prodMap = new Map(existingProds.map((p) => [p.id, p]));
-      const tx = db.transaction('products', 'readwrite');
-      await tx.store.clear();
-      for (const row of prodRes.data) {
+      const serverProducts: CachedProduct[] = prodRes.data.map((row: any) => {
         const existing = prodMap.get(row.id);
         const tiers = existing?.tiers || [
           {
@@ -1180,7 +2384,7 @@ export async function syncMasterDataFromSupabase(
             is_default_sales_uom: true,
           },
         ];
-        const prod: CachedProduct = {
+        return {
           id: row.id,
           category_id: row.category_id || undefined,
           category_name: row.category_name || undefined,
@@ -1203,6 +2407,16 @@ export async function syncMasterDataFromSupabase(
           variants: variantsByProduct.get(row.id) || [],
           tiers,
         };
+      });
+
+      const mergedProducts = mergePendingQueueIntoProducts(
+        serverProducts,
+        remainingQueue,
+        targetStoreId
+      );
+      const tx = db.transaction('products', 'readwrite');
+      await tx.store.clear();
+      for (const prod of mergedProducts) {
         await tx.store.put(prod);
         productsCount++;
       }
@@ -1677,9 +2891,17 @@ async function runSyncPendingInvoicesInternal(
   const errors: string[] = [];
   const syncedInvoices: SyncedInvoiceSummary[] = [];
 
+  const flushedStoresForInvoices = new Set<string>();
+
   for (const item of pending) {
     const targetStoreId = item.payload?.store_id || INITIAL_MOCK_STORE.id;
     try {
+      // Flush dependency-ordered pending master records (parties/items/variants) before invoice RPC
+      if (!flushedStoresForInvoices.has(targetStoreId)) {
+        flushedStoresForInvoices.add(targetStoreId);
+        await flushPendingSyncQueue(targetStoreId, { silentOfflineToast: true }).catch(() => undefined);
+      }
+
       // 0. Ensure stable idempotency keys & client_ref exist BEFORE calling RPC (protects retries)
       const idempotencyKey = item.payload?.idempotency_key || item.local_id;
       const clientBillId = item.payload?.client_bill_id || item.local_id;

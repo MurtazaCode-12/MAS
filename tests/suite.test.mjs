@@ -2364,4 +2364,331 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(guardSrc.includes('is_pin_configured'), false, 'Optional Approval PIN must not gate onboarding completion');
     assert.equal(guardSrc.includes('activeStore.onboarding_completed === false'), true);
   });
+
+  test('46. Offline-First Sync Queue, Human Error Formatting & Pre-Submit Billing FK Guard', () => {
+    const errMod = loadTsModule('src/lib/format-user-error.ts');
+    const { formatUserError } = errMod;
+
+    // 1. Network / Stack Trace Sanitization
+    const netErr = new Error(
+      'TypeError: Failed to fetch\n    at Object.saveParty (https://mas.mcodes.tech/_next/static/chunks/app/customers/page-a1b2c3.js:12:345)\n    at async C:\\Users\\MCODES\\Desktop\\MAS\\src\\lib\\offline-store.ts:502:11'
+    );
+    const netRes = formatUserError(netErr, { log: false });
+    assert.equal(netRes.category, 'NETWORK_OFFLINE');
+    assert.equal(netRes.message.includes('Failed to fetch'), false);
+    assert.equal(netRes.message.includes('_next/static/chunks'), false);
+    assert.equal(netRes.message.includes('at Object'), false);
+
+    assert.equal(formatUserError({ name: 'TimeoutError', message: 'signal timed out' }, { log: false }).category, 'NETWORK_OFFLINE');
+    assert.equal(formatUserError({ status: 503, message: 'Service Unavailable' }, { log: false }).category, 'NETWORK_OFFLINE');
+
+    // 2. Auth Expired
+    assert.equal(formatUserError({ code: 'PGRST301', message: 'JWT expired' }, { log: false }).category, 'AUTH_EXPIRED');
+    assert.equal(formatUserError({ status: 401, message: 'Invalid JWT' }, { log: false }).category, 'AUTH_EXPIRED');
+
+    // 3. Postgres Validation Codes
+    const dupRes = formatUserError({ code: '23505', message: 'duplicate key value violates unique constraint' }, { log: false });
+    assert.equal(dupRes.category, 'DB_VALIDATION');
+    assert.equal(dupRes.message, 'A record with this code, GSTIN, or name already exists.');
+
+    assert.equal(
+      formatUserError({ code: '42501', message: 'new row violates row-level security policy' }, { log: false }).message,
+      "You don't have permission to perform this action."
+    );
+    assert.equal(
+      formatUserError({ code: '23503', message: 'violates foreign key constraint' }, { log: false }).message,
+      "A linked record is missing or hasn't finished syncing yet."
+    );
+    assert.equal(
+      formatUserError({ code: '23502', message: 'null value in column name' }, { log: false }).category,
+      'DB_VALIDATION'
+    );
+    assert.equal(
+      formatUserError({ message: 'READ_ONLY_SUPPORT_MODE: Support sessions cannot modify client accounting data.' }, { log: false }).category,
+      'DB_VALIDATION'
+    );
+
+    const noisyUnknown = formatUserError(
+      new Error('Unexpected token at Object.run (/src/app/products/page.tsx:99:12) https://mas.mcodes.tech/_next/static/chunks/foo.js'),
+      { log: false }
+    );
+    assert.equal(noisyUnknown.message.includes('_next/static/chunks'), false);
+    assert.equal(noisyUnknown.message.includes('/src/app/products/page.tsx'), false);
+    assert.equal(noisyUnknown.message.includes('at Object'), false);
+
+    // 4. Dependency Ordering, Metadata Sanitization & Store-Scoped Merge Overlay
+    const offlineMod = loadTsModule('src/lib/offline-store.ts');
+    const {
+      sortQueueItemsByDependency,
+      sanitizeSupabaseUpsertPayload,
+      mergePendingQueueIntoParties,
+      mergePendingQueueIntoProducts,
+      setStoreWriteLock,
+      assertMasterWriteAllowed,
+    } = offlineMod;
+
+    const storeA = '11111111-1111-4111-8111-111111111111';
+    const storeB = '22222222-2222-4222-8222-222222222222';
+    const shuffled = [
+      { queue_id: '4', store_id: storeA, entity_type: 'product_variant', entity_id: 'v1', payload: {}, status: 'pending', retry_count: 0, last_error: null, created_at: '2026-12-12T10:00:00Z', updated_at: '2026-12-12T10:00:00Z' },
+      { queue_id: '2', store_id: storeA, entity_type: 'party_opening_bill', entity_id: 'b1', payload: {}, status: 'pending', retry_count: 0, last_error: null, created_at: '2026-12-12T10:00:00Z', updated_at: '2026-12-12T10:00:00Z' },
+      { queue_id: '3', store_id: storeA, entity_type: 'product', entity_id: 'pr1', payload: {}, status: 'pending', retry_count: 0, last_error: null, created_at: '2026-12-12T10:00:00Z', updated_at: '2026-12-12T10:00:00Z' },
+      { queue_id: '1b', store_id: storeA, entity_type: 'party', entity_id: 'p2', payload: {}, status: 'pending', retry_count: 0, last_error: null, created_at: '2026-12-12T10:05:00Z', updated_at: '2026-12-12T10:05:00Z' },
+      { queue_id: '1a', store_id: storeA, entity_type: 'party', entity_id: 'p1', payload: {}, status: 'pending', retry_count: 0, last_error: null, created_at: '2026-12-12T09:59:00Z', updated_at: '2026-12-12T09:59:00Z' },
+    ];
+    const sortedIds = sortQueueItemsByDependency(shuffled).map((x) => x.queue_id);
+    assert.deepEqual(sortedIds, ['1a', '1b', '2', '3', '4']);
+
+    const sanitized = sanitizeSupabaseUpsertPayload({
+      id: 'p1',
+      store_id: storeA,
+      name: 'Clean Party',
+      sync_status: 'PENDING',
+      retry_count: 2,
+      last_error: 'net err',
+      queue_id: 'party:p1',
+      status: 'pending',
+      local_party: { id: 'p1' },
+      variants: [],
+      sizes: [],
+      tiers: [],
+    });
+    assert.equal(sanitized.name, 'Clean Party');
+    assert.equal('sync_status' in sanitized, false);
+    assert.equal('retry_count' in sanitized, false);
+    assert.equal('last_error' in sanitized, false);
+    assert.equal('queue_id' in sanitized, false);
+    assert.equal('status' in sanitized, false);
+    assert.equal('local_party' in sanitized, false);
+    assert.equal('variants' in sanitized, false);
+
+    // Server merge preserves pending queue items ONLY for matching store_id
+    const serverParties = [{ id: 'p-srv', store_id: storeA, code: 'P-1', name: 'Server Party', credit_limit_paise: 0, current_balance_paise: 0, party_type: 'CUSTOMER', gst_status: 'ACTIVE', state_code: '27' }];
+    const queueForMerge = [
+      {
+        queue_id: 'party:p-local',
+        store_id: storeA,
+        entity_type: 'party',
+        entity_id: 'p-local',
+        payload: {},
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        created_at: '2026-12-12T10:00:00Z',
+        updated_at: '2026-12-12T10:00:00Z',
+        local_party: { id: 'p-local', store_id: storeA, code: 'P-2', name: 'Offline Saved Party', credit_limit_paise: 0, current_balance_paise: 0, party_type: 'CUSTOMER', gst_status: 'ACTIVE', state_code: '27' },
+      },
+      {
+        queue_id: 'party:p-other-store',
+        store_id: storeB,
+        entity_type: 'party',
+        entity_id: 'p-other-store',
+        payload: {},
+        status: 'pending',
+        retry_count: 0,
+        last_error: null,
+        created_at: '2026-12-12T10:00:00Z',
+        updated_at: '2026-12-12T10:00:00Z',
+        local_party: { id: 'p-other-store', store_id: storeB, code: 'P-3', name: 'Other Store Party', credit_limit_paise: 0, current_balance_paise: 0, party_type: 'CUSTOMER', gst_status: 'ACTIVE', state_code: '27' },
+      },
+    ];
+    const mergedParties = mergePendingQueueIntoParties(serverParties, queueForMerge, storeA);
+    assert.equal(mergedParties.some((p) => p.id === 'p-srv'), true);
+    assert.equal(mergedParties.some((p) => p.id === 'p-local'), true);
+    assert.equal(mergedParties.some((p) => p.id === 'p-other-store'), false, 'Cross-store queued parties must never leak into active store');
+
+    const mergedProducts = mergePendingQueueIntoProducts(
+      [],
+      [
+        {
+          queue_id: 'product:pr-local',
+          store_id: storeA,
+          entity_type: 'product',
+          entity_id: 'pr-local',
+          payload: {},
+          status: 'pending',
+          retry_count: 0,
+          last_error: null,
+          created_at: '2026-12-12T10:00:00Z',
+          updated_at: '2026-12-12T10:00:00Z',
+          local_product: { id: 'pr-local', sku: 'ITM-9001', item_code: 'ITM-9001', name: 'Offline Switch', hsn_code: '8536', gst_rate: 18, base_uom_id: 'e0000000-0000-0000-0000-000000000001', base_uom_code: 'PCS', current_stock_base_qty: 10, variants: [], tiers: [] },
+        },
+      ],
+      storeA
+    );
+    assert.equal(mergedProducts.length, 1);
+    assert.equal(mergedProducts[0].name, 'Offline Switch');
+
+    // Read-Only / Suspended Store Write Lock
+    setStoreWriteLock(storeA, 'READ_ONLY_SUPPORT_MODE: Blocked');
+    assert.throws(() => assertMasterWriteAllowed(storeA), /READ_ONLY_SUPPORT_MODE/);
+    setStoreWriteLock(storeA, null);
+    assert.doesNotThrow(() => assertMasterWriteAllowed(storeA));
+
+    // Structural checks on Billing guard & Header Sync Pill
+    const offlineSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'lib', 'offline-store.ts'), 'utf8');
+    assert.equal(offlineSrc.includes('const DB_VERSION = 2;'), true);
+    assert.equal(offlineSrc.includes("pending_sync_queue"), true);
+    assert.equal(offlineSrc.includes('.abortSignal('), true);
+
+    const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'components', 'billing', 'BillingScreen.tsx'), 'utf8');
+    assert.equal(billingSrc.includes('isEntityQueuedInSyncQueue'), true);
+    assert.equal(billingSrc.includes('This new customer or item is still waiting to sync'), true);
+
+    const headerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'components', 'layout', 'Header.tsx'), 'utf8');
+    assert.equal(headerSrc.includes('Pending Sync'), true);
+    assert.equal(headerSrc.includes('Sync Failed'), true);
+    assert.equal(headerSrc.includes('Offline Mode'), true);
+    assert.equal(headerSrc.includes('retryPendingSyncItem'), true);
+    assert.equal(headerSrc.includes('discardPendingSyncItem'), true);
+  });
+
+  test('47. Strict 23502 Payload Sanitizers, Variant Fallback & Queue Self-Healing (Migration 1019)', () => {
+    const offlineMod = loadTsModule('src/lib/offline-store.ts');
+    const {
+      sanitizePaise,
+      sanitizeNumber,
+      sanitizeProductPayload,
+      sanitizeVariantPayload,
+      sanitizePartyPayload,
+      sanitizeOpeningBillPayload,
+    } = offlineMod;
+
+    // 1. Primitive integer/number coercions
+    assert.equal(sanitizePaise(null), 0);
+    assert.equal(sanitizePaise(undefined), 0);
+    assert.equal(sanitizePaise(NaN), 0);
+    assert.equal(sanitizePaise(''), 0);
+    assert.equal(sanitizePaise('5900.4'), 5900);
+    assert.equal(sanitizePaise('5900.6'), 5901);
+    assert.equal(sanitizeNumber(undefined, 0), 0);
+    assert.equal(sanitizeNumber(NaN, 18), 18);
+
+    const storeId = '11111111-1111-4111-8111-111111111111';
+    const prodId = '33333333-3333-4333-8333-333333333333';
+
+    // 2. Parent product with taxable_rate_paise: null + 1 variant (rate: 5900)
+    const fromVariant = sanitizeProductPayload(
+      {
+        id: prodId,
+        store_id: storeId,
+        name: 'ADJUSTABLE BRACKET',
+        item_code: 'ITM-0003',
+        taxable_rate_paise: null,
+        memo_rate_paise: null,
+        tiers: [{ retail_price_paise: 5900 }],
+      },
+      [
+        {
+          id: '44444444-4444-4444-8444-444444444444',
+          product_id: prodId,
+          variant_type: '15 Inch',
+          size: 'Standard',
+          rate: 5900,
+          memo_rate_paise: 5400,
+          purchase_rate_paise: 4200,
+          current_stock_base_qty: 25,
+        },
+      ],
+      storeId
+    );
+    assert.equal(fromVariant.taxable_rate_paise, 5900);
+    assert.equal(fromVariant.memo_rate_paise, 5400);
+    assert.equal(fromVariant.last_purchase_cost_paise, 4200);
+    assert.equal(fromVariant.current_stock_base_qty, 25);
+    assert.equal('tiers' in fromVariant, false);
+    assert.equal('variants' in fromVariant, false);
+
+    // 3. Parent product with 0 variants and undefined/NaN rates -> strictly 0 (never null or NaN)
+    const zeroVar = sanitizeProductPayload(
+      {
+        id: prodId,
+        store_id: storeId,
+        name: 'EMPTY RATES ITEM',
+        taxable_rate_paise: undefined,
+        memo_rate_paise: NaN,
+        purchase_rate_paise: NaN,
+        current_stock_base_qty: undefined,
+        gst_rate: NaN,
+      },
+      [],
+      storeId
+    );
+    assert.equal(zeroVar.taxable_rate_paise, 0);
+    assert.equal(zeroVar.memo_rate_paise, 0);
+    assert.equal(zeroVar.last_purchase_cost_paise, 0);
+    assert.equal(zeroVar.current_stock_base_qty, 0);
+    assert.equal(zeroVar.reorder_level_qty, 10);
+    assert.equal(Number.isFinite(zeroVar.gst_rate), true);
+
+    // 4. Legacy queued payload containing taxable_rate_paise: null replayed through flush sanitizer
+    const legacyQueuedPayload = {
+      id: prodId,
+      store_id: storeId,
+      sku: 'ITM-LEGACY',
+      name: 'STUCK LEGACY ITEM',
+      taxable_rate_paise: null,
+      memo_rate_paise: null,
+      last_purchase_cost_paise: null,
+      current_stock_base_qty: null,
+      gst_rate: null,
+    };
+    const healedFlushPayload = sanitizeProductPayload(legacyQueuedPayload, null, storeId);
+    assert.equal(healedFlushPayload.taxable_rate_paise, 0);
+    assert.equal(healedFlushPayload.memo_rate_paise, 0);
+    assert.equal(healedFlushPayload.last_purchase_cost_paise, 0);
+    assert.equal(healedFlushPayload.current_stock_base_qty, 0);
+    assert.equal(healedFlushPayload.gst_rate, 18);
+
+    // 5. Variant, Party & Opening Bill sanitizers
+    const sanitizedVar = sanitizeVariantPayload(
+      { id: '55555555-5555-4555-8555-555555555555', product_id: prodId, taxable_rate_paise: null, memo_rate_paise: NaN, purchase_rate_paise: undefined, current_stock_base_qty: null },
+      null,
+      storeId
+    );
+    assert.equal(sanitizedVar.taxable_rate_paise, 0);
+    assert.equal(sanitizedVar.memo_rate_paise, 0);
+    assert.equal(sanitizedVar.purchase_rate_paise, 0);
+    assert.equal(sanitizedVar.current_stock_base_qty, 0);
+
+    const sanitizedParty = sanitizePartyPayload(
+      {
+        id: '66666666-6666-4666-8666-666666666666',
+        code: 'CUST-1',
+        name: 'Test Customer',
+        opening_balance_paise: null,
+        credit_limit_paise: NaN,
+        credit_days: undefined,
+        followup_days: '',
+      },
+      storeId
+    );
+    assert.equal(sanitizedParty.opening_balance_paise, 0);
+    assert.equal(sanitizedParty.credit_limit_paise, 0);
+    assert.equal(sanitizedParty.credit_days, 0);
+    assert.equal(sanitizedParty.followup_days, 0);
+
+    const sanitizedBill = sanitizeOpeningBillPayload(
+      {
+        id: '77777777-7777-4777-8777-777777777777',
+        bill_no: 'OB-101',
+        original_amount_paise: null,
+        paid_amount_paise: NaN,
+      },
+      '66666666-6666-4666-8666-666666666666',
+      storeId
+    );
+    assert.equal(sanitizedBill.original_amount_paise, 0);
+    assert.equal(sanitizedBill.paid_amount_paise, 0);
+
+    const mig1019 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1019_safeguard_numeric_defaults.sql'),
+      'utf8'
+    );
+    assert.equal(mig1019.includes('ALTER TABLE public.products'), true);
+    assert.equal(mig1019.includes('ALTER TABLE public.product_variants'), true);
+    assert.equal(mig1019.includes('ALTER TABLE public.parties'), true);
+    assert.equal(mig1019.includes('ALTER TABLE public.party_opening_bills'), true);
+    assert.equal(mig1019.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
 });

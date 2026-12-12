@@ -62,6 +62,8 @@ import {
   syncPendingInvoices,
   discardOfflineInvoice,
   isPermanentSyncRejection,
+  flushPendingSyncQueue,
+  isEntityQueuedInSyncQueue,
   resolveStoreCounterCashPartyId,
   generateUUID,
   isValidUUID,
@@ -73,6 +75,7 @@ import {
   clearDuplicateBillingDraft,
 } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
+import { formatUserError } from '@/lib/format-user-error';
 import { invoicePayloadSchema, filterCommittedInvoiceItems, formatZodError } from '@/lib/validators';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { COUNTER_CASH_PARTY, INITIAL_MOCK_CATEGORIES, INITIAL_MOCK_STORE } from '@/lib/mock-data';
@@ -2713,6 +2716,46 @@ export default function BillingScreen() {
       return;
     }
 
+    // Pre-submit FK safety guard: never submit an invoice referencing a locally queued/unsynced Party or Item
+    const referencedProductIds = Array.from(
+      new Set(
+        (payload.items || [])
+          .map((it: any) => it.product_id)
+          .filter((id: string) => isValidUUID(id))
+      )
+    );
+    const referencedVariantIds = Array.from(
+      new Set(
+        (payload.items || [])
+          .map((it: any) => it.variant_id || it.size_id)
+          .filter((id: string | null) => Boolean(id && isValidUUID(id)))
+      )
+    ) as string[];
+
+    let fkCheck = await isEntityQueuedInSyncQueue(payload.store_id, {
+      partyId: isValidUUID(payload.party_id) ? payload.party_id : undefined,
+      productIds: referencedProductIds,
+      variantIds: referencedVariantIds,
+    });
+
+    if (fkCheck.blocked && typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured()) {
+      await flushPendingSyncQueue(payload.store_id, { silentOfflineToast: true });
+      fkCheck = await isEntityQueuedInSyncQueue(payload.store_id, {
+        partyId: isValidUUID(payload.party_id) ? payload.party_id : undefined,
+        productIds: referencedProductIds,
+        variantIds: referencedVariantIds,
+      });
+    }
+
+    if (fkCheck.blocked) {
+      setShowCheckoutModal(false);
+      setAlertMessage(
+        'This new customer or item is still waiting to sync. Reconnect and click Sync Now before saving the invoice.'
+      );
+      setTimeout(() => setAlertMessage(null), 8000);
+      return;
+    }
+
     // Queue in offline store (works offline; defer autoSync when online so immediate await below runs cleanly)
     const isOnline = typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured();
     const queuedLocalId = await queueOfflineInvoice(payload, !isOnline);
@@ -2724,16 +2767,17 @@ export default function BillingScreen() {
         const syncResult = await syncPendingInvoices(true, payload.store_id);
         if (syncResult.failed > 0 && syncResult.errors?.length > 0) {
           const errMsg = syncResult.errors[0];
+          const cleanErrMsg = formatUserError(errMsg).message;
           if (isPermanentSyncRejection(errMsg)) {
             // Do not pollute /invoices or IndexedDB with rejected validation/security errors while online
             await discardOfflineInvoice(queuedLocalId);
             setShowCheckoutModal(false);
-            setAlertMessage(`⛔ ${errMsg}`);
+            setAlertMessage(`⛔ ${cleanErrMsg}`);
             setTimeout(() => setAlertMessage(null), 6500);
             return;
           }
           console.warn('Sync pending warning:', syncResult);
-          setAlertMessage(`⚠️ Bill saved locally, but cloud sync failed: ${errMsg}`);
+          setAlertMessage(`⚠️ Bill saved locally, but cloud sync failed: ${cleanErrMsg}`);
           setTimeout(() => setAlertMessage(null), 6000);
         } else if (syncResult.synced > 0) {
           finalSyncedNumber = syncResult.syncedInvoices?.[0]?.server_invoice_number || payload.invoice_number;
@@ -2746,15 +2790,16 @@ export default function BillingScreen() {
         }
       } catch (syncErr: any) {
         const errMsg = syncErr?.message || String(syncErr);
+        const cleanErrMsg = formatUserError(syncErr).message;
         if (isPermanentSyncRejection(errMsg)) {
           await discardOfflineInvoice(queuedLocalId);
           setShowCheckoutModal(false);
-          setAlertMessage(`⛔ ${errMsg}`);
+          setAlertMessage(`⛔ ${cleanErrMsg}`);
           setTimeout(() => setAlertMessage(null), 6500);
           return;
         }
         console.warn('Immediate sync error caught:', syncErr);
-        setAlertMessage(`⚠️ Bill saved locally, but cloud sync error: ${errMsg}`);
+        setAlertMessage(`⚠️ Bill saved locally, but cloud sync error: ${cleanErrMsg}`);
         setTimeout(() => setAlertMessage(null), 6000);
       }
     } else {

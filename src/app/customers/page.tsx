@@ -31,7 +31,8 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { CachedParty, PartyOpeningBill, saveDuplicateBillingDraft } from '@/lib/offline-store';
+import { CachedParty, PartyOpeningBill, addCachedParty, saveDuplicateBillingDraft } from '@/lib/offline-store';
+import { formatUserError } from '@/lib/format-user-error';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR, toPaise, toRupees, paiseToDecimalString } from '@/lib/money';
 import { dispatchViaWhatsApp, dispatchViaEmail } from '@/lib/dispatch-utils';
@@ -556,26 +557,6 @@ function CustomersPageContent() {
     const limitPaise = toPaise(editLimitRupees);
 
     try {
-      if (isSupabaseConfigured() && supabase) {
-        const { error } = await supabase
-          .from('parties')
-          .update({
-            credit_limit_paise: limitPaise,
-            credit_days: editCreditDays,
-            credit_limit_days: editCreditDays,
-            pricing_tier: editTier,
-            credit_hold: editCreditHold,
-            credit_hold_reason: editCreditHold ? editCreditHoldReason || 'Payment overdue' : null,
-            is_blacklisted: editBlacklisted,
-            account_status: editBlacklisted ? 'BLACKLISTED' : 'OPEN',
-            blacklist_reason: editBlacklisted ? editBlacklistReason || 'Repeated payment failure' : null,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', selectedParty.id);
-
-        if (error) throw error;
-      }
-
       const updated: CachedParty = {
         ...selectedParty,
         credit_limit_paise: limitPaise,
@@ -583,22 +564,22 @@ function CustomersPageContent() {
         credit_limit_days: editCreditDays,
         pricing_tier: editTier,
         credit_hold: editCreditHold,
-        credit_hold_reason: editCreditHoldReason,
+        credit_hold_reason: editCreditHold ? editCreditHoldReason || 'Payment overdue' : undefined,
         is_blacklisted: editBlacklisted,
         account_status: editBlacklisted ? 'BLACKLISTED' : 'OPEN',
-        blacklist_reason: editBlacklistReason,
+        blacklist_reason: editBlacklisted ? editBlacklistReason || 'Repeated payment failure' : undefined,
       };
 
+      await addCachedParty(updated, activeStoreId);
       await setPartiesState((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      await syncAccountingState(queryClient, activeStoreId, {
-        partyId: updated.id,
-        scope: 'CREDIT_TERMS_UPDATED',
-      });
+      queryClient.setQueryData<CachedParty[]>(['parties', activeStoreId], (prev = []) =>
+        prev.map((p) => (p.id === updated.id ? updated : p))
+      );
       setShowEditCreditModal(false);
       setFlashMessage(`✓ Credit terms updated for ${selectedParty.name}`);
       setTimeout(() => setFlashMessage(null), 3500);
     } catch (err: any) {
-      setFlashMessage(`Failed to update credit terms: ${err.message}`);
+      setFlashMessage(`Failed to update credit terms: ${formatUserError(err).message}`);
       setTimeout(() => setFlashMessage(null), 4000);
     }
   };
@@ -638,7 +619,7 @@ function CustomersPageContent() {
       });
       setTimeout(() => setFlashMessage(null), 4000);
     } catch (err: any) {
-      setFlashMessage(`Error voiding memo: ${err?.message || 'Database error'}`);
+      setFlashMessage(`Error voiding memo: ${formatUserError(err).message}`);
       setTimeout(() => setFlashMessage(null), 4000);
     } finally {
       setIsVoiding(false);
@@ -805,35 +786,21 @@ function CustomersPageContent() {
     const cleanNumber = digits.length === 10 ? digits : digits;
     setIsSavingWhatsapp(true);
     try {
-      if (isSupabaseConfigured() && supabase) {
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          throw new Error('Offline: Connect to Supabase before updating party WhatsApp number.');
-        }
-        const { error: updateErr } = await supabase
-          .from('parties')
-          .update({
-            whatsapp_no: cleanNumber,
-            phone: selectedParty.phone || cleanNumber,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', selectedParty.id)
-          .eq('store_id', activeStoreId);
-
-        if (updateErr) {
-          throw new Error([updateErr.code, updateErr.message, updateErr.details].filter(Boolean).join(' — '));
-        }
-      }
+      const updatedParty: CachedParty = {
+        ...selectedParty,
+        whatsapp_no: cleanNumber,
+        phone: selectedParty.phone || cleanNumber,
+      };
+      await addCachedParty(updatedParty, activeStoreId);
       await setPartiesState((prev) =>
-        prev.map((p) =>
-          p.id === selectedParty.id
-            ? { ...p, whatsapp_no: cleanNumber, phone: p.phone || cleanNumber }
-            : p
-        )
+        prev.map((p) => (p.id === selectedParty.id ? updatedParty : p))
       );
-      await syncAccountingState(queryClient, activeStoreId, { partyId: selectedParty.id });
+      queryClient.setQueryData<CachedParty[]>(['parties', activeStoreId], (prev = []) =>
+        prev.map((p) => (p.id === selectedParty.id ? updatedParty : p))
+      );
       await handleDispatchLedgerWhatsApp(cleanNumber);
     } catch (err: any) {
-      setFlashMessage(`Failed to save WhatsApp number: ${err?.message || String(err)}`);
+      setFlashMessage(`Failed to save WhatsApp number: ${formatUserError(err).message}`);
       setTimeout(() => setFlashMessage(null), 5000);
     } finally {
       setIsSavingWhatsapp(false);

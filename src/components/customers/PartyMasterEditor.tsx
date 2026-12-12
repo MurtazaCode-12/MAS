@@ -42,7 +42,10 @@ import {
   deletePartyAtomic,
   generateNextPartyAcCode,
   generateUUID,
+  sanitizePaise,
+  sanitizeNumber,
 } from '@/lib/offline-store';
+import { formatUserError } from '@/lib/format-user-error';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
 import PartyLogoAvatar from '@/components/customers/PartyLogoAvatar';
 import PartyRegistrationForm, {
@@ -457,8 +460,14 @@ export default function PartyMasterEditor({
         '';
 
       const cleanBills: PartyOpeningBill[] = openingBills
-        .filter((b) => b.bill_no.trim() && (b.original_amount_paise || 0) >= 0)
-        .map((b) => ({ ...b, party_id: partyId, store_id: storeId }));
+        .filter((b) => b.bill_no.trim() && sanitizePaise(b.original_amount_paise) >= 0)
+        .map((b) => ({
+          ...b,
+          party_id: partyId,
+          store_id: storeId,
+          original_amount_paise: Math.max(0, sanitizePaise(b.original_amount_paise)),
+          paid_amount_paise: Math.max(0, sanitizePaise(b.paid_amount_paise)),
+        }));
 
       const cleanStation = (regFields.bookingStation || logisticsDetails.booking_station || '').trim();
       const fullAddressCombined =
@@ -519,13 +528,13 @@ export default function PartyMasterEditor({
         fssai_no: regFields.fssaiNo.trim() || undefined,
         firm_reg_no: regFields.firmRegNo.trim() || undefined,
         tcs_applicable: regFields.tcsApplicable,
-        credit_limit_paise: toPaise(regFields.creditLimitRupees || '0'),
-        credit_days: Math.max(0, Number(regFields.creditDays) || 0),
-        credit_limit_days: Math.max(0, Number(regFields.creditDays) || 0),
-        followup_days: Math.max(0, Number(regFields.followupDays) || 0),
-        opening_balance_paise: signedOpeningPaise,
+        credit_limit_paise: Math.max(0, sanitizePaise(toPaise(regFields.creditLimitRupees || '0'))),
+        credit_days: Math.max(0, Math.trunc(sanitizeNumber(regFields.creditDays, 0))),
+        credit_limit_days: Math.max(0, Math.trunc(sanitizeNumber(regFields.creditDays, 0))),
+        followup_days: Math.max(0, Math.trunc(sanitizeNumber(regFields.followupDays, 0))),
+        opening_balance_paise: sanitizePaise(signedOpeningPaise),
         opening_balance_type: regFields.openingBalanceType,
-        current_balance_paise: updatedCurrentBalance,
+        current_balance_paise: sanitizePaise(updatedCurrentBalance),
         pricing_tier: regFields.pricingTier,
         tips: regFields.tips.trim() || undefined,
         bank_details: bankDetails,
@@ -539,10 +548,15 @@ export default function PartyMasterEditor({
       };
 
       await addCachedParty(savedParty, storeId);
-      await syncAccountingState(queryClient, storeId, {
-        partyId: savedParty.id,
-        scope: 'PARTY_MASTER_SAVED',
+      queryClient.setQueryData<CachedParty[]>(['parties', storeId], (prev = []) => {
+        const exists = prev.some((p) => p.id === savedParty.id);
+        const next = exists
+          ? prev.map((p) => (p.id === savedParty.id ? savedParty : p))
+          : [...prev, savedParty];
+        return [...next].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
       });
+      void queryClient.invalidateQueries({ queryKey: ['ledger', storeId, savedParty.id] });
+      void queryClient.invalidateQueries({ queryKey: ['bill-wise-outstanding', storeId, savedParty.id] });
 
       setSaveNotice({
         text: `Saved "${savedParty.name}" (A/C ${resolvedAcCode}) with ${cleanBills.length} opening bill(s).`,
@@ -550,7 +564,7 @@ export default function PartyMasterEditor({
       });
       onSaved(savedParty);
     } catch (err: any) {
-      setSaveNotice({ text: err.message || 'Failed to save party master.', type: 'error' });
+      setSaveNotice({ text: formatUserError(err).message, type: 'error' });
     } finally {
       setIsSaving(false);
     }
@@ -577,7 +591,7 @@ export default function PartyMasterEditor({
       });
       onDeleted?.(party.id);
     } catch (err: any) {
-      setSaveNotice({ text: err?.message || 'Delete failed.', type: 'error' });
+      setSaveNotice({ text: formatUserError(err).message, type: 'error' });
       setShowDeleteConfirm(false);
     } finally {
       setIsDeleting(false);

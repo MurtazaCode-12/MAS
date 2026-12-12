@@ -21,10 +21,13 @@ import {
   generateNextItemCode,
   generateVariantCode,
   getUomIdByCode,
+  sanitizePaise,
+  sanitizeNumber,
 } from '@/lib/offline-store';
 import { toPaise, toRupees, computePercentagePaise } from '@/lib/money';
 import { itemSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { formatUserError } from '@/lib/format-user-error';
 
 export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'NOS', 'MTR', 'KG', 'PKT', 'ROLL', 'LTR'] as const;
 export const ITEM_GST_SLABS = [0, 5, 12, 18, 28] as const;
@@ -276,12 +279,11 @@ export default function ItemEditorWorkspace({
           : generateUUID();
 
       const preparedVariants: CachedProductVariant[] = effectiveRows.map((r, idx) => {
-        const taxablePaise = toPaise(parseFloat(r.taxable_rate_str) || 0);
-        const memoPaise = toPaise(
-          parseFloat(r.memo_rate_str !== '' ? r.memo_rate_str : r.taxable_rate_str) || 0
-        );
-        const purchasePaise = toPaise(parseFloat(r.purchase_rate_str) || 0);
-        const stockQty = trackStock ? Math.max(0, parseFloat(r.stock_str) || 0) : 0;
+        const taxablePaise = Math.max(0, sanitizePaise(toPaise(r.taxable_rate_str || '0')));
+        const memoSource = r.memo_rate_str !== '' ? r.memo_rate_str : r.taxable_rate_str;
+        const memoPaise = Math.max(0, sanitizePaise(toPaise(memoSource || '0')));
+        const purchasePaise = Math.max(0, sanitizePaise(toPaise(r.purchase_rate_str || '0')));
+        const stockQty = trackStock ? Math.max(0, sanitizeNumber(r.stock_str, 0)) : 0;
         const vCode = generateVariantCode(itemCode, idx);
 
         return {
@@ -293,7 +295,7 @@ export default function ItemEditorWorkspace({
           uom: r.uom || 'PCS',
           sku: vCode,
           hsn_code: r.hsn_code.trim(),
-          gst_rate: Number(r.gst_rate ?? 18),
+          gst_rate: Math.max(0, sanitizeNumber(r.gst_rate, 18)),
           purchase_rate_paise: purchasePaise,
           taxable_rate_paise: taxablePaise,
           memo_rate_paise: memoPaise,
@@ -302,7 +304,8 @@ export default function ItemEditorWorkspace({
         };
       });
 
-      const primary = preparedVariants[0];
+      const primary =
+        preparedVariants.find((v) => !v.is_hidden) || preparedVariants[0];
       const parsedItem = itemSchema.safeParse({
         name: itemName,
         taxable_rate_paise: primary.taxable_rate_paise,
@@ -373,13 +376,13 @@ export default function ItemEditorWorkspace({
           ? { marathi_enabled: true, marathi_name: marathiName.trim() }
           : { marathi_enabled: false }),
         hsn_code: primary.hsn_code || initialProduct?.hsn_code || '',
-        gst_rate: primary.gst_rate ?? 18,
+        gst_rate: Math.max(0, sanitizeNumber(primary.gst_rate, 18)),
         base_uom_id: primaryUomId,
         base_uom_code: primaryUom,
-        current_stock_base_qty: totalVariantStock,
-        taxable_rate_paise: primary.taxable_rate_paise,
-        memo_rate_paise: primary.memo_rate_paise,
-        purchase_rate_paise: primary.purchase_rate_paise,
+        current_stock_base_qty: Math.max(0, sanitizeNumber(totalVariantStock, 0)),
+        taxable_rate_paise: Math.max(0, sanitizePaise(primary.taxable_rate_paise)),
+        memo_rate_paise: Math.max(0, sanitizePaise(primary.memo_rate_paise)),
+        purchase_rate_paise: Math.max(0, sanitizePaise(primary.purchase_rate_paise)),
         variants: preparedVariants,
         sizes: [], // Canonical Type & Size matrix lives in variants without shadow sizes
         tiers: updatedTiers,
@@ -387,7 +390,7 @@ export default function ItemEditorWorkspace({
 
       await onSave(savedProduct);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to save item to Supabase.');
+      setErrorMsg(formatUserError(err).message);
     } finally {
       setIsSaving(false);
     }

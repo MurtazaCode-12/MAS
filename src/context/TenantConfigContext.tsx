@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useRouter } from 'next/navigation';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
+import { setStoreWriteLock } from '@/lib/offline-store';
 import { useAuth } from '@/context/AuthContext';
 import {
   BillingCycle,
@@ -234,6 +235,41 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
   const isReadOnlyLicense = useMemo(() => {
     return lifecycleState.isRestricted || lifecycleState.isLocked || isReadOnlySupportMode;
   }, [lifecycleState.isRestricted, lifecycleState.isLocked, isReadOnlySupportMode]);
+
+  useEffect(() => {
+    if (!activeStore?.id) return;
+    if (isReadOnlySupportMode) {
+      setStoreWriteLock(
+        activeStore.id,
+        'READ_ONLY_SUPPORT_MODE: Support sessions cannot modify client accounting data.'
+      );
+    } else if (
+      lifecycleState.isLocked ||
+      lifecycleState.effectiveStatus === 'SUSPENDED' ||
+      lifecycleState.effectiveStatus === 'REVOKED'
+    ) {
+      setStoreWriteLock(
+        activeStore.id,
+        `LICENSE_${lifecycleState.effectiveStatus}: This company license is ${lifecycleState.effectiveStatus}. Editing is locked.`
+      );
+    } else if (
+      lifecycleState.isRestricted ||
+      lifecycleState.effectiveStatus === 'RESTRICTED'
+    ) {
+      setStoreWriteLock(
+        activeStore.id,
+        'LICENSE_RESTRICTED: Subscription is currently in Restricted read-only mode.'
+      );
+    } else {
+      setStoreWriteLock(activeStore.id, null);
+    }
+  }, [
+    activeStore?.id,
+    isReadOnlySupportMode,
+    lifecycleState.isLocked,
+    lifecycleState.isRestricted,
+    lifecycleState.effectiveStatus,
+  ]);
 
   const hasFeature = useCallback(
     (featureKey: FeatureKey): boolean => {

@@ -6,6 +6,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualList } from '@/hooks/useVirtualWindow';
 import { useMasterData } from '@/context/MasterDataContext';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
+import { formatUserError, isNetworkOfflineError } from '@/lib/format-user-error';
 import { itemSchema, bulkImportRowSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
@@ -67,7 +68,9 @@ import {
   isValidUUID,
   generateNextItemCode,
   generateVariantCode,
-  getUomIdByCode 
+  getUomIdByCode,
+  sanitizePaise,
+  sanitizeNumber,
 } from '@/lib/offline-store';
 import { MOCK_WAREHOUSES } from '@/lib/mock-data';
 import { formatINR, toRupees, toPaise, computePercentagePaise, paiseToDecimalString } from '@/lib/money';
@@ -302,9 +305,9 @@ function StockPageContent() {
   // 1. FAST KEYBOARD ITEM ADD (Enter Chained)
   // =========================================================================
   const handleFastAddItem = async () => {
-    const priceRupees = parseFloat(fastPrice) || 0;
-    const qty = isStockTrackingEnabled ? Math.max(0, parseFloat(fastQty) || 0) : 0;
-    const sellingPricePaise = toPaise(priceRupees);
+    const priceRupees = Math.max(0, sanitizeNumber(fastPrice, 0));
+    const qty = isStockTrackingEnabled ? Math.max(0, sanitizeNumber(fastQty, 0)) : 0;
+    const sellingPricePaise = Math.max(0, sanitizePaise(toPaise(priceRupees)));
 
     const parsedFast = itemSchema.safeParse({
       name: fastName,
@@ -371,9 +374,6 @@ function StockPageContent() {
       await cacheProducts([newProd], { storeId: activeStore?.id });
       const updated = [newProd, ...products];
       await setProducts(updated);
-      if (activeStore?.id) {
-        await syncAccountingState(queryClient, activeStore.id, { scope: 'PRODUCT_CREATED' });
-      }
 
       if (isStockTrackingEnabled && qty > 0) {
         setAdjustmentLogs((prev) => [
@@ -407,7 +407,7 @@ function StockPageContent() {
         refFastName.current?.select();
       }, 30);
     } catch (err: any) {
-      setFlashNotice(`⚠ Failed to save item "${newProd.name}": ${err?.message || String(err)}`);
+      setFlashNotice(`⚠ Failed to save item "${newProd.name}": ${formatUserError(err).message}`);
       setTimeout(() => setFlashNotice(null), 6000);
     }
   };
@@ -472,7 +472,7 @@ function StockPageContent() {
             setSavedCell({ id: prod.id, field: 'qty' });
             setTimeout(() => setSavedCell(null), 2000);
           } catch (err: any) {
-            setFlashNotice(`⚠ Failed updating stock for "${prod.name}": ${err?.message || String(err)}`);
+            setFlashNotice(`⚠ Failed updating stock for "${prod.name}": ${formatUserError(err).message}`);
             setTimeout(() => setFlashNotice(null), 6000);
           }
         };
@@ -492,10 +492,15 @@ function StockPageContent() {
         await executeStockUpdate();
       }
     } else if (targetField === 'price') {
-      const newPriceRupees = parseFloat(editValue);
-      if (!isNaN(newPriceRupees) && newPriceRupees > 0) {
+      const newPriceRupees = sanitizeNumber(editValue, 0);
+      if (newPriceRupees > 0) {
         try {
-          const newPricePaise = toPaise(newPriceRupees);
+          const newPricePaise = Math.max(0, sanitizePaise(toPaise(newPriceRupees)));
+          const updatedVariants = (prod.variants || []).map((v, idx) =>
+            idx === 0
+              ? { ...v, taxable_rate_paise: newPricePaise, memo_rate_paise: v.memo_rate_paise ?? newPricePaise }
+              : v
+          );
           const updatedTiers = prod.tiers.map((t) =>
             t.is_default_sales_uom || t.tier_level === 1
               ? { ...t, retail_price_paise: newPricePaise, taxable_rate_paise: newPricePaise }
@@ -504,6 +509,8 @@ function StockPageContent() {
           const updatedProd: CachedProduct = {
             ...prod,
             taxable_rate_paise: newPricePaise,
+            memo_rate_paise: sanitizePaise(prod.memo_rate_paise ?? newPricePaise),
+            variants: updatedVariants,
             tiers: updatedTiers,
           };
           await cacheProducts([updatedProd], { storeId: activeStore?.id });
@@ -514,7 +521,7 @@ function StockPageContent() {
           setSavedCell({ id: prod.id, field: 'price' });
           setTimeout(() => setSavedCell(null), 2000);
         } catch (err: any) {
-          setFlashNotice(`⚠ Failed updating price for "${prod.name}": ${err?.message || String(err)}`);
+          setFlashNotice(`⚠ Failed updating price for "${prod.name}": ${formatUserError(err).message}`);
           setTimeout(() => setFlashNotice(null), 6000);
         }
       }
@@ -543,26 +550,31 @@ function StockPageContent() {
   // 3. BULK PRICE UPDATE ENGINE (HIGH END BATCH REPRICING)
   // =========================================================================
   const handleBulkDirectPriceChange = async (prodId: string, newRupees: string) => {
-    const val = parseFloat(newRupees);
-    if (isNaN(val) || val <= 0) return;
+    const val = sanitizeNumber(newRupees, 0);
+    if (val <= 0) return;
 
     const target = products.find((p) => p.id === prodId);
     if (!target) return;
 
     try {
-      const newPaise = toPaise(val);
+      const newPaise = Math.max(0, sanitizePaise(toPaise(val)));
       const updatedTiers = target.tiers.map((t) =>
         t.is_default_sales_uom || t.tier_level === 1
           ? { ...t, retail_price_paise: newPaise, taxable_rate_paise: newPaise }
           : t
       );
-      const updatedProd: CachedProduct = { ...target, taxable_rate_paise: newPaise, tiers: updatedTiers };
+      const updatedProd: CachedProduct = {
+        ...target,
+        taxable_rate_paise: newPaise,
+        memo_rate_paise: sanitizePaise(target.memo_rate_paise ?? newPaise),
+        tiers: updatedTiers,
+      };
       await cacheProducts([updatedProd], { storeId: activeStore?.id });
 
       const updated = products.map((p) => (p.id === prodId ? updatedProd : p));
       await setProducts(updated);
     } catch (err: any) {
-      setFlashNotice(`⚠ Failed saving price change: ${err?.message || String(err)}`);
+      setFlashNotice(`⚠ Failed saving price change: ${formatUserError(err).message}`);
       setTimeout(() => setFlashNotice(null), 6000);
     }
   };
@@ -583,9 +595,11 @@ function StockPageContent() {
         };
       });
       const def = updatedTiers.find((t) => t.is_default_sales_uom) || updatedTiers[0];
+      const nextTaxPaise = Math.max(0, sanitizePaise(def?.retail_price_paise ?? p.taxable_rate_paise));
       return {
         ...p,
-        taxable_rate_paise: def?.retail_price_paise ?? p.taxable_rate_paise,
+        taxable_rate_paise: nextTaxPaise,
+        memo_rate_paise: Math.max(0, sanitizePaise(p.memo_rate_paise ?? nextTaxPaise)),
         tiers: updatedTiers,
       };
     });
@@ -597,7 +611,7 @@ function StockPageContent() {
       setFlashNotice(`✓ Adjusted prices of all ${products.length} items by ${pct > 0 ? `+${pct}%` : `${pct}%`}!`);
       setTimeout(() => setFlashNotice(null), 4000);
     } catch (err: any) {
-      setFlashNotice(`⚠ Failed applying batch price adjustment: ${err?.message || String(err)}`);
+      setFlashNotice(`⚠ Failed applying batch price adjustment: ${formatUserError(err).message}`);
       setTimeout(() => setFlashNotice(null), 6000);
     }
   };
@@ -641,7 +655,7 @@ function StockPageContent() {
       );
       setTimeout(() => setFlashNotice(null), 3500);
     } catch (err: any) {
-      const errText = err?.message || String(err);
+      const errText = formatUserError(err).message;
       setDeleteErrorMsg(errText);
       setFlashNotice(`⚠ Delete failed: ${errText}`);
       setTimeout(() => setFlashNotice(null), 6000);
@@ -702,7 +716,7 @@ function StockPageContent() {
       setFlashNotice(`✓ Successfully deleted ${confirmedSet.size || count} selected item(s) cleanly.`);
       setTimeout(() => setFlashNotice(null), 4000);
     } catch (err: any) {
-      const errText = err?.message || String(err);
+      const errText = formatUserError(err).message;
       setDeleteErrorMsg(errText);
       setFlashNotice(`⚠ Bulk delete failed: ${errText}`);
       setTimeout(() => setFlashNotice(null), 6000);
@@ -821,7 +835,7 @@ function StockPageContent() {
         setUploadedFileType('TXT');
       }
     } catch (err: any) {
-      setUploadError(err?.message || 'Failed to parse text.');
+      setUploadError(formatUserError(err).message);
     } finally {
       setIsProcessingFile(false);
     }
@@ -981,7 +995,7 @@ function StockPageContent() {
       }
     } catch (err: any) {
       console.error('File parsing error:', err);
-      setUploadError(`Failed to process file: ${err?.message || 'Unknown parsing error'}`);
+      setUploadError(`Failed to process file: ${formatUserError(err).message}`);
       setUniversalExtractedItems([]);
     } finally {
       setIsProcessingFile(false);
@@ -1151,7 +1165,7 @@ function StockPageContent() {
       setTimeout(() => setFlashNotice(null), 5000);
     } catch (err: any) {
       setBulkImportError(
-        `Bulk import interrupted (${committedSoFar}/${validatedPayloadRows.length} committed): ${err?.message || String(err)}`
+        `Bulk import interrupted (${committedSoFar}/${validatedPayloadRows.length} committed): ${formatUserError(err).message}`
       );
     } finally {
       setIsBulkImporting(false);
@@ -1218,39 +1232,75 @@ function StockPageContent() {
 
   const handleSaveFromWorkspace = async (savedProd: CachedProduct) => {
     const isEdit = Boolean(editingProduct);
-    const canonicalProd: CachedProduct = { ...savedProd, sizes: [] };
+    const primaryVariant =
+      (savedProd.variants || []).find((v) => !v.is_hidden && !v.deleted_at) ||
+      savedProd.variants?.[0];
+    const safeTaxPaise = Math.max(
+      0,
+      sanitizePaise(savedProd.taxable_rate_paise ?? primaryVariant?.taxable_rate_paise)
+    );
+    const safeMemoPaise = Math.max(
+      0,
+      sanitizePaise(savedProd.memo_rate_paise ?? primaryVariant?.memo_rate_paise ?? safeTaxPaise)
+    );
+    const canonicalProd: CachedProduct = {
+      ...savedProd,
+      taxable_rate_paise: safeTaxPaise,
+      memo_rate_paise: safeMemoPaise,
+      purchase_rate_paise: Math.max(
+        0,
+        sanitizePaise(savedProd.purchase_rate_paise ?? primaryVariant?.purchase_rate_paise)
+      ),
+      gst_rate: Math.max(0, sanitizeNumber(savedProd.gst_rate ?? primaryVariant?.gst_rate, 18)),
+      current_stock_base_qty: Math.max(0, sanitizeNumber(savedProd.current_stock_base_qty, 0)),
+      sizes: [],
+    };
 
-    // Strict DB-First Persistence: commit parent product + canonical product_variants to Supabase first
+    // Queue-first optimistic persistence: writes IndexedDB + pending_sync_queue immediately, triggers background sync
     await cacheProducts([canonicalProd], { storeId: activeStore?.id });
 
-    if (isEdit && isSupabaseConfigured() && supabase) {
+    if (
+      isEdit &&
+      isSupabaseConfigured() &&
+      supabase &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
       const keepIds = (canonicalProd.variants || []).map((v) => v.id).filter(Boolean);
       if (keepIds.length > 0) {
-        const { error: delVarErr } = await supabase
-          .from('product_variants')
-          .delete()
-          .eq('product_id', canonicalProd.id)
-          .not('id', 'in', `(${keepIds.join(',')})`);
-
-        if (delVarErr) {
-          // Soft-deactivate variants referenced by historical invoices instead of failing
-          const { error: softVarErr } = await supabase
+        try {
+          const { error: delVarErr } = await supabase
             .from('product_variants')
-            .update({ is_active: false, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+            .delete()
             .eq('product_id', canonicalProd.id)
             .not('id', 'in', `(${keepIds.join(',')})`);
-          if (softVarErr) {
-            throw new Error(`Failed cleaning up removed variants: ${softVarErr.message}`);
+
+          if (delVarErr && !isNetworkOfflineError(delVarErr)) {
+            // Soft-deactivate variants referenced by historical invoices instead of failing
+            const { error: softVarErr } = await supabase
+              .from('product_variants')
+              .update({ is_active: false, deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+              .eq('product_id', canonicalProd.id)
+              .not('id', 'in', `(${keepIds.join(',')})`);
+            if (softVarErr && !isNetworkOfflineError(softVarErr)) {
+              throw new Error(`Failed cleaning up removed variants: ${formatUserError(softVarErr).message}`);
+            }
+          }
+        } catch (cleanErr: any) {
+          if (!isNetworkOfflineError(cleanErr)) {
+            throw cleanErr;
           }
         }
       }
     }
 
-    // Update React / TanStack state & close workspace ONLY after DB confirmation
+    // Update React / TanStack state & close workspace immediately with zero lag
     const updated = isEdit
       ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
       : [canonicalProd, ...products];
     await setProducts(updated);
+    if (activeStore?.id) {
+      queryClient.setQueryData<CachedProduct[]>(['products', activeStore.id], updated);
+    }
 
     setFlashNotice(
       `✓ ${isEdit ? 'Updated' : 'Created'} ${canonicalProd.item_code || canonicalProd.sku} "${canonicalProd.name}" (${canonicalProd.variants?.length || 0} type/size row(s))`
@@ -1258,9 +1308,6 @@ function StockPageContent() {
     setTimeout(() => setFlashNotice(null), 3500);
     setEditingProduct(null);
     setShowAddModal(false);
-    if (activeStore?.id) {
-      await syncAccountingState(queryClient, activeStore.id, { scope: 'PRODUCT_SAVED' });
-    }
   };
 
   return (

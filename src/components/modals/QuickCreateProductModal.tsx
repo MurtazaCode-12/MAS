@@ -10,15 +10,16 @@ import {
   generateUUID,
   generateNextItemCode,
   generateVariantCode,
+  sanitizePaise,
+  sanitizeNumber,
 } from '@/lib/offline-store';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { toPaise, computePercentagePaise } from '@/lib/money';
 import { useMasterData } from '@/context/MasterDataContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { ITEM_UOM_OPTIONS, ITEM_GST_SLABS } from '@/components/products/ItemEditorWorkspace';
-import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { itemSchema, formatZodError } from '@/lib/validators';
+import { formatUserError } from '@/lib/format-user-error';
 
 interface QuickCreateProductModalProps {
   initialName?: string;
@@ -32,8 +33,8 @@ export default function QuickCreateProductModal({
   onClose,
 }: QuickCreateProductModalProps) {
   const queryClient = useQueryClient();
-  const { products } = useMasterData();
-  const { activeStore, isStockTrackingEnabled } = useTenantConfig();
+  const { products, setProductsState } = useMasterData();
+  const { activeStore, isStockTrackingEnabled, isReadOnlyLicense } = useTenantConfig();
   const autoItemCode = generateNextItemCode(products);
   const autoVariantCode = generateVariantCode(autoItemCode, 0);
 
@@ -62,6 +63,11 @@ export default function QuickCreateProductModal({
     if (isSubmitting) return;
     setErrorMsg(null);
 
+    if (isReadOnlyLicense) {
+      setErrorMsg('Company license or support session is Read-Only. Creating new items is disabled.');
+      return;
+    }
+
     if (!name.trim()) {
       setErrorMsg('Item Name is required.');
       nameRef.current?.focus();
@@ -72,11 +78,11 @@ export default function QuickCreateProductModal({
     try {
       const newProdId = generateUUID();
       const newVarId = generateUUID();
-      const retailPaise = toPaise(parseFloat(retailPrice) || 0);
-      const memoPaise = toPaise(parseFloat(memoRate || retailPrice) || 0);
-      const purchasePaise = toPaise(parseFloat(purchaseRate) || 0);
-      const gst = parseFloat(gstRate) || 0;
-      const stockQty = isStockTrackingEnabled ? Math.max(0, parseFloat(openingStock) || 0) : 0;
+      const retailPaise = Math.max(0, sanitizePaise(toPaise(retailPrice || '0')));
+      const memoPaise = Math.max(0, sanitizePaise(toPaise(memoRate || retailPrice || '0')));
+      const purchasePaise = Math.max(0, sanitizePaise(toPaise(purchaseRate || '0')));
+      const gst = Math.max(0, sanitizeNumber(gstRate, 18));
+      const stockQty = isStockTrackingEnabled ? Math.max(0, sanitizeNumber(openingStock, 0)) : 0;
       const cleanHsn = hsnCode.trim() || '8536';
       const uomId = getUomIdByCode(uomCode);
       const storeId = activeStore?.id || INITIAL_MOCK_STORE.id;
@@ -140,60 +146,18 @@ export default function QuickCreateProductModal({
         ],
       };
 
-      if (isSupabaseConfigured() && supabase) {
-        const { error: prodErr } = await supabase.from('products').insert([
-          {
-            id: newProdId,
-            store_id: storeId,
-            name: newProduct.name,
-            item_code: autoItemCode,
-            sku: autoItemCode,
-            hsn_code: cleanHsn,
-            gst_rate: gst,
-            base_uom_id: uomId,
-            current_stock_base_qty: stockQty,
-            taxable_rate_paise: retailPaise,
-            memo_rate_paise: memoPaise,
-            is_active: true,
-            deleted_at: null,
-          },
-        ]);
-        if (prodErr) {
-          throw new Error([prodErr.code, prodErr.message, prodErr.details].filter(Boolean).join(' — '));
-        }
-
-        const { error: varErr } = await supabase.from('product_variants').insert([
-          {
-            id: newVarId,
-            store_id: storeId,
-            product_id: newProdId,
-            variant_code: autoVariantCode,
-            variant_type: 'Standard',
-            size: 'Standard',
-            uom: uomCode,
-            sku: autoVariantCode,
-            hsn_code: cleanHsn,
-            gst_rate: gst,
-            purchase_rate_paise: purchasePaise,
-            taxable_rate_paise: retailPaise,
-            memo_rate_paise: memoPaise,
-            current_stock_base_qty: stockQty,
-            is_hidden: false,
-            is_active: true,
-            deleted_at: null,
-          },
-        ]);
-        if (varErr) {
-          throw new Error([varErr.code, varErr.message, varErr.details].filter(Boolean).join(' — '));
-        }
-      }
-
-      // Update local IndexedDB only after Supabase insert succeeded cleanly
-      await cacheProducts([newProduct], { storeId, syncRemote: false });
-      await syncAccountingState(queryClient, storeId, { scope: 'PRODUCT_CREATED' });
+      // Queue-first optimistic persistence + non-blocking background Supabase sync
+      await cacheProducts([newProduct], { storeId });
+      await setProductsState((prev) => [newProduct, ...prev]);
+      queryClient.setQueryData<CachedProduct[]>(['products', storeId], (prev = []) => {
+        const filtered = prev.filter((p) => p.id !== newProduct.id);
+        return [newProduct, ...filtered].sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+        );
+      });
       onCreated(newProduct);
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to save new item to Supabase.');
+      setErrorMsg(formatUserError(err).message);
     } finally {
       setIsSubmitting(false);
     }

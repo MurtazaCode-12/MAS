@@ -29,6 +29,8 @@ import {
   addCachedParty,
   generateNextPartyAcCode,
   generateUUID,
+  sanitizePaise,
+  sanitizeNumber,
 } from '@/lib/offline-store';
 import { INITIAL_MOCK_AREAS } from '@/lib/mock-data';
 import {
@@ -43,6 +45,7 @@ import { transliterateToMarathi } from '@/lib/marathi-transliteration';
 import { compressLogoToWebP } from '@/lib/image-compress';
 import PartyLogoAvatar from '@/components/customers/PartyLogoAvatar';
 import { toPaise, toRupees } from '@/lib/money';
+import { formatUserError } from '@/lib/format-user-error';
 import { partySchema, formatZodError } from '@/lib/validators';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
@@ -402,7 +405,7 @@ export default function PartyRegistrationForm({
       updateFields({ logoUrl: compressed.dataUrl });
       setLogoBytes(compressed.bytes);
     } catch (err: any) {
-      setLogoError(err?.message || 'Could not compress logo.');
+      setLogoError(formatUserError(err).message);
     } finally {
       setIsCompressingLogo(false);
     }
@@ -588,7 +591,7 @@ export default function PartyRegistrationForm({
           });
         }
       } catch (err: any) {
-        setGstinBanner({ text: err?.message || 'Verification failed.', type: 'error' });
+        setGstinBanner({ text: formatUserError(err).message, type: 'error' });
       } finally {
         verifyingGstinRef.current = '';
         setIsVerifyingGstin(false);
@@ -760,13 +763,13 @@ export default function PartyRegistrationForm({
         fssai_no: fields.fssaiNo.trim() || undefined,
         firm_reg_no: fields.firmRegNo.trim() || undefined,
         tcs_applicable: fields.tcsApplicable,
-        credit_limit_paise: toPaise(fields.creditLimitRupees || '0'),
-        credit_days: Math.max(0, Number(fields.creditDays) || 0),
-        credit_limit_days: Math.max(0, Number(fields.creditDays) || 0),
-        followup_days: Math.max(0, Number(fields.followupDays) || 0),
-        opening_balance_paise: signedOpeningPaise,
+        credit_limit_paise: Math.max(0, sanitizePaise(toPaise(fields.creditLimitRupees || '0'))),
+        credit_days: Math.max(0, Math.trunc(sanitizeNumber(fields.creditDays, 0))),
+        credit_limit_days: Math.max(0, Math.trunc(sanitizeNumber(fields.creditDays, 0))),
+        followup_days: Math.max(0, Math.trunc(sanitizeNumber(fields.followupDays, 0))),
+        opening_balance_paise: sanitizePaise(signedOpeningPaise),
         opening_balance_type: fields.openingBalanceType,
-        current_balance_paise: party ? party.current_balance_paise : signedOpeningPaise,
+        current_balance_paise: sanitizePaise(party ? party.current_balance_paise : signedOpeningPaise),
         pricing_tier: fields.pricingTier,
         tips: fields.tips.trim() || undefined,
         bank_details: bankDetails,
@@ -780,14 +783,18 @@ export default function PartyRegistrationForm({
       };
 
       await addCachedParty(savedParty, storeId);
-      await syncAccountingState(queryClient, storeId, {
-        partyId: savedParty.id,
-        scope: 'PARTY_MASTER_SAVED',
+      queryClient.setQueryData<CachedParty[]>(['parties', storeId], (prev = []) => {
+        const exists = prev.some((p) => p.id === savedParty.id);
+        const next = exists
+          ? prev.map((p) => (p.id === savedParty.id ? savedParty : p))
+          : [...prev, savedParty];
+        return [...next].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
       });
+      void queryClient.invalidateQueries({ queryKey: ['ledger', storeId, savedParty.id] });
 
       onSaved?.(savedParty);
     } catch (err: any) {
-      setFormError(err?.message || 'Failed to save customer account.');
+      setFormError(formatUserError(err).message);
     } finally {
       setIsSubmitting(false);
     }
