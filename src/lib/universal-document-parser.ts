@@ -216,6 +216,133 @@ export function reconstructPdfPageTextFromItems(items: PdfTextItemLike[]): strin
   return lineStrings.join('\n');
 }
 
+export interface OcrWordLike {
+  text?: string;
+  bbox?: { x0?: number; y0?: number; x1?: number; y1?: number };
+}
+
+export interface OcrPageLike {
+  text?: string | null;
+  blocks?: Array<{
+    paragraphs?: Array<{
+      lines?: Array<{
+        text?: string;
+        words?: OcrWordLike[];
+      }>;
+    }>;
+  }> | null;
+}
+
+/**
+ * Reconstructs rows and tab-separated columns from Tesseract OCR word bounding boxes
+ * (`y0=0` top-down coordinates), keeping horizontal table columns intact.
+ */
+export function reconstructOcrPageText(pageData: OcrPageLike | null | undefined): string {
+  if (!pageData) return '';
+
+  const words: Array<{
+    str: string;
+    x0: number;
+    x1: number;
+    midY: number;
+    height: number;
+  }> = [];
+
+  for (const block of pageData.blocks || []) {
+    for (const para of block?.paragraphs || []) {
+      for (const line of para?.lines || []) {
+        for (const w of line?.words || []) {
+          const str = (w?.text || '').trim();
+          if (!str) continue;
+          const x0 = Number(w?.bbox?.x0 ?? 0);
+          const y0 = Number(w?.bbox?.y0 ?? 0);
+          const x1 = Number(w?.bbox?.x1 ?? x0 + str.length * 8);
+          const y1 = Number(w?.bbox?.y1 ?? y0 + 12);
+          const height = Math.max(8, Math.abs(y1 - y0));
+          words.push({
+            str,
+            x0,
+            x1: Math.max(x0, x1),
+            midY: (y0 + y1) / 2,
+            height,
+          });
+        }
+      }
+    }
+  }
+
+  if (words.length === 0) {
+    return (pageData.text || '').trim();
+  }
+
+  // Top-to-bottom (`midY` ascending), left-to-right (`x0` ascending)
+  words.sort((a, b) => (a.midY !== b.midY ? a.midY - b.midY : a.x0 - b.x0));
+
+  interface OcrRowCluster {
+    meanY: number;
+    sumY: number;
+    avgHeight: number;
+    words: typeof words;
+  }
+
+  const rows: OcrRowCluster[] = [];
+  for (const w of words) {
+    let bestRow: OcrRowCluster | null = null;
+    let bestDelta = Infinity;
+    for (const row of rows) {
+      const tolerance = Math.max(6, Math.max(row.avgHeight, w.height) * 0.55);
+      const delta = Math.abs(w.midY - row.meanY);
+      if (delta <= tolerance && delta < bestDelta) {
+        bestDelta = delta;
+        bestRow = row;
+      }
+    }
+    if (bestRow) {
+      bestRow.words.push(w);
+      bestRow.sumY += w.midY;
+      bestRow.meanY = bestRow.sumY / bestRow.words.length;
+      bestRow.avgHeight = (bestRow.avgHeight + w.height) / 2;
+    } else {
+      rows.push({
+        meanY: w.midY,
+        sumY: w.midY,
+        avgHeight: w.height,
+        words: [w],
+      });
+    }
+  }
+
+  rows.sort((a, b) => a.meanY - b.meanY);
+
+  const lines: string[] = [];
+  for (const row of rows) {
+    row.words.sort((a, b) => a.x0 - b.x0);
+    let line = row.words[0].str;
+    let prev = row.words[0];
+
+    for (let i = 1; i < row.words.length; i++) {
+      const next = row.words[i];
+      const gap = next.x0 - prev.x1;
+      const prevWidth = Math.max(prev.height * 0.5, prev.x1 - prev.x0);
+      const avgCharWidth = Math.max(4, prevWidth / Math.max(prev.str.length, 1));
+      const columnGapThreshold = Math.max(14, avgCharWidth * 1.9);
+
+      if (gap > columnGapThreshold) {
+        line += '\t' + next.str;
+      } else {
+        line += ' ' + next.str;
+      }
+      prev = next;
+    }
+
+    if (line.trim()) {
+      lines.push(line.trim());
+    }
+  }
+
+  return lines.join('\n');
+}
+
 const KNOWN_UOMS = new Set([
   'PCS',
   'PC',
@@ -588,6 +715,44 @@ export function parseDocumentText(
       }
     }
 
+    // PATTERN 3: Single-space OCR / quotation line ending in Rate (e.g. "1 Anchor Roma Switch 45.00" or "Bracket 15 Inch Rs. 59")
+    if (
+      !parsed &&
+      !/\d{2,4}[-/]\d{2}[-/]\d{2,4}/.test(line) &&
+      !/\b(?:GSTIN|INVOICE|BILL|TOTAL|SUBTOTAL|MOBILE|PHONE|PIN|PAGE)\b/i.test(line)
+    ) {
+      const singleSpaceMatch = line.match(
+        /^(?:\d{1,3}[.)]?\s+)?(.+?)\s+(?:Rs\.?|INR|₹)?\s*(\d{1,6}(?:,\d{3})*(?:\.\d{1,2})?)\s*(?:\/-)?$/i
+      );
+      if (singleSpaceMatch) {
+        let nameCand = singleSpaceMatch[1].trim();
+        const priceVal = parsePrice(singleSpaceMatch[2]);
+        let unit = 'PCS';
+        let qty = 1;
+        const unitQtyMatch = nameCand.match(/\s+(\d{1,5})\s+(PCS|PC|BOX|KG|KGS|MTR|NO|NOS|SET|PKT|ROLL|LTR)$/i);
+        if (unitQtyMatch) {
+          qty = Math.max(1, parseFloat(unitQtyMatch[1]) || 1);
+          unit = normalizeUomToken(unitQtyMatch[2]) || 'PCS';
+          nameCand = nameCand.slice(0, unitQtyMatch.index).trim();
+        }
+        if (
+          nameCand.length >= 3 &&
+          /[A-Za-z]/.test(nameCand) &&
+          !/^\d+$/.test(nameCand) &&
+          priceVal > 0 &&
+          priceVal < 1000000
+        ) {
+          parsed = {
+            name: currentCategory ? `${currentCategory} - ${nameCand}` : nameCand,
+            unit,
+            price: priceVal,
+            qty,
+            gst: 18,
+          };
+        }
+      }
+    }
+
     if (parsed) {
       const cleanName = cleanText(parsed.name);
       const cleanSku = parsed.sku
@@ -616,86 +781,296 @@ export function parseDocumentText(
   return items;
 }
 
+function extractPdfStreamTextOperators(decoded: string): string[] {
+  const results: string[] = [];
+
+  const decodeHexText = (hex: string): string => {
+    const clean = hex.replace(/[^0-9A-Fa-f]/g, '');
+    if (clean.length < 2) return '';
+    // UTF-16BE BOM or 4-byte Identity/UCS2 style hex
+    if (clean.startsWith('FEFF') && clean.length >= 8) {
+      let out = '';
+      for (let i = 4; i + 3 < clean.length; i += 4) {
+        const code = parseInt(clean.slice(i, i + 4), 16);
+        if (code >= 32 && code < 65534) out += String.fromCharCode(code);
+      }
+      return out.trim();
+    }
+    if (clean.length % 2 === 0 && clean.length <= 160) {
+      let ascii = '';
+      let printable = 0;
+      for (let i = 0; i < clean.length; i += 2) {
+        const byte = parseInt(clean.slice(i, i + 2), 16);
+        if (byte >= 32 && byte <= 126) {
+          ascii += String.fromCharCode(byte);
+          printable++;
+        } else if (byte === 0) {
+          // Ignore high zero byte in UTF-16BE
+        } else {
+          return '';
+        }
+      }
+      if (printable >= 2) return ascii.trim();
+    }
+    return '';
+  };
+
+  const lines = decoded.split(/\b(?:Td|TD|T\*|Tm|ET)\b/);
+  for (const chunk of lines) {
+    const parts: string[] = [];
+    const litRegex = /\(([^()]*(?:\\.[^()]*)*)\)\s*(?:Tj|'|")/g;
+    let m: RegExpExecArray | null;
+    while ((m = litRegex.exec(chunk)) !== null) {
+      const cleaned = m[1].replace(/\\([()\\])/g, '$1').trim();
+      if (cleaned) parts.push(cleaned);
+    }
+
+    const arrRegex = /\[([^\]]+)\]\s*TJ/g;
+    while ((m = arrRegex.exec(chunk)) !== null) {
+      const subLit = m[1].match(/\(([^()]*(?:\\.[^()]*)*)\)/g);
+      if (subLit) {
+        const joined = subLit
+          .map((s) => s.slice(1, -1).replace(/\\([()\\])/g, '$1'))
+          .join('');
+        if (joined.trim()) parts.push(joined.trim());
+      } else {
+        const subHex = m[1].match(/<([0-9A-Fa-f\s]+)>/g);
+        if (subHex) {
+          const joined = subHex.map((s) => decodeHexText(s)).join('');
+          if (joined.trim()) parts.push(joined.trim());
+        }
+      }
+    }
+
+    const hexRegex = /<([0-9A-Fa-f\s]{4,})>\s*Tj/g;
+    while ((m = hexRegex.exec(chunk)) !== null) {
+      const text = decodeHexText(m[1]);
+      if (text) parts.push(text);
+    }
+
+    const joinedLine = parts.join('\t').trim();
+    if (joinedLine.length > 1) {
+      results.push(joinedLine);
+    }
+  }
+  return results;
+}
+
+async function runOcrOnPdfPages(
+  doc: any,
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  if (typeof document === 'undefined' || !doc || !doc.numPages) return '';
+
+  onProgress?.(
+    `Scanned PDF detected (${doc.numPages} page${doc.numPages > 1 ? 's' : ''}) — starting OCR text recognition...`
+  );
+
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker('eng', 1, {
+    logger: (info) => {
+      if (info?.status === 'recognizing text' && typeof info.progress === 'number') {
+        const pct = Math.round(info.progress * 100);
+        onProgress?.(`Running OCR text scan (${pct}%)...`);
+      }
+    },
+  });
+
+  const pageOcrTexts: string[] = [];
+  try {
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      onProgress?.(`OCR scanning page ${pageNum} of ${doc.numPages}...`);
+      const page = await doc.getPage(pageNum);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const maxDim = Math.max(baseViewport.width || 800, baseViewport.height || 1000);
+      const scale = Math.min(2.5, Math.max(1.5, 2200 / maxDim));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      // White background prevents transparent image PDFs from turning black during OCR
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({
+        canvas,
+        canvasContext: ctx,
+        viewport,
+      }).promise;
+
+      const res = await worker.recognize(canvas, undefined, { blocks: true, text: true });
+      const reconstructed = reconstructOcrPageText(res?.data as OcrPageLike);
+      if (reconstructed.trim()) {
+        pageOcrTexts.push(reconstructed.trim());
+      }
+
+      // Free canvas memory immediately after each page
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await worker.terminate().catch(() => undefined);
+  }
+
+  return pageOcrTexts.join('\n');
+}
+
 /**
  * Extract raw text from a PDF ArrayBuffer.
- * Works seamlessly in Browser (client-side Tauri/Next.js) and Node.js.
- * Tier 1: pdfjs-dist legacy build with local /pdf.worker.min.mjs
- * Tier 2: pdf-parse fallback
- * Tier 3: Native Web Streams DecompressionStream('deflate') for FlateDecode streams
- * Tier 4: ASCII / Latin-1 stream text extractor
+ * Works seamlessly across Web (Vercel/Cloudflare), Tauri Desktop, and Node.
+ * Tier 1: pdfjs-dist legacy build (Web Worker -> auto fallback to bundled in-process worker)
+ * Tier 1.5: Automatic client-side OCR (tesseract.js) when PDF opens cleanly with 0 text layer (scanned image PDF)
+ * Tier 2: pdf-parse fallback (Node SSR/CLI only so browser bundles never ship duplicate PDF workers)
+ * Tier 3: Native DecompressionStream('deflate') with UTF-16BE / hex / literal PDF operator extraction
+ * Tier 4: Raw PDF text-operator scan
  */
-export async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
+export async function extractPdfText(
+  buffer: ArrayBuffer,
+  opts?: { onProgress?: (status: string) => void }
+): Promise<string> {
   if (!buffer || buffer.byteLength === 0) {
     throw new Error('PDF file is 0 bytes (empty file).');
   }
 
-  // Tier 1: pdfjs-dist legacy build
+  let openedDoc: any = null;
+  let pdfjsFailureReason = '';
+  let ocrFailureReason = '';
+
+  // Tier 1: pdfjs-dist legacy build (external legacy worker -> bundled in-process worker fallback)
   try {
     const pdfjsLib: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+
     if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
       try {
-        pdfjsLib.GlobalWorkerOptions.workerSrc = window.location?.origin
-          ? `${window.location.origin}/pdf.worker.min.mjs`
+        pdfjsLib.GlobalWorkerOptions.workerSrc = origin
+          ? `${origin}/pdf.worker.min.mjs`
           : '/pdf.worker.min.mjs';
       } catch {}
     }
 
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(buffer),
+    const commonDocOpts = {
+      cMapUrl: origin ? `${origin}/pdfjs/cmaps/` : '/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: origin
+        ? `${origin}/pdfjs/standard_fonts/`
+        : '/pdfjs/standard_fonts/',
       useSystemFonts: true,
       disableFontFace: true,
       isEvalSupported: false,
-    });
-    const doc = await loadingTask.promise;
-    const pageTexts: string[] = [];
-    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-      const page = await doc.getPage(pageNum);
-      const content = await page.getTextContent();
-      const reconstructed = reconstructPdfPageTextFromItems((content?.items || []) as PdfTextItemLike[]);
-      if (reconstructed) {
-        pageTexts.push(reconstructed);
+      verbosity: 0,
+    };
+
+    try {
+      const loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(buffer.slice(0)),
+        ...commonDocOpts,
+      });
+      openedDoc = await loadingTask.promise;
+    } catch (workerErr: any) {
+      if (workerErr?.name === 'PasswordException') {
+        throw workerErr;
+      }
+      // Retry using bundled legacy worker directly in-process (CSP / offline / origin safe)
+      try {
+        // @ts-expect-error pdfjs-dist does not publish TypeScript declarations for pdf.worker.mjs
+        const legacyWorker: any = await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+        if (legacyWorker?.WorkerMessageHandler) {
+          (globalThis as any).pdfjsWorker = legacyWorker;
+        }
+        const retryTask = pdfjsLib.getDocument({
+          data: new Uint8Array(buffer.slice(0)),
+          ...commonDocOpts,
+        });
+        openedDoc = await retryTask.promise;
+      } catch (inProcessErr: any) {
+        if (inProcessErr?.name === 'PasswordException') {
+          throw inProcessErr;
+        }
+        throw inProcessErr || workerErr;
       }
     }
 
-    const fullText = pageTexts.join('\n');
-    if (fullText.trim().length > 0) {
-      return fullText;
+    if (openedDoc) {
+      const pageTexts: string[] = [];
+      for (let pageNum = 1; pageNum <= openedDoc.numPages; pageNum++) {
+        opts?.onProgress?.(`Reading PDF text page ${pageNum} of ${openedDoc.numPages}...`);
+        const page = await openedDoc.getPage(pageNum);
+        const content = await page.getTextContent();
+        const reconstructed = reconstructPdfPageTextFromItems(
+          (content?.items || []) as PdfTextItemLike[]
+        );
+        if (reconstructed) {
+          pageTexts.push(reconstructed);
+        }
+      }
+
+      const fullText = pageTexts.join('\n');
+      if (fullText.trim().length > 0) {
+        return fullText;
+      }
+
+      // Tier 1.5: PDF opened cleanly but has 0 text layer -> Scanned Image PDF! Run Client OCR.
+      if (openedDoc.numPages > 0 && typeof document !== 'undefined') {
+        try {
+          const ocrText = await runOcrOnPdfPages(openedDoc, opts?.onProgress);
+          if (ocrText.trim().length > 0) {
+            return ocrText;
+          }
+          ocrFailureReason =
+            'OCR scanned the PDF pages but could not detect readable item text. Try pasting the text or uploading an Excel/CSV file.';
+        } catch (ocrErr: any) {
+          console.warn('Scanned PDF OCR failed:', ocrErr);
+          ocrFailureReason =
+            ocrErr?.message ||
+            'Could not initialize offline OCR model. Check internet connection for first-time OCR download or paste text manually.';
+        }
+      }
     }
   } catch (pdfjsErr: any) {
-    console.warn('pdfjs-dist extraction failed, trying PDFParse & stream decompression:', pdfjsErr);
+    if (pdfjsErr?.name === 'PasswordException') {
+      throw new Error(
+        'This PDF is password-protected. Please remove the password protection or export an unlocked PDF and upload again.'
+      );
+    }
+    pdfjsFailureReason = pdfjsErr?.message || String(pdfjsErr || '');
+    console.warn('pdfjs-dist extraction failed, trying fallbacks:', pdfjsErr);
   }
 
-  // Tier 2: pdf-parse fallback
-  try {
-    const pdfModule: any = await import('pdf-parse');
-    const PDFParse = pdfModule.PDFParse || pdfModule.default?.PDFParse || pdfModule.default || pdfModule;
-    if (typeof PDFParse.setWorker === 'function') {
-      try {
-        PDFParse.setWorker('/pdf.worker.min.mjs');
-      } catch {}
+  // Tier 2: pdf-parse fallback (Node / server environments only)
+  if (typeof window === 'undefined') {
+    try {
+      const pdfModule: any = await import('pdf-parse');
+      const PDFParse =
+        pdfModule.PDFParse || pdfModule.default?.PDFParse || pdfModule.default || pdfModule;
+      const parser = new PDFParse({ data: new Uint8Array(buffer.slice(0)) });
+      if (typeof parser.load === 'function') {
+        await parser.load();
+      }
+      const result = typeof parser.getText === 'function' ? await parser.getText() : await parser;
+      const text = result?.text || (typeof result === 'string' ? result : '');
+      if (text.trim().length > 0) {
+        return text;
+      }
+    } catch (err: any) {
+      console.warn('PDFParse failed, falling back to Flate stream decompressor:', err);
     }
-    const parser = new PDFParse({ data: new Uint8Array(buffer) });
-    if (typeof parser.load === 'function') {
-      await parser.load();
-    }
-    const result = typeof parser.getText === 'function' ? await parser.getText() : await parser;
-    const text = result?.text || (typeof result === 'string' ? result : '');
-    if (text.trim().length > 0) {
-      return text;
-    }
-  } catch (err: any) {
-    console.warn('PDFParse failed, falling back to Flate stream decompressor:', err);
   }
 
   // Tier 3: Decompress raw Flate streams using native browser/Node DecompressionStream
   try {
-    const bytes = new Uint8Array(buffer);
+    const bytes = new Uint8Array(buffer.slice(0));
     const latin1Decoder = new TextDecoder('latin1');
     const rawBinaryStr = latin1Decoder.decode(bytes);
 
-    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    const streamRegex = /stream[\r\n]+([\s\S]*?)[\r\n]*endstream/g;
     let streamMatch;
-    const extractedWords: string[] = [];
+    const extractedLines: string[] = [];
 
     while ((streamMatch = streamRegex.exec(rawBinaryStr)) !== null) {
       const streamDataStr = streamMatch[1];
@@ -704,7 +1079,6 @@ export async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
         streamBytes[i] = streamDataStr.charCodeAt(i) & 0xff;
       }
 
-      // Try decompressing with DecompressionStream('deflate')
       try {
         if (typeof DecompressionStream !== 'undefined') {
           const ds = new DecompressionStream('deflate');
@@ -733,67 +1107,37 @@ export async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
           }
 
           const decompressedText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
-          // Look for text in (...) Tj and [(...)] TJ operators
-          const tjRegex = /\(([^)]+)\)\s*Tj/g;
-          let m;
-          while ((m = tjRegex.exec(decompressedText)) !== null) {
-            if (m[1] && m[1].trim().length > 1) {
-              extractedWords.push(m[1].trim());
-            }
-          }
-
-          const tjArrayRegex = /\[([^\]]+)\]\s*TJ/g;
-          while ((m = tjArrayRegex.exec(decompressedText)) !== null) {
-            const inner = m[1];
-            const subMatches = inner.match(/\(([^)]+)\)/g);
-            if (subMatches) {
-              const joined = subMatches.map((s) => s.slice(1, -1)).join(' ');
-              if (joined.trim().length > 1) {
-                extractedWords.push(joined.trim());
-              }
-            }
-          }
+          extractedLines.push(...extractPdfStreamTextOperators(decompressedText));
         }
       } catch {
         // Individual stream failed decompression, continue to next stream
       }
     }
 
-    if (extractedWords.length > 5) {
-      return extractedWords.join('\n');
+    if (extractedLines.length > 0) {
+      return extractedLines.join('\n');
     }
   } catch (decompressErr) {
     console.warn('Flate stream decompressor error:', decompressErr);
   }
 
-  // Tier 4: ASCII / UTF-8 text streams from raw PDF binary
-  const bytes = new Uint8Array(buffer);
+  // Tier 4: Raw PDF binary operator extraction (uncompressed streams)
+  const bytes = new Uint8Array(buffer.slice(0));
   const decoder = new TextDecoder('latin1');
   const fullStr = decoder.decode(bytes);
-
-  const textMatches: string[] = [];
-  const tjRegex = /\(([^)]+)\)\s*Tj/g;
-  let m;
-  while ((m = tjRegex.exec(fullStr)) !== null) {
-    if (m[1] && m[1].trim().length > 1) {
-      textMatches.push(m[1].trim());
-    }
-  }
-
-  const tjArrayRegex = /\[([^\]]+)\]\s*TJ/g;
-  while ((m = tjArrayRegex.exec(fullStr)) !== null) {
-    const inner = m[1];
-    const subMatches = inner.match(/\(([^)]+)\)/g);
-    if (subMatches) {
-      const joined = subMatches.map((s) => s.slice(1, -1)).join(' ');
-      if (joined.trim().length > 1) {
-        textMatches.push(joined.trim());
-      }
-    }
-  }
+  const textMatches = extractPdfStreamTextOperators(fullStr);
 
   if (textMatches.length > 0) {
     return textMatches.join('\n');
+  }
+
+  if (ocrFailureReason) {
+    throw new Error(ocrFailureReason);
+  }
+  if (pdfjsFailureReason && !/invalid\s*pdf/i.test(pdfjsFailureReason)) {
+    throw new Error(
+      `Could not extract text from this PDF (${pdfjsFailureReason}). Check "Paste / Edit Text" or upload an Excel/CSV file.`
+    );
   }
 
   throw new Error('Could not parse text from this PDF. It may be a scanned image without OCR.');

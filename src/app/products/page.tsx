@@ -192,6 +192,7 @@ function StockPageContent() {
   const [uploadedFileType, setUploadedFileType] = useState<'EXCEL' | 'CSV' | 'PDF' | 'IMAGE' | 'JSON' | 'TXT'>('EXCEL');
   const [uploadedImagePreview, setUploadedImagePreview] = useState<string | null>(null);
   const [isProcessingFile, setIsProcessingFile] = useState(false);
+  const [processingStatusMsg, setProcessingStatusMsg] = useState<string | null>(null);
   const [universalExtractedItems, setUniversalExtractedItems] = useState<ExtractedItem[]>([]);
   const [expandedProductIds, setExpandedProductIds] = useState<Set<string>>(new Set());
   const [showDownloadSampleMenu, setShowDownloadSampleMenu] = useState(false);
@@ -838,6 +839,7 @@ function StockPageContent() {
       setUploadError(formatUserError(err).message);
     } finally {
       setIsProcessingFile(false);
+      setProcessingStatusMsg(null);
     }
   };
 
@@ -883,9 +885,12 @@ function StockPageContent() {
 
         let data: any = null;
         try {
+          setProcessingStatusMsg(`Opening PDF "${file.name}"...`);
           const buf = await file.arrayBuffer();
           const { extractPdfText, parseDocumentText } = await import('@/lib/universal-document-parser');
-          const rawText = await extractPdfText(buf);
+          const rawText = await extractPdfText(buf, {
+            onProgress: (msg) => setProcessingStatusMsg(msg),
+          });
           const items = parseDocumentText(rawText, products);
           data = {
             success: true,
@@ -999,6 +1004,7 @@ function StockPageContent() {
       setUniversalExtractedItems([]);
     } finally {
       setIsProcessingFile(false);
+      setProcessingStatusMsg(null);
     }
   };
 
@@ -2378,7 +2384,7 @@ function StockPageContent() {
               {isProcessingFile ? (
                 <div className="p-6 space-y-3">
                   <div className="font-bold text-sm text-[#0F172A] text-center">
-                    Scanning &amp; Extracting Items from {uploadedFileName}...
+                    {processingStatusMsg || `Scanning & Extracting Items from ${uploadedFileName}...`}
                   </div>
                   <SkeletonLoader variant="table" rows={5} columns={5} />
                 </div>

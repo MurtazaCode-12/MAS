@@ -2691,4 +2691,123 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(mig1019.includes('ALTER TABLE public.party_opening_bills'), true);
     assert.equal(mig1019.includes("NOTIFY pgrst, 'reload schema';"), true);
   });
+
+  test('48. Universal PDF Extractor: Matching Legacy Worker, In-Process Fallback, Scanned OCR Reconstruction & Single-Space Rate Rows', async () => {
+    const parserMod = loadTsModule('src/lib/universal-document-parser.ts');
+    const pdfGen = loadTsModule('src/lib/print-pdf.ts');
+    const { reconstructOcrPageText, parseDocumentText, extractPdfText } = parserMod;
+
+    // 1. Legacy worker & PDF.js asset alignment checks
+    const pubWorker = fs.readFileSync(path.resolve(process.cwd(), 'public', 'pdf.worker.min.mjs'));
+    const legacyWorker = fs.readFileSync(
+      path.resolve(process.cwd(), 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.min.mjs')
+    );
+    assert.equal(pubWorker.length, legacyWorker.length, 'public/pdf.worker.min.mjs must match legacy build exact byte size');
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'public', 'pdfjs', 'cmaps', '78-EUC-H.bcmap')), true);
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'public', 'pdfjs', 'standard_fonts', 'LiberationSans-Regular.ttf')), true);
+
+    const tauriConf = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8');
+    assert.equal(tauriConf.includes("'wasm-unsafe-eval'"), true);
+    assert.equal(tauriConf.includes("worker-src 'self' blob:;"), true);
+
+    // 2. Scanned OCR bounding-box table reconstruction -> parseDocumentText
+    const ocrText = reconstructOcrPageText({
+      blocks: [
+        {
+          paragraphs: [
+            {
+              lines: [
+                {
+                  words: [
+                    { text: 'Description', bbox: { x0: 40, y0: 40, x1: 120, y1: 56 } },
+                    { text: 'HSN', bbox: { x0: 260, y0: 40, x1: 295, y1: 56 } },
+                    { text: 'Qty', bbox: { x0: 360, y0: 40, x1: 390, y1: 56 } },
+                    { text: 'Rate', bbox: { x0: 450, y0: 40, x1: 490, y1: 56 } },
+                  ],
+                },
+                {
+                  words: [
+                    { text: 'Havells', bbox: { x0: 40, y0: 82, x1: 92, y1: 98 } },
+                    { text: '10A', bbox: { x0: 98, y0: 82, x1: 124, y1: 98 } },
+                    { text: 'MCB', bbox: { x0: 130, y0: 82, x1: 165, y1: 98 } },
+                    { text: '8536', bbox: { x0: 260, y0: 82, x1: 298, y1: 98 } },
+                    { text: '20', bbox: { x0: 360, y0: 82, x1: 380, y1: 98 } },
+                    { text: '145.00', bbox: { x0: 450, y0: 82, x1: 498, y1: 98 } },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(ocrText.includes('Description\tHSN\tQty\tRate'), true);
+    assert.equal(ocrText.includes('Havells 10A MCB\t8536\t20\t145.00'), true);
+    const parsedOcrItems = parseDocumentText(ocrText);
+    assert.equal(parsedOcrItems.length, 1);
+    assert.equal(parsedOcrItems[0].name, 'Havells 10A MCB');
+    assert.equal(parsedOcrItems[0].sellingPrice, 145);
+    assert.equal(parsedOcrItems[0].openingStock, 20);
+
+    // 3. Single-space trailing-rate OCR / quotation lines
+    const singleSpaceItems = parseDocumentText(
+      [
+        '1 Anchor Roma 6A Switch 45.00',
+        'Adjustable Bracket 15 Inch 50 PCS Rs. 59.00',
+        'Grand Total 5000.00',
+        'Date 12-10-2026',
+      ].join('\n')
+    );
+    assert.equal(singleSpaceItems.length, 2);
+    assert.equal(singleSpaceItems[0].name, 'Anchor Roma 6A Switch');
+    assert.equal(singleSpaceItems[0].sellingPrice, 45);
+    assert.equal(singleSpaceItems[1].name, 'Adjustable Bracket 15 Inch');
+    assert.equal(singleSpaceItems[1].sellingPrice, 59);
+    assert.equal(singleSpaceItems[1].openingStock, 50);
+
+    // 4. End-to-end binary PDF extraction with real generated PDF bytes
+    const samplePdfBytes = pdfGen.generateVoucherPdfBytes(
+      {
+        invoiceNumber: 'INV/26-27/0101',
+        invoiceType: 'PAKKA_GST',
+        invoiceDate: '2026-12-13',
+        storeName: 'Mcodes Hardware',
+        customerName: 'Apex Traders',
+        items: [
+          {
+            name: 'Heavy Duty Hinge',
+            variantType: 'SS',
+            variantSize: '4 Inch',
+            uom: 'PCS',
+            qty: 5,
+            unitRatePaise: 12000,
+            discountPaise: 0,
+            taxablePaise: 60000,
+            gstRate: 18,
+            totalPaise: 70800,
+            hsn: '8302',
+          },
+        ],
+        subtotalPaise: 60000,
+        discountPaise: 0,
+        taxablePaise: 60000,
+        cgstPaise: 5400,
+        sgstPaise: 5400,
+        igstPaise: 0,
+        roundOffPaise: 0,
+        totalPaise: 70800,
+        paymentMode: 'CREDIT',
+        balanceDuePaise: 70800,
+      },
+      'A4',
+      { name: 'Mcodes Hardware' }
+    );
+    const ab = samplePdfBytes.buffer.slice(
+      samplePdfBytes.byteOffset,
+      samplePdfBytes.byteOffset + samplePdfBytes.byteLength
+    );
+    const extractedRaw = await extractPdfText(ab);
+    assert.equal(extractedRaw.includes('Heavy Duty Hinge'), true);
+    assert.equal(extractedRaw.includes('8302'), true);
+  });
 });
