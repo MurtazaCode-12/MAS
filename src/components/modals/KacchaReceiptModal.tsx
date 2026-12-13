@@ -4,22 +4,31 @@ import React, { useState } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { X, Printer, MessageCircle, Mail, Download, AlertTriangle } from 'lucide-react';
 import { BillPrintData } from '@/lib/printer';
+import { formatINR } from '@/lib/money';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
-import {
-  formatBillPrintDataMessage,
-  dispatchBillWithPdfViaWhatsApp,
-  formatWhatsAppPdfToast,
-  dispatchViaEmail,
-} from '@/lib/dispatch-utils';
+import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
+import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
+import { useTenantConfig } from '@/context/TenantConfigContext';
 
 interface KacchaReceiptModalProps {
   data: BillPrintData;
+  storeId?: string;
+  partyId?: string;
+  invoiceId?: string;
   onClose: () => void;
 }
 
-export default function KacchaReceiptModal({ data, onClose }: KacchaReceiptModalProps) {
+export default function KacchaReceiptModal({
+  data,
+  storeId,
+  partyId,
+  invoiceId,
+  onClose,
+}: KacchaReceiptModalProps) {
+  const { activeStore } = useTenantConfig();
   const [paperWidthMm, setPaperWidthMm] = useState<80 | 58>(() => {
     if (typeof window !== 'undefined') {
       const cfg = loadWorkstationPrinterConfig();
@@ -61,16 +70,44 @@ export default function KacchaReceiptModal({ data, onClose }: KacchaReceiptModal
     setTimeout(() => setFeedback(null), 3000);
   };
 
+  const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
+
   const handleWhatsApp = async () => {
-    const res = await dispatchBillWithPdfViaWhatsApp({
-      bill: data,
-      phone: data.customerWhatsapp || data.customerPhone,
-    });
-    const docLabel = data.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
-    const msg = formatWhatsAppPdfToast(res, data.customerName, docLabel);
-    if (msg) {
-      setFeedback(msg);
+    if (isSendingWhatsapp) return;
+    setIsSendingWhatsapp(true);
+    setFeedback('Generating & uploading PDF...');
+    try {
+      const pdfBlob = generateInvoicePdfBlob(data, activeStore);
+      const res = await sendDocumentOnWhatsApp({
+        storeId: storeId || activeStore?.id || '',
+        storeName: activeStore?.trade_name || activeStore?.name || data.storeName,
+        phone: data.customerWhatsapp || data.customerPhone,
+        partyId: partyId || null,
+        partyName: data.customerName,
+        docId: invoiceId || data.invoiceNumber,
+        docNumber: data.invoiceNumber,
+        docType: data.invoiceType,
+        amountFormatted: formatINR(data.totalPaise),
+        summaryLines: [
+          `Date: ${data.invoiceDate}`,
+          `Total Amount: ${formatINR(data.totalPaise)}`,
+          Number(data.balanceDuePaise || 0) > 0
+            ? `Balance Due: ${formatINR(data.balanceDuePaise)}`
+            : 'Payment Status: PAID',
+        ],
+        pdfBlob,
+        onProgress: (m) => setFeedback(m),
+      });
+      if (!res.ok) {
+        setFeedback(res.error || 'Could not send WhatsApp PDF link.');
+      } else if (res.popupBlocked) {
+        setFeedback('PDF uploaded! Use the popup banner to open WhatsApp or copy the link.');
+      } else {
+        setFeedback(`PDF uploaded & opened WhatsApp for ${data.customerName}`);
+      }
       setTimeout(() => setFeedback(null), 5000);
+    } finally {
+      setIsSendingWhatsapp(false);
     }
   };
 

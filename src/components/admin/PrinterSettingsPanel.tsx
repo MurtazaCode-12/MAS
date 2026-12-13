@@ -256,6 +256,28 @@ export default function PrinterSettingsPanel() {
             {config.autoPrintOnSave ? 'Enabled' : 'Disabled'}
           </button>
         </div>
+
+        <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0]">
+          <div>
+            <div className="text-sm font-medium text-[#0F172A]">Also Save Local PDF Copy When Sharing on WhatsApp</div>
+            <div className="text-xs text-[#475569]">
+              By default WhatsApp sharing uploads to private cloud storage and sends a 30-day signed PDF link. Enable this to also download a local PDF copy on this PC.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={config.autoDownloadWhatsappPdf}
+            onClick={() => updateField('autoDownloadWhatsappPdf', !config.autoDownloadWhatsappPdf)}
+            className={`h-10 px-4 rounded-[6px] border text-xs font-semibold cursor-pointer transition-colors ${
+              config.autoDownloadWhatsappPdf
+                ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                : 'bg-white border-[#E2E8F0] text-[#475569] hover:bg-[#F1F5F9]'
+            }`}
+          >
+            {config.autoDownloadWhatsappPdf ? 'Enabled' : 'Disabled'}
+          </button>
+        </div>
       </div>
 
       {/* Thermal Transport Mode & OS/LAN Hardware */}

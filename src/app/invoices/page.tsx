@@ -40,12 +40,11 @@ import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { paymentPayloadSchema, formatZodError } from '@/lib/validators';
 import { BillPrintData } from '@/lib/printer';
 import {
-  dispatchBillWithPdfViaWhatsApp,
-  formatBillPrintDataMessage,
-  formatWhatsAppPdfToast,
   dispatchViaEmail,
   resolvePartyDispatchContacts,
 } from '@/lib/dispatch-utils';
+import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import {
   buildFollowupMessage,
   formatFollowupTimestamp,
@@ -54,6 +53,7 @@ import {
 } from '@/lib/followup-message';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
 import {
+  isValidUUID,
   getAllOfflineInvoices,
   getCachedParties,
   retrySyncOfflineInvoice,
@@ -308,6 +308,7 @@ function InvoicesPageContent() {
   // Modal / Drawer States
   const [detailInvoice, setDetailInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [printData, setPrintData] = useState<BillPrintData | null>(null);
+  const [printInvoiceMeta, setPrintInvoiceMeta] = useState<{ storeId: string; partyId: string; invoiceId: string } | null>(null);
   const [showDuplicatePrompt, setShowDuplicatePrompt] = useState<{ invoice: MasterInvoiceRecord } | null>(null);
   const [paymentModalInvoice, setPaymentModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [recoveryModalInvoice, setRecoveryModalInvoice] = useState<MasterInvoiceRecord | null>(null);
@@ -961,6 +962,11 @@ function InvoicesPageContent() {
       });
 
       setShowDuplicatePrompt(null);
+      setPrintInvoiceMeta({
+        storeId: inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id,
+        partyId: inv.party_id,
+        invoiceId: inv.id,
+      });
       setPrintData(printPayload);
     } catch (err: any) {
       showFlash(`Error preparing print: ${err.message}`, 'error');
@@ -1268,37 +1274,53 @@ function InvoicesPageContent() {
       return;
     }
 
+    const storeId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
+    const storeName = activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name;
     const billPrintData = buildMasterInvoicePrintData(inv);
+    const pdfBlob = generateInvoicePdfBlob(billPrintData, activeStore);
     const isUnpaid = inv.balance_amount_paise > 0;
     const followupPayload = isUnpaid ? buildInvoiceFollowupPayload(inv) : null;
-    const body = followupPayload
-      ? followupPayload.body
-      : formatBillPrintDataMessage(billPrintData).body;
 
-    const res = await dispatchBillWithPdfViaWhatsApp({
-      bill: billPrintData,
+    const summaryLines: string[] = [
+      `Bill Date: ${inv.invoice_date}`,
+      `Bill Total: ${formatINR(inv.total_paise)}`,
+      isUnpaid
+        ? `Balance Due: ${formatINR(inv.balance_amount_paise)}`
+        : 'Payment Status: PAID',
+    ];
+    if (inv.due_date && isUnpaid) {
+      summaryLines.push(`Due Date: ${inv.due_date}`);
+    }
+
+    showFlash('Generating & uploading PDF...');
+    const res = await sendDocumentOnWhatsApp({
+      storeId,
+      storeName,
       phone: cleanPhone,
-      message: body,
+      partyId: inv.party_id,
+      partyName: inv.party_name,
+      docId: inv.id || inv.invoice_number,
+      docNumber: inv.invoice_number,
+      docType: inv.invoice_type,
+      amountFormatted: formatINR(isUnpaid ? inv.balance_amount_paise : inv.total_paise),
+      invoiceIds: followupPayload?.invoiceIds || (!inv.is_opening_bill && isValidUUID(inv.id) ? [inv.id] : []),
+      summaryLines,
+      pdfBlob,
+      queryClient,
+      onProgress: (m) => showFlash(m),
     });
-    const docLabel = inv.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
-    const toastMsg = formatWhatsAppPdfToast(res, inv.party_name, docLabel);
 
-    if (res.opened) {
-      if (isUnpaid && followupPayload) {
-        const storeId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
-        const logged = await recordFollowupSent({
-          queryClient,
-          storeId,
-          partyId: inv.party_id,
-          invoiceIds: followupPayload.invoiceIds,
-          channel: 'WHATSAPP',
-        });
-        applyFollowupBadgeUpdate(inv.party_id, logged.followupAt, 'WHATSAPP');
-      }
-      setReminderModalInvoice(null);
-      if (toastMsg) showFlash(toastMsg);
+    if (!res.ok) {
+      showFlash(res.error || 'Could not upload PDF or open WhatsApp.', 'error');
+      return;
+    }
+
+    applyFollowupBadgeUpdate(inv.party_id, res.followupAt || new Date().toISOString(), 'WHATSAPP');
+    setReminderModalInvoice(null);
+    if (res.popupBlocked) {
+      showFlash('PDF uploaded! Use the Open WhatsApp / Copy PDF Link popup banner.', 'warning');
     } else {
-      showFlash(toastMsg || 'Could not open WhatsApp — summary copied to clipboard!', 'warning');
+      showFlash(`✓ Uploaded PDF & opened WhatsApp for ${inv.party_name} with 30-day link.`);
     }
   };
 
@@ -3075,7 +3097,13 @@ function InvoicesPageContent() {
       {printData && (
         <PakkaGSTInvoiceModal
           data={printData}
-          onClose={() => setPrintData(null)}
+          storeId={printInvoiceMeta?.storeId}
+          partyId={printInvoiceMeta?.partyId}
+          invoiceId={printInvoiceMeta?.invoiceId}
+          onClose={() => {
+            setPrintData(null);
+            setPrintInvoiceMeta(null);
+          }}
         />
       )}
 

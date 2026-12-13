@@ -85,10 +85,10 @@ import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
 import {
   resolvePartyDispatchContacts,
   formatBillPrintDataMessage,
-  dispatchBillWithPdfViaWhatsApp,
-  formatWhatsAppPdfToast,
   dispatchViaEmail,
 } from '@/lib/dispatch-utils';
+import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { getBusinessIdentity } from '@/config/business-identity';
 import CustomerSelectModal from '@/components/modals/CustomerSelectModal';
 import AlphabeticalOverlayModal, {
@@ -522,6 +522,7 @@ export default function BillingScreen() {
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
   const [activePrintData, setActivePrintData] = useState<BillPrintData | null>(null);
   const [lastSavedBillData, setLastSavedBillData] = useState<BillPrintData | null>(null);
+  const [lastSavedBillMeta, setLastSavedBillMeta] = useState<{ partyId?: string; invoiceId?: string } | null>(null);
   const [failedPrintFallback, setFailedPrintFallback] = useState<{
     data: BillPrintData;
     format: PrintPaperFormat;
@@ -1342,16 +1343,52 @@ export default function BillingScreen() {
       setTimeout(() => setAlertMessage(null), 3000);
       return;
     }
-    const res = await dispatchBillWithPdfViaWhatsApp({
-      bill,
+
+    const isSavedBill = Boolean(lastSavedBillData && bill === lastSavedBillData);
+    const resolvedPartyId = isSavedBill ? lastSavedBillMeta?.partyId : selectedParty?.id;
+    const resolvedDocId = (isSavedBill ? lastSavedBillMeta?.invoiceId : undefined) || bill.invoiceNumber;
+
+    setAlertMessage('Generating & uploading PDF...');
+    const pdfBlob = generateInvoicePdfBlob(bill, activeStore, isSavedBill ? null : selectedParty);
+    const res = await sendDocumentOnWhatsApp({
+      storeId: activeStoreId,
+      storeName: activeStore?.trade_name || activeStore?.name || bill.storeName,
       phone: bill.customerWhatsapp || bill.customerPhone,
+      partyId: resolvedPartyId,
+      partyName: bill.customerName,
+      docId: resolvedDocId,
+      docNumber: bill.invoiceNumber,
+      docType: bill.invoiceType,
+      amountFormatted: formatINR(bill.totalPaise),
+      invoiceIds: resolvedDocId && /^[0-9a-f-]{36}$/i.test(resolvedDocId) ? [resolvedDocId] : [],
+      summaryLines: [
+        `Bill Date: ${bill.invoiceDate}`,
+        `Bill Total: ${formatINR(bill.totalPaise)}`,
+        Number(bill.balanceDuePaise || 0) > 0
+          ? `Balance Due: ${formatINR(bill.balanceDuePaise)}`
+          : 'Payment Status: PAID',
+      ],
+      pdfBlob,
+      queryClient,
+      onProgress: (msg) => setAlertMessage(msg),
     });
-    const docLabel = bill.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
-    const msg = formatWhatsAppPdfToast(res, `${bill.customerName} (#${bill.invoiceNumber})`, docLabel);
-    if (msg) {
-      setAlertMessage(msg);
+
+    if (!res.ok) {
+      setAlertMessage(res.error || 'Could not dispatch bill via WhatsApp.');
       setTimeout(() => setAlertMessage(null), 5000);
+      return;
     }
+
+    if (res.popupBlocked) {
+      setAlertMessage(
+        `PDF uploaded for #${bill.invoiceNumber} — use the Open WhatsApp / Copy PDF Link banner to send.`
+      );
+    } else {
+      setAlertMessage(
+        `✓ PDF uploaded & opened WhatsApp for #${bill.invoiceNumber} (${bill.customerName}) with 30-day link.`
+      );
+    }
+    setTimeout(() => setAlertMessage(null), 5500);
   };
 
   const handleDispatchBillEmail = (targetBill?: BillPrintData | null) => {
@@ -2864,6 +2901,10 @@ export default function BillingScreen() {
     };
     setActivePrintData(printData);
     setLastSavedBillData(printData);
+    setLastSavedBillMeta({
+      partyId: effectiveParty.id,
+      invoiceId: idempotencyKey,
+    });
     setShowCheckoutModal(false);
     handleResetBill();
 
@@ -4692,6 +4733,9 @@ export default function BillingScreen() {
       {showPakkaModal && (
         <PakkaGSTInvoiceModal
           data={activePrintData || buildPrintData()}
+          storeId={activeStoreId}
+          partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
+          invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
           onClose={() => {
             setShowPakkaModal(false);
             if (activePrintData) {
@@ -4707,6 +4751,9 @@ export default function BillingScreen() {
       {showKacchaModal && (
         <KacchaReceiptModal
           data={activePrintData || buildPrintData()}
+          storeId={activeStoreId}
+          partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
+          invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
           onClose={() => {
             setShowKacchaModal(false);
             if (activePrintData) {

@@ -56,6 +56,8 @@ import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { partySchema, formatZodError } from '@/lib/validators';
+import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp, sanitizeStorageDocNumber } from '@/lib/whatsapp-share';
 
 type PartyTabKey =
   | 'INFO'
@@ -129,7 +131,7 @@ export default function PartyMasterEditor({
   hideTabBar = false,
 }: PartyMasterEditorProps) {
   const queryClient = useQueryClient();
-  const { isReadOnlyLicense } = useTenantConfig();
+  const { activeStore, isReadOnlyLicense } = useTenantConfig();
   const isNew = !party;
   const [activeTab, setActiveTab] = useState<PartyTabKey>(controlledTab || 'INFO');
 
@@ -370,39 +372,94 @@ export default function PartyMasterEditor({
     setNewVehicleInput('');
   };
 
-  // Open WhatsApp Greeting modal
+  // Open WhatsApp Statement & Greeting modal (strictly English-only; ZERO Marathi fields)
+  const [isSendingGreetingPdf, setIsSendingGreetingPdf] = useState(false);
+
   const handleOpenWhatsAppGreeting = () => {
-    const recipientName =
-      regFields.marathiEnabled && regFields.marname.trim() && promotionalPrefs.preferred_language !== 'ENGLISH'
-        ? regFields.marname.trim()
-        : regFields.displayName.trim() || regFields.name.trim() || 'Valued Partner';
-    const isMarathiGreeting =
-      regFields.marathiEnabled && (promotionalPrefs.preferred_language === 'MARATHI' || promotionalPrefs.preferred_language === 'BOTH');
-
-    const defaultMsg = isMarathiGreeting
-      ? `नमस्कार ${recipientName},\n${storeName} तर्फे सस्नेह शुभेच्छा! आपला व्यवसाय समृद्ध होवो हीच सदिच्छा.`
-      : `Warm greetings from ${storeName}, ${recipientName}!\nWishing you continued growth and prosperity. Please let us know if you need any stock dispatch today.`;
-
+    const recipientName = regFields.name.trim() || regFields.displayName.trim() || 'Valued Partner';
+    const defaultMsg = `Dear ${recipientName},\nGreetings from ${storeName}. Please find your Account Summary Statement PDF via WhatsApp.`;
     setGreetingText(defaultMsg);
     setShowGreetingModal(true);
   };
 
-  const handleSendWhatsAppGreeting = () => {
-    const digits = (
+  const handleSendWhatsAppGreeting = async () => {
+    const phoneTarget =
       regFields.whatsappNo ||
       regFields.contacts.owner?.contact ||
       regFields.contacts.contact_person?.contact ||
-      ''
-    ).replace(/[^0-9]/g, '');
-    if (digits.length < 10) {
-      navigator.clipboard?.writeText(greetingText);
-      setSaveNotice({ text: 'No 10-digit WhatsApp number on file — greeting copied to clipboard.', type: 'success' });
+      regFields.contacts.accounts_person?.contact ||
+      '';
+    const cleanName = regFields.name.trim() || party?.name || 'Customer';
+    const openBills = openingBills
+      .filter((ob) => Math.max(0, Number(ob.original_amount_paise || 0) - Number(ob.paid_amount_paise || 0)) > 0)
+      .map((ob) => ({
+        docNumber: ob.bill_no,
+        billDate: ob.bill_date,
+        dueDate: ob.due_date || ob.bill_date,
+        docType: ob.scope,
+        totalPaise: Number(ob.original_amount_paise || 0),
+        paidPaise: Number(ob.paid_amount_paise || 0),
+        balanceDuePaise: Math.max(0, Number(ob.original_amount_paise || 0) - Number(ob.paid_amount_paise || 0)),
+      }));
+
+    const balPaise = Number(party?.current_balance_paise || 0);
+    setIsSendingGreetingPdf(true);
+    try {
+      const pdfBlob = generatePartyStatementPdfBlob(
+        {
+          ...(party || {}),
+          name: cleanName,
+          legal_name: regFields.legalName || cleanName,
+          ac_code: regFields.acCode || party?.ac_code || undefined,
+          gstin: regFields.gstin || undefined,
+          whatsapp_no: phoneTarget || undefined,
+          marname: undefined,
+          mar_address: undefined,
+          office_address: regFields.officeAddress || party?.office_address || party?.address_line1 || undefined,
+          city: regFields.city || undefined,
+          state: regFields.state || undefined,
+          pincode: regFields.pincode || undefined,
+          current_balance_paise: balPaise,
+        },
+        activeStore || { name: storeName },
+        openBills,
+        []
+      );
+
+      const safeCode = sanitizeStorageDocNumber(regFields.acCode || party?.code || party?.id || 'SUMMARY');
+      const res = await sendDocumentOnWhatsApp({
+        storeId,
+        storeName: activeStore?.trade_name || activeStore?.name || storeName,
+        phone: phoneTarget,
+        partyId: party?.id || null,
+        partyName: cleanName,
+        docId: party?.id || safeCode,
+        docNumber: `ACCT-${safeCode}`,
+        docType: 'STATEMENT',
+        amountFormatted: formatINR(Math.abs(balPaise)),
+        summaryLines: greetingText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean),
+        pdfBlob,
+        queryClient,
+        onProgress: (m) => setSaveNotice({ text: m, type: 'success' }),
+      });
+
+      if (!res.ok) {
+        setSaveNotice({ text: res.error || 'No valid 10-digit WhatsApp number on file.', type: 'error' });
+        return;
+      }
       setShowGreetingModal(false);
-      return;
+      setSaveNotice({
+        text: res.popupBlocked
+          ? `Account Summary PDF uploaded for ${cleanName} — click Open WhatsApp or Copy PDF Link.`
+          : `✓ Uploaded Account Summary PDF & opened WhatsApp for ${cleanName}.`,
+        type: 'success',
+      });
+    } finally {
+      setIsSendingGreetingPdf(false);
     }
-    const cleanPhone = digits.startsWith('91') ? digits : `91${digits}`;
-    window.open(`https://wa.me/${cleanPhone}?text=${encodeURIComponent(greetingText)}`, '_blank');
-    setShowGreetingModal(false);
   };
 
   // Master Save Handler
@@ -1731,11 +1788,12 @@ export default function PartyMasterEditor({
                 </button>
                 <button
                   type="button"
-                  onClick={handleSendWhatsAppGreeting}
-                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold flex items-center space-x-1"
+                  disabled={isSendingGreetingPdf}
+                  onClick={() => void handleSendWhatsAppGreeting()}
+                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded font-bold flex items-center space-x-1 cursor-pointer"
                 >
                   <MessageCircle className="w-3.5 h-3.5" />
-                  <span>Open WhatsApp</span>
+                  <span>{isSendingGreetingPdf ? 'Uploading PDF...' : 'Send PDF on WhatsApp'}</span>
                 </button>
               </div>
             </div>

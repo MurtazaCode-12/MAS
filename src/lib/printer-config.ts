@@ -16,6 +16,7 @@ export interface WorkstationPrinterConfig {
   taxInvoiceFormat: PrintPaperFormat;
   estimateMemoFormat: PrintPaperFormat;
   autoPrintOnSave: boolean;
+  autoDownloadWhatsappPdf: boolean;
   thermalMode: ThermalTransportMode;
   thermalPrinterName: string;
   thermalLanIp: string;
@@ -36,6 +37,7 @@ export function getDefaultWorkstationPrinterConfig(): WorkstationPrinterConfig {
     taxInvoiceFormat: 'A4',
     estimateMemoFormat: 'THERMAL_80MM',
     autoPrintOnSave: false,
+    autoDownloadWhatsappPdf: false,
     thermalMode: isTauriRuntime() ? 'TAURI_WINDOWS_SPOOLER' : 'BROWSER_DIALOG',
     thermalPrinterName: '',
     thermalLanIp: '',
@@ -80,6 +82,10 @@ export function loadWorkstationPrinterConfig(): WorkstationPrinterConfig {
         typeof parsed.autoPrintOnSave === 'boolean'
           ? parsed.autoPrintOnSave
           : defaults.autoPrintOnSave,
+      autoDownloadWhatsappPdf:
+        typeof parsed.autoDownloadWhatsappPdf === 'boolean'
+          ? parsed.autoDownloadWhatsappPdf
+          : defaults.autoDownloadWhatsappPdf,
       thermalMode: normalizeThermalMode(parsed.thermalMode, defaults.thermalMode),
       thermalPrinterName:
         typeof parsed.thermalPrinterName === 'string' ? parsed.thermalPrinterName : '',

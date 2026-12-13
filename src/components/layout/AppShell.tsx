@@ -9,6 +9,7 @@ import LicenseWarningBanner from '@/components/layout/LicenseWarningBanner';
 import TauriAutoUpdater from '@/components/tauri/TauriAutoUpdater';
 import KeyboardFooterBar from '@/components/layout/KeyboardFooterBar';
 import MobileBottomNav from '@/components/layout/MobileBottomNav';
+import WhatsAppFallbackToast from '@/components/modals/WhatsAppFallbackToast';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuth } from '@/context/AuthContext';
 import { normalizeAppPath } from '@/lib/route-path';
@@ -68,6 +69,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <MobileBottomNav />
+        <WhatsAppFallbackToast />
       </div>
     </AuthGuard>
   );

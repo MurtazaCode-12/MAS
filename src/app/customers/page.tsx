@@ -35,8 +35,10 @@ import { CachedParty, PartyOpeningBill, addCachedParty, saveDuplicateBillingDraf
 import { formatUserError } from '@/lib/format-user-error';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR, toPaise, toRupees, paiseToDecimalString } from '@/lib/money';
-import { dispatchViaWhatsApp, dispatchViaEmail } from '@/lib/dispatch-utils';
+import { dispatchViaEmail } from '@/lib/dispatch-utils';
 import { printCustomerLedgerStatement } from '@/lib/print-dispatcher';
+import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp, sanitizeStorageDocNumber } from '@/lib/whatsapp-share';
 import {
   buildFollowupMessage,
   formatFollowupTimestamp,
@@ -742,9 +744,11 @@ function CustomersPageContent() {
     [selectedParty, allOutstandingBills, queryClient, activeStoreId, setPartiesState]
   );
 
+  const [isSendingLedgerWhatsapp, setIsSendingLedgerWhatsapp] = useState(false);
+
   const handleDispatchLedgerWhatsApp = useCallback(
     async (overridePhone?: string) => {
-      if (!selectedParty) return;
+      if (!selectedParty || isSendingLedgerWhatsapp) return;
       if (!canDispatchWhatsApp) {
         setFlashMessage('WhatsApp dispatch is disabled for this store by Platform Admin.');
         setTimeout(() => setFlashMessage(null), 3500);
@@ -755,24 +759,134 @@ function CustomersPageContent() {
       if (!cleanPhone) {
         setWhatsappPromptInput('');
         setShowWhatsappPrompt(true);
-        setFlashMessage('No WhatsApp number on file. Add it below to send the follow-up directly.');
+        setFlashMessage('No WhatsApp number on file. Add it below to send the statement PDF & follow-up.');
         setTimeout(() => setFlashMessage(null), 4000);
         return;
       }
 
-      const payload = buildSelectedPartyFollowup();
-      if (!payload) return;
-      const res = dispatchViaWhatsApp(cleanPhone, payload.body);
-      if (res.opened) {
-        await persistFollowupLog('WHATSAPP');
-        setShowWhatsappPrompt(false);
-        setFlashMessage(`Opening WhatsApp follow-up for ${selectedParty.name}...`);
-      } else {
-        setFlashMessage('Could not open WhatsApp window — follow-up text copied to clipboard.');
+      const scopeLabelText =
+        ledgerScope === 'TAX_ONLY'
+          ? 'Tax Invoice Ledger'
+          : ledgerScope === 'MEMO_ONLY'
+          ? 'Estimate Memo Ledger'
+          : 'Consolidated Ledger';
+      const duePaise = totalOutstandingDuePaise > 0 ? totalOutstandingDuePaise : Math.max(0, closingBalance);
+      const invoiceIds = allOutstandingBills
+        .filter((b) => b.source !== 'OPENING_BILL' && /^[0-9a-f-]{36}$/i.test(b.id))
+        .map((b) => b.id);
+
+      const summaryLines: string[] = [
+        `Scope: ${scopeLabelText} (${fromDate || 'Opening'} to ${toDate || new Date().toISOString().split('T')[0]})`,
+        `Closing Balance: ${formatINR(Math.abs(closingBalance))} ${closingBalance >= 0 ? 'Dr' : 'Cr'}`,
+      ];
+      if (allOutstandingBills.length > 0) {
+        summaryLines.push(`Pending Bills (${allOutstandingBills.length}):`);
+        for (const b of allOutstandingBills.slice(0, 6)) {
+          const docTag = b.scope === 'MEMO' ? 'Estimate Memo' : 'Tax Invoice';
+          summaryLines.push(
+            `- ${docTag} #${b.docNumber} (${b.billDate}): ${formatINR(b.balanceDuePaise)}${
+              b.overdueDays > 0 ? ` (${b.overdueDays}d overdue)` : ''
+            }`
+          );
+        }
+        if (allOutstandingBills.length > 6) {
+          summaryLines.push(`...and ${allOutstandingBills.length - 6} more pending bill(s).`);
+        }
       }
-      setTimeout(() => setFlashMessage(null), 3500);
+
+      setIsSendingLedgerWhatsapp(true);
+      setFlashMessage('Generating & uploading Statement PDF...');
+      try {
+        const pdfBlob = generatePartyStatementPdfBlob(
+          selectedParty,
+          activeStore,
+          allOutstandingBills.map((b) => ({
+            docNumber: b.docNumber,
+            billDate: b.billDate,
+            dueDate: b.dueDate,
+            docType: b.scope,
+            totalPaise: b.totalPaise,
+            paidPaise: b.paidPaise,
+            balanceDuePaise: b.balanceDuePaise,
+            overdueDays: b.overdueDays,
+          })),
+          ledgerEntries,
+          {
+            scopeLabel: scopeLabelText,
+            fromDate: fromDate || 'Opening',
+            toDate: toDate || new Date().toISOString().split('T')[0],
+            openingBalancePaise,
+            closingBalancePaise: closingBalance,
+            totalDebitsPaise: totalDebits,
+            totalCreditsPaise: totalCredits,
+          }
+        );
+
+        const docCode = sanitizeStorageDocNumber(selectedParty.ac_code || selectedParty.code || selectedParty.id.slice(0, 8));
+        const res = await sendDocumentOnWhatsApp({
+          storeId: activeStoreId,
+          storeName: activeStoreName,
+          phone: cleanPhone,
+          partyId: selectedParty.id,
+          partyName: selectedParty.name,
+          docId: selectedParty.id,
+          docNumber: `STMT-${docCode}`,
+          docType: 'STATEMENT',
+          amountFormatted: `${formatINR(Math.abs(duePaise))} ${closingBalance >= 0 ? 'Dr' : 'Cr'}`,
+          invoiceIds,
+          summaryLines,
+          pdfBlob,
+          queryClient,
+          onProgress: (m) => setFlashMessage(m),
+        });
+
+        if (!res.ok) {
+          setFlashMessage(res.error || 'Could not upload statement PDF.');
+        } else {
+          setShowWhatsappPrompt(false);
+          setShowShareModal(false);
+          await setPartiesState((prev) =>
+            prev.map((p) =>
+              p.id === selectedParty.id
+                ? {
+                    ...p,
+                    last_followup_at: res.followupAt || new Date().toISOString(),
+                    last_followup_channel: 'WHATSAPP',
+                  }
+                : p
+            )
+          );
+          setFlashMessage(
+            res.popupBlocked
+              ? `Statement PDF uploaded for ${selectedParty.name} — use Open WhatsApp / Copy PDF Link popup.`
+              : `✓ Uploaded Statement PDF & opened WhatsApp for ${selectedParty.name} with 30-day link.`
+          );
+        }
+        setTimeout(() => setFlashMessage(null), 5000);
+      } finally {
+        setIsSendingLedgerWhatsapp(false);
+      }
     },
-    [selectedParty, canDispatchWhatsApp, buildSelectedPartyFollowup, persistFollowupLog]
+    [
+      selectedParty,
+      isSendingLedgerWhatsapp,
+      canDispatchWhatsApp,
+      ledgerScope,
+      totalOutstandingDuePaise,
+      closingBalance,
+      allOutstandingBills,
+      fromDate,
+      toDate,
+      activeStore,
+      ledgerEntries,
+      openingBalancePaise,
+      totalDebits,
+      totalCredits,
+      activeStoreId,
+      activeStoreName,
+      queryClient,
+      setPartiesState,
+    ]
   );
 
   const handleSaveInlineWhatsappAndSend = async () => {
@@ -2255,25 +2369,14 @@ function CustomersPageContent() {
                 {canDispatchWhatsApp && (
                   <button
                     type="button"
+                    disabled={isSendingLedgerWhatsapp}
                     onClick={() => {
-                      const phone = (selectedParty.whatsapp_no || selectedParty.phone || '').replace(/[^0-9]/g, '');
-                      const cleanPhone = phone.startsWith('91') ? phone : `91${phone}`;
-                      const text = encodeURIComponent(
-                        `Dear ${selectedParty.name},\n\nPlease find your Account Statement Summary from ${activeStoreName}:\n\nPeriod: ${fromDate || 'Start'} to ${toDate || 'Today'}\nOpening Balance: ${formatINR(Math.abs(openingBalancePaise))} ${openingBalancePaise >= 0 ? 'Dr' : 'Cr'}\nPeriod Debits: ${formatINR(totalDebits)}\nPeriod Credits: ${formatINR(totalCredits)}\nNet Closing Balance: ${formatINR(Math.abs(closingBalance))} ${closingBalance >= 0 ? 'Dr' : 'Cr'}\n\nThank you,\n${activeStoreName}`
-                      );
-                      if (phone.length >= 10) {
-                        window.open(`https://wa.me/${cleanPhone}?text=${text}`, '_blank');
-                      } else {
-                        navigator.clipboard.writeText(decodeURIComponent(text));
-                        setFlashMessage('No phone on file. Statement summary copied to clipboard!');
-                        setTimeout(() => setFlashMessage(null), 3500);
-                      }
-                      setShowShareModal(false);
+                      void handleDispatchLedgerWhatsApp();
                     }}
-                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold flex items-center space-x-1.5"
+                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded font-bold flex items-center space-x-1.5 cursor-pointer"
                   >
                     <MessageCircle className="w-3.5 h-3.5" />
-                    <span>Send via WhatsApp</span>
+                    <span>{isSendingLedgerWhatsapp ? 'Uploading PDF...' : 'Send Statement PDF on WhatsApp'}</span>
                   </button>
                 )}
               </div>

@@ -8,21 +8,29 @@ import { BillPrintData } from '@/lib/printer';
 import { PrintPaperFormat, loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
-import {
-  formatBillPrintDataMessage,
-  dispatchBillWithPdfViaWhatsApp,
-  formatWhatsAppPdfToast,
-  dispatchViaEmail,
-} from '@/lib/dispatch-utils';
+import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
+import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
+import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useBusinessIdentity } from '@/config/business-identity';
 import { MasLogo } from '@/components/BrandLogo';
 
 interface PakkaGSTInvoiceModalProps {
   data: BillPrintData;
+  storeId?: string;
+  partyId?: string;
+  invoiceId?: string;
   onClose: () => void;
 }
 
-export default function PakkaGSTInvoiceModal({ data, onClose }: PakkaGSTInvoiceModalProps) {
+export default function PakkaGSTInvoiceModal({
+  data,
+  storeId,
+  partyId,
+  invoiceId,
+  onClose,
+}: PakkaGSTInvoiceModalProps) {
+  const { activeStore } = useTenantConfig();
   const { business } = useBusinessIdentity();
 
   const [printLayout, setPrintLayout] = useState<PrintPaperFormat>(() => {
@@ -110,19 +118,54 @@ export default function PakkaGSTInvoiceModal({ data, onClose }: PakkaGSTInvoiceM
 
   const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
 
+  const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
+
   const handleDispatchWhatsApp = async () => {
-    const pdfLayout: 'A4' | 'A5' = printLayout === 'A5' ? 'A5' : 'A4';
-    const res = await dispatchBillWithPdfViaWhatsApp({
-      bill: { ...data, storeName },
-      phone: data.customerWhatsapp || data.customerPhone,
-      formatOverride: pdfLayout,
-      storeMeta,
-    });
-    const docLabel = data.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
-    const msg = formatWhatsAppPdfToast(res, data.customerName, docLabel);
-    if (msg) {
-      setDispatchFeedback(msg);
+    if (isSendingWhatsapp) return;
+    setIsSendingWhatsapp(true);
+    setDispatchFeedback('Generating & uploading PDF...');
+    try {
+      const pdfBlob = generateInvoicePdfBlob(
+        { ...data, storeName },
+        {
+          ...(activeStore || {}),
+          name: storeName,
+          legal_name: business.legalName || activeStore?.legal_name,
+          full_address: storeAddress,
+          phone: storePhone,
+          gstin: data.invoiceType === 'PAKKA_GST' ? storeGstin : undefined,
+        }
+      );
+      const res = await sendDocumentOnWhatsApp({
+        storeId: storeId || activeStore?.id || '',
+        storeName,
+        phone: data.customerWhatsapp || data.customerPhone,
+        partyId: partyId || null,
+        partyName: data.customerName,
+        docId: invoiceId || data.invoiceNumber,
+        docNumber: data.invoiceNumber,
+        docType: data.invoiceType,
+        amountFormatted: formatINR(data.totalPaise),
+        summaryLines: [
+          `Date: ${data.invoiceDate}`,
+          `Total Amount: ${formatINR(data.totalPaise)}`,
+          Number(data.balanceDuePaise || 0) > 0
+            ? `Balance Due: ${formatINR(data.balanceDuePaise)}`
+            : 'Payment Status: PAID',
+        ],
+        pdfBlob,
+        onProgress: (m) => setDispatchFeedback(m),
+      });
+      if (!res.ok) {
+        setDispatchFeedback(res.error || 'Could not send WhatsApp PDF link.');
+      } else if (res.popupBlocked) {
+        setDispatchFeedback('PDF uploaded! Use the popup action bar to open WhatsApp or copy the 30-day link.');
+      } else {
+        setDispatchFeedback(`PDF uploaded & opened WhatsApp for ${data.customerName}`);
+      }
       setTimeout(() => setDispatchFeedback(null), 5000);
+    } finally {
+      setIsSendingWhatsapp(false);
     }
   };
 

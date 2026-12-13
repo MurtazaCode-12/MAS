@@ -14,6 +14,7 @@ import {
   DollarSign,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { isValidUUID } from '@/lib/offline-store';
 import { INITIAL_MOCK_PARTIES, INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
 import { useTenantConfig } from '@/context/TenantConfigContext';
@@ -21,9 +22,10 @@ import { useMasterData, invalidateFinancialState } from '@/context/MasterDataCon
 import {
   resolvePartyDispatchContacts,
   formatBillDispatchMessage,
-  dispatchViaWhatsApp,
   dispatchViaEmail,
 } from '@/lib/dispatch-utils';
+import { generateInvoicePdfBlob, type FlexibleInvoicePdfInput } from '@/lib/pdf-blob-generator';
+import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
 
 export interface AgingRecord {
@@ -58,6 +60,7 @@ export interface FollowupBillQueueItem {
   paidPaise: number;
   balanceDuePaise: number;
   overdueDays: number;
+  invoicePayload?: FlexibleInvoicePdfInput;
 }
 
 function addDaysIso(isoDate: string, days: number): string {
@@ -105,7 +108,7 @@ function AgingAnalysisPageContent() {
           supabase.from('view_customer_aging').select('*').order('total_outstanding_paise', { ascending: false }),
           supabase
             .from('invoices')
-            .select('id, invoice_number, invoice_date, due_date, invoice_type, party_id, grand_total_paise, total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise, party:parties(id, name, code, ac_code, phone, whatsapp_no, email, contacts_json, followup_days, credit_days, credit_limit_days)')
+            .select('id, invoice_number, invoice_date, due_date, invoice_type, party_id, subtotal_paise, discount_paise, taxable_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise, freight_charges_paise, packing_charges_paise, grand_total_paise, total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise, payment_status, party:parties(id, name, legal_name, gstin, office_address, billing_address, address_line1, city, state, state_code, pincode, code, ac_code, phone, whatsapp_no, email, contacts_json, followup_days, credit_days, credit_limit_days), invoice_items(*)')
             .eq('store_id', activeStoreId)
             .eq('is_deleted', false)
             .gt('balance_amount_paise', 0)
@@ -169,6 +172,34 @@ function AgingAnalysisPageContent() {
               paidPaise: paid,
               balanceDuePaise: bal,
               overdueDays: diffDays(dueDt, todayStr),
+              invoicePayload: {
+                id: inv.id,
+                invoice_number: inv.invoice_number,
+                invoice_date: inv.invoice_date,
+                invoice_type: inv.invoice_type === 'KACCHA_ESTIMATE' ? 'KACCHA_ESTIMATE' : 'PAKKA_GST',
+                party_name: p?.name || 'Party',
+                customerLegalName: p?.legal_name || undefined,
+                customerGstin: p?.gstin || undefined,
+                customerAddress: p?.office_address || p?.billing_address || p?.address_line1 || undefined,
+                customerState: p?.state || undefined,
+                customerStateCode: p?.state_code || undefined,
+                party_whatsapp: contacts.whatsappNo || p?.phone || undefined,
+                party_phone: p?.phone || undefined,
+                party_email: contacts.accountsEmail || undefined,
+                subtotal_paise: Number(inv.subtotal_paise || total),
+                discount_paise: Number(inv.discount_paise || 0),
+                packing_charges_paise: Number(inv.packing_charges_paise || 0),
+                freight_charges_paise: Number(inv.freight_charges_paise || 0),
+                taxable_paise: Number(inv.taxable_paise || 0),
+                cgst_paise: Number(inv.cgst_paise || 0),
+                sgst_paise: Number(inv.sgst_paise || 0),
+                igst_paise: Number(inv.igst_paise || 0),
+                round_off_paise: Number(inv.round_off_paise || 0),
+                total_paise: total,
+                balance_amount_paise: bal,
+                payment_status: inv.payment_status,
+                invoice_items: Array.isArray(inv.invoice_items) ? inv.invoice_items : [],
+              },
             });
           }
         }
@@ -202,6 +233,25 @@ function AgingAnalysisPageContent() {
               paidPaise: paid,
               balanceDuePaise: bal,
               overdueDays: diffDays(dueDt, todayStr),
+              invoicePayload: {
+                id: ob.id,
+                invoice_number: ob.bill_no,
+                invoice_date: ob.bill_date,
+                invoice_type: ob.scope === 'MEMO' ? 'KACCHA_ESTIMATE' : 'PAKKA_GST',
+                party_name: p?.name || 'Party',
+                customerLegalName: p?.legal_name || undefined,
+                customerGstin: p?.gstin || undefined,
+                customerAddress: p?.office_address || p?.billing_address || p?.address_line1 || undefined,
+                customerState: p?.state || undefined,
+                customerStateCode: p?.state_code || undefined,
+                party_whatsapp: contacts.whatsappNo || p?.phone || undefined,
+                party_phone: p?.phone || undefined,
+                party_email: contacts.accountsEmail || undefined,
+                subtotal_paise: total,
+                total_paise: total,
+                balance_amount_paise: bal,
+                is_opening_bill: true,
+              },
             });
           }
         }
@@ -222,21 +272,57 @@ function AgingAnalysisPageContent() {
     setTimeout(() => setFlashMessage(null), 3500);
   };
 
-  const handleDispatchFollowupWhatsApp = (row: FollowupBillQueueItem) => {
-    const { body } = formatBillDispatchMessage({
+  const handleDispatchFollowupWhatsApp = async (row: FollowupBillQueueItem) => {
+    showFlash('Generating & uploading PDF...');
+    const pdfBlob = generateInvoicePdfBlob(
+      row.invoicePayload || {
+        id: row.id,
+        invoiceNumber: row.docNumber,
+        invoiceDate: row.billDate,
+        invoiceType: row.docType,
+        customerName: row.partyName,
+        customerWhatsapp: row.whatsappNo || undefined,
+        totalPaise: row.totalPaise,
+        balanceDuePaise: row.balanceDuePaise,
+        is_opening_bill: row.source === 'OPENING_BILL',
+      },
+      activeStore
+    );
+
+    const summaryLines = [
+      `Bill Date: ${row.billDate}`,
+      `Bill Total: ${formatINR(row.totalPaise)}`,
+      `Paid Amount: ${formatINR(row.paidPaise)}`,
+      `Balance Due: ${formatINR(row.balanceDuePaise)}`,
+      row.dueDate ? `Due Date: ${row.dueDate}` : '',
+      row.overdueDays > 0 ? `Overdue: ${row.overdueDays} day(s)` : '',
+    ].filter(Boolean);
+
+    const res = await sendDocumentOnWhatsApp({
+      storeId: activeStoreId,
       storeName: activeStoreName,
+      phone: row.whatsappNo,
+      partyId: row.partyId,
       partyName: row.partyName,
+      docId: row.id,
       docNumber: row.docNumber,
-      docDate: row.billDate,
       docType: row.docType,
-      totalPaise: row.totalPaise,
-      paidPaise: row.paidPaise,
-      balanceDuePaise: row.balanceDuePaise,
-      dueDate: row.dueDate,
-      isReminder: true,
+      amountFormatted: formatINR(row.balanceDuePaise),
+      invoiceIds: row.source === 'LIVE_INVOICE' && isValidUUID(row.id) ? [row.id] : [],
+      summaryLines,
+      pdfBlob,
+      onProgress: (m) => showFlash(m),
     });
-    const res = dispatchViaWhatsApp(row.whatsappNo, body);
-    showFlash(res.opened ? `Opening WhatsApp reminder for ${row.partyName}...` : 'Reminder copied to clipboard!');
+
+    if (!res.ok) {
+      showFlash(res.error || 'Could not dispatch WhatsApp follow-up.');
+      return;
+    }
+    showFlash(
+      res.popupBlocked
+        ? `PDF uploaded for ${row.partyName} — click Open WhatsApp or Copy PDF Link in the popup banner.`
+        : `✓ Uploaded PDF & opened WhatsApp reminder for ${row.partyName} with 30-day link.`
+    );
   };
 
   const handleDispatchFollowupEmail = (row: FollowupBillQueueItem) => {

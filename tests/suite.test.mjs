@@ -2885,22 +2885,49 @@ describe('Onboarding Store Resolution & Provisioning Guards', () => {
   });
 });
 
-describe('WhatsApp Bill PDF & Message Combined Dispatch', () => {
+describe('Unified WhatsApp PDF Sharing (Private Storage + 30-Day Signed URLs)', () => {
   const {
-    buildBillPdfFilename,
-    resolveBillPdfFormat,
-    dispatchBillWithPdfViaWhatsApp,
-    formatWhatsAppPdfToast,
-  } = loadTsModule('src/lib/dispatch-utils.ts');
+    sanitizeWhatsAppPhone,
+    sanitizeStorageDocNumber,
+    buildWhatsAppDocumentMessage,
+    sendDocumentOnWhatsApp,
+    SHARED_BILLS_BUCKET,
+    SIGNED_PDF_TTL_SECONDS,
+    WHATSAPP_FALLBACK_EVENT,
+  } = loadTsModule('src/lib/whatsapp-share.ts');
+  const {
+    generateInvoicePdfBlob,
+    generatePartyStatementPdfBlob,
+  } = loadTsModule('src/lib/pdf-blob-generator.ts');
+
+  const storeProfile = {
+    name: 'Mcodes Hardware',
+    legal_name: 'Mcodes Hardware Private Limited',
+    full_address: '12 Market Road, Pune - 411001',
+    phone: '9820000000',
+    gstin: '27AAPFU0939F1ZV',
+    state: 'Maharashtra',
+    state_code: '27',
+  };
+
+  const partyWithMarathi = {
+    id: '44444444-4444-4444-4444-444444444444',
+    name: 'Apex Traders',
+    legal_name: 'Apex Hardware & Electricals LLP',
+    marname: 'अपेक्स ट्रेडर्स मराठी नाव',
+    mar_address: 'पुणे मराठी पत्ता',
+    office_address: 'Plot 8, Timber Market, Pune - 411042',
+    gstin: '27AAACB1234F1Z2',
+    whatsapp_no: '+91-98765 43210',
+    state: 'Maharashtra',
+    state_code: '27',
+  };
 
   const baseTaxBill = {
+    id: '22222222-2222-2222-2222-222222222222',
     invoiceNumber: 'INV/26-27/0042',
     invoiceType: 'PAKKA_GST',
     invoiceDate: '2026-12-13',
-    storeName: 'Mcodes Hardware',
-    storeAddress: '12 Market Road, Pune - 411001',
-    storePhone: '9820000000',
-    storeGstin: '27AAPFU0939F1ZV',
     customerName: 'Apex Traders',
     customerWhatsapp: '9876543210',
     items: [
@@ -2928,139 +2955,230 @@ describe('WhatsApp Bill PDF & Message Combined Dispatch', () => {
     balanceDuePaise: 118000,
   };
 
-  test('formats safe Tax Invoice & Estimate Memo filenames and resolves PDF layout cleanly', () => {
-    assert.equal(
-      buildBillPdfFilename({ invoiceType: 'PAKKA_GST', invoiceNumber: 'INV/26-27/0042' }, 'A4'),
-      'TaxInvoice_INV_26-27_0042_A4.pdf'
-    );
-    assert.equal(
-      buildBillPdfFilename({ invoiceType: 'KACCHA_ESTIMATE', invoiceNumber: 'EST/26-27/0019' }, 'A5'),
-      'EstimateMemo_EST_26-27_0019_A5.pdf'
-    );
-    assert.equal(resolveBillPdfFormat('PAKKA_GST'), 'A4');
-    assert.equal(resolveBillPdfFormat('KACCHA_ESTIMATE'), 'A5');
-    assert.equal(resolveBillPdfFormat('KACCHA_ESTIMATE', 'A4'), 'A4');
+  test('sanitizes Indian WhatsApp numbers, invoice slash paths, and signed-URL message copy', () => {
+    assert.equal(sanitizeWhatsAppPhone('98765 43210'), '919876543210');
+    assert.equal(sanitizeWhatsAppPhone('+91-9876543210'), '919876543210');
+    assert.equal(sanitizeWhatsAppPhone('09876543210'), '919876543210');
+    assert.equal(sanitizeWhatsAppPhone('12345'), '');
+
+    assert.equal(sanitizeStorageDocNumber('INV/26-27/001'), 'INV-26-27-001');
+    assert.equal(sanitizeStorageDocNumber('EST/26-27/0099'), 'EST-26-27-0099');
+
+    const msg = buildWhatsAppDocumentMessage({
+      storeName: 'Mcodes Hardware',
+      partyName: 'Apex Traders',
+      docType: 'PAKKA_GST',
+      docNumber: 'INV/26-27/001',
+      amountFormatted: '₹ 1,180.00',
+      signedUrl: 'https://example.supabase.co/storage/v1/object/sign/shared-bills/demo.pdf?token=abc',
+      summaryLines: ['Bill Date: 2026-12-13', 'Balance Due: ₹ 1,180.00'],
+    });
+    assert.equal(msg.includes('Tax Invoice #INV/26-27/001'), true);
+    assert.equal(msg.includes('Download PDF: https://example.supabase.co/'), true);
+    assert.equal(msg.includes('अपेक्स'), false);
   });
 
-  test('desktop WhatsApp dispatch downloads bill PDF blob and opens wa.me message together', async () => {
-    const prevWindow = globalThis.window;
-    const prevDocument = globalThis.document;
-    const prevNavigator = globalThis.navigator;
-    const prevCreateObj = URL.createObjectURL;
-    const prevRevokeObj = URL.revokeObjectURL;
+  test('generateInvoicePdfBlob and generatePartyStatementPdfBlob emit valid PDFs with zero Marathi leakage', async () => {
+    const taxBlob = generateInvoicePdfBlob(baseTaxBill, storeProfile, partyWithMarathi);
+    assert.equal(taxBlob.type, 'application/pdf');
+    const taxPdfText = await taxBlob.text();
+    assert.equal(taxPdfText.startsWith('%PDF-'), true);
+    assert.equal(taxPdfText.includes('Apex Hardware & Electricals LLP'), true);
+    assert.equal(taxPdfText.includes('marname'), false);
+    assert.equal(/[\u0900-\u097F]/.test(taxPdfText), false);
 
-    let openedUrl = '';
-    let downloadedName = '';
-    let downloadedBlob = null;
-    let clicked = false;
+    const memoBlob = generateInvoicePdfBlob(
+      { ...baseTaxBill, invoiceNumber: 'EST/26-27/0010', invoiceType: 'KACCHA_ESTIMATE', cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxablePaise: 0, totalPaise: 100000 },
+      storeProfile,
+      partyWithMarathi
+    );
+    const memoPdfText = await memoBlob.text();
+    assert.equal(memoPdfText.startsWith('%PDF-'), true);
+    assert.equal(memoPdfText.includes('ESTIMATE MEMO'), true);
+    assert.equal(memoPdfText.includes('GSTIN'), false);
+    assert.equal(/[\u0900-\u097F]/.test(memoPdfText), false);
+
+    const stmtBlob = generatePartyStatementPdfBlob(
+      partyWithMarathi,
+      storeProfile,
+      [
+        {
+          docNumber: 'INV/26-27/0042',
+          billDate: '2026-12-01',
+          dueDate: '2026-12-10',
+          totalPaise: 118000,
+          balanceDuePaise: 118000,
+          overdueDays: 3,
+        },
+      ],
+      [
+        {
+          transaction_date: '2026-12-01',
+          document_number: 'INV/26-27/0042',
+          document_type: 'TAX_INVOICE',
+          description: 'Sales Tax Invoice',
+          debit_paise: 118000,
+          credit_paise: 0,
+          running_balance_paise: 118000,
+        },
+      ]
+    );
+    assert.equal(stmtBlob.type, 'application/pdf');
+    const stmtText = await stmtBlob.text();
+    assert.equal(stmtText.startsWith('%PDF-'), true);
+    assert.equal(stmtText.includes('OUTSTANDING / PENDING BILLS'), true);
+    assert.equal(/[\u0900-\u097F]/.test(stmtText), false);
+  });
+
+  test('sendDocumentOnWhatsApp uploads PDF to shared-bills, creates 30-day signed URL, and opens pre-reserved wa.me tab', async () => {
+    const prevWindow = globalThis.window;
+    let openedArgs = [];
+    const fakePopup = { closed: false, location: { href: '' }, close() { this.closed = true; } };
+    let uploadedBucket = '';
+    let uploadedPath = '';
+    let uploadOpts = null;
+    let signedTtl = 0;
 
     try {
       globalThis.window = {
-        open(url) {
-          openedUrl = String(url);
+        open(url, target) {
+          openedArgs.push({ url, target });
+          return fakePopup;
         },
-        localStorage: {
-          getItem: () => null,
+        localStorage: { getItem: () => null },
+        dispatchEvent() {},
+      };
+
+      const fakeSupabase = {
+        storage: {
+          from(bucket) {
+            uploadedBucket = bucket;
+            return {
+              async upload(path, blob, opts) {
+                uploadedPath = path;
+                uploadOpts = opts;
+                assert.equal(blob.type, 'application/pdf');
+                return { data: { path }, error: null };
+              },
+              async createSignedUrl(path, ttl) {
+                signedTtl = ttl;
+                return {
+                  data: { signedUrl: `https://demo.supabase.co/storage/v1/object/sign/${bucket}/${path}?token=signed30d` },
+                  error: null,
+                };
+              },
+            };
+          },
         },
       };
-      Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0' },
+
+      const storeId = '11111111-1111-1111-1111-111111111111';
+      const pdfBlob = generateInvoicePdfBlob(baseTaxBill, storeProfile, partyWithMarathi);
+      const res = await sendDocumentOnWhatsApp({
+        storeId,
+        storeName: 'Mcodes Hardware',
+        phone: '+91-98765 43210',
+        partyName: 'Apex Traders',
+        docId: '22222222-2222-2222-2222-222222222222',
+        docNumber: 'INV/26-27/0042',
+        docType: 'PAKKA_GST',
+        amountFormatted: '₹ 1,180.00',
+        pdfBlob,
+        supabaseClient: fakeSupabase,
       });
-      URL.createObjectURL = (blob) => {
-        downloadedBlob = blob;
-        return 'blob:test-pdf-url';
-      };
-      URL.revokeObjectURL = () => {};
-      globalThis.document = {
-        createElement: () => ({
-          href: '',
-          download: '',
-          style: {},
-          click() {
-            clicked = true;
-          },
-          set setDownload(v) {
-            downloadedName = v;
-          },
-        }),
-        body: {
-          appendChild(el) {
-            downloadedName = el.download;
-          },
-          removeChild() {},
-        },
-      };
 
-      const res = await dispatchBillWithPdfViaWhatsApp({ bill: baseTaxBill });
+      assert.equal(res.ok, true);
       assert.equal(res.opened, true);
-      assert.equal(res.downloadedPdf, true);
-      assert.equal(clicked, true);
-      assert.equal(res.filename, 'TaxInvoice_INV_26-27_0042_A4.pdf');
-      assert.equal(downloadedName, 'TaxInvoice_INV_26-27_0042_A4.pdf');
-      assert.equal(downloadedBlob?.type, 'application/pdf');
-      const header = await downloadedBlob.slice(0, 8).text();
-      assert.equal(header.startsWith('%PDF-'), true);
-      assert.equal(openedUrl.startsWith('https://wa.me/919876543210?text='), true);
-      const decodedUrl = decodeURIComponent(openedUrl);
-      assert.equal(decodedUrl.includes('Tax Invoice summary'), true);
-      assert.equal(decodedUrl.includes('Document #: INV/26-27/0042'), true);
-
-      const toast = formatWhatsAppPdfToast(res, 'Apex Traders', 'Tax Invoice');
-      assert.equal(toast.includes('TaxInvoice_INV_26-27_0042_A4.pdf'), true);
-      assert.equal(toast.includes('opened WhatsApp'), true);
+      assert.equal(openedArgs[0]?.url, 'about:blank');
+      assert.equal(uploadedBucket, SHARED_BILLS_BUCKET);
+      assert.equal(
+        uploadedPath,
+        `${storeId}/tax-invoices/INV-26-27-0042-22222222-2222-2222-2222-222222222222.pdf`
+      );
+      assert.equal(uploadOpts.upsert, true);
+      assert.equal(uploadOpts.contentType, 'application/pdf');
+      assert.equal(signedTtl, SIGNED_PDF_TTL_SECONDS);
+      assert.equal(fakePopup.location.href.startsWith('https://wa.me/919876543210?text='), true);
+      assert.equal(decodeURIComponent(fakePopup.location.href).includes('token=signed30d'), true);
     } finally {
       globalThis.window = prevWindow;
-      globalThis.document = prevDocument;
-      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
-      URL.createObjectURL = prevCreateObj;
-      URL.revokeObjectURL = prevRevokeObj;
     }
   });
 
-  test('mobile Web Share dispatch passes PDF File and message together via navigator.share', async () => {
+  test('sendDocumentOnWhatsApp emits fallback Open WhatsApp + Copy PDF Link toast when browser blocks popup', async () => {
     const prevWindow = globalThis.window;
-    const prevNavigator = globalThis.navigator;
-    let sharedPayload = null;
+    let dispatchedEvent = null;
 
     try {
-      globalThis.window = { localStorage: { getItem: () => null } };
-      Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: {
-          userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0.0.0 Mobile',
-          canShare: ({ files }) => Array.isArray(files) && files.length === 1,
-          share: async (payload) => {
-            sharedPayload = payload;
+      globalThis.window = {
+        open() {
+          return null;
+        },
+        localStorage: { getItem: () => null },
+        dispatchEvent(ev) {
+          dispatchedEvent = ev;
+        },
+      };
+      globalThis.CustomEvent = class MockCustomEvent {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      };
+
+      const fakeSupabase = {
+        storage: {
+          from() {
+            return {
+              async upload(path) { return { data: { path }, error: null }; },
+              async createSignedUrl(path) {
+                return { data: { signedUrl: `https://demo.supabase.co/sign/${path}?token=abc` }, error: null };
+              },
+            };
           },
         },
+      };
+
+      const pdfBlob = generateInvoicePdfBlob(baseTaxBill, storeProfile, partyWithMarathi);
+      const res = await sendDocumentOnWhatsApp({
+        storeId: '11111111-1111-1111-1111-111111111111',
+        storeName: 'Mcodes Hardware',
+        phone: '9876543210',
+        partyName: 'Apex Traders',
+        docId: 'doc-1',
+        docNumber: 'INV/26-27/0042',
+        docType: 'PAKKA_GST',
+        amountFormatted: '₹ 1,180.00',
+        pdfBlob,
+        supabaseClient: fakeSupabase,
       });
 
-      const memoBill = {
-        ...baseTaxBill,
-        invoiceNumber: 'EST/26-27/0010',
-        invoiceType: 'KACCHA_ESTIMATE',
-        cgstPaise: 0,
-        sgstPaise: 0,
-        igstPaise: 0,
-        taxablePaise: 0,
-        totalPaise: 100000,
-        balanceDuePaise: 100000,
-      };
-      const res = await dispatchBillWithPdfViaWhatsApp({ bill: memoBill });
-      assert.equal(res.opened, true);
-      assert.equal(res.sharedFile, true);
-      assert.equal(res.filename, 'EstimateMemo_EST_26-27_0010_A5.pdf');
-      assert.equal(sharedPayload.files.length, 1);
-      assert.equal(sharedPayload.files[0].name, 'EstimateMemo_EST_26-27_0010_A5.pdf');
-      assert.equal(sharedPayload.files[0].type, 'application/pdf');
-      assert.equal(sharedPayload.text.includes('Estimate Memo summary'), true);
-      assert.equal(sharedPayload.text.includes('Document #: EST/26-27/0010'), true);
-      const pdfStr = await sharedPayload.files[0].text();
-      assert.equal(pdfStr.includes('GSTIN'), false);
+      assert.equal(res.ok, true);
+      assert.equal(res.opened, false);
+      assert.equal(res.popupBlocked, true);
+      assert.equal(dispatchedEvent.type, WHATSAPP_FALLBACK_EVENT);
+      assert.equal(dispatchedEvent.detail.kind, 'POPUP_BLOCKED');
+      assert.equal(dispatchedEvent.detail.signedUrl.includes('token=abc'), true);
+      assert.equal(dispatchedEvent.detail.whatsappUrl.startsWith('https://wa.me/919876543210?text='), true);
     } finally {
       globalThis.window = prevWindow;
-      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
     }
+  });
+
+  test('migration 1021 keeps shared-bills bucket private with strict tenant RLS policies', () => {
+    const sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1021_shared_bills_storage.sql'),
+      'utf8'
+    );
+    assert.equal(sql.includes("'shared-bills'"), true);
+    assert.equal(sql.includes('FALSE,'), true);
+    assert.equal(sql.includes('10485760'), true);
+    assert.equal(sql.includes("ARRAY['application/pdf']"), true);
+    assert.equal(sql.includes('shared_bills_select_policy'), true);
+    assert.equal(sql.includes('shared_bills_insert_policy'), true);
+    assert.equal(sql.includes('shared_bills_update_policy'), true);
+    assert.equal(sql.includes('public.is_store_accessible'), true);
+    assert.equal(sql.includes('public.has_active_readonly_support_session'), true);
+    assert.equal(sql.trim().endsWith("NOTIFY pgrst, 'reload schema';"), true);
   });
 });

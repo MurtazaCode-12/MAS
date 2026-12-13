@@ -26,6 +26,17 @@ export interface LedgerStatementRow {
   running_balance_paise: number;
 }
 
+export interface LedgerPendingBillRow {
+  docNumber: string;
+  billDate: string;
+  dueDate?: string;
+  docType?: string;
+  totalPaise: number;
+  paidPaise?: number;
+  balanceDuePaise: number;
+  overdueDays?: number;
+}
+
 export interface LedgerPdfInput {
   store: EscPosStoreInfo;
   partyName: string;
@@ -42,6 +53,7 @@ export interface LedgerPdfInput {
   totalDebitsPaise: number;
   totalCreditsPaise: number;
   entries: LedgerStatementRow[];
+  pendingBills?: LedgerPendingBillRow[];
 }
 
 export function sanitizePdfText(input?: string | null): string {
@@ -1054,6 +1066,80 @@ export function generateLedgerPdfBytes(
   };
 
   drawLedgerHeader(false);
+
+  const pendingList = (input.pendingBills || []).filter((b) => (b.balanceDuePaise || 0) > 0);
+  if (pendingList.length > 0) {
+    const pCols = [
+      { l: 'Bill #', w: cw * 0.24, a: 'LEFT' as const },
+      { l: 'Bill Date', w: cw * 0.16, a: 'LEFT' as const },
+      { l: 'Due Date / Status', w: cw * 0.22, a: 'LEFT' as const },
+      { l: 'Bill Total', w: cw * 0.19, a: 'RIGHT' as const },
+      { l: 'Balance Due', w: cw * 0.19, a: 'RIGHT' as const },
+    ];
+    const drawPendingHeader = () => {
+      doc.drawText(`OUTSTANDING / PENDING BILLS (${pendingList.length})`, m, doc.y + 10, {
+        fontSize: fsSmall,
+        bold: true,
+        color: [0.573, 0.251, 0.055],
+      });
+      doc.y += 14;
+      doc.drawRect(m, doc.y, cw, 15, { fill: [1, 0.984, 0.922], stroke: [0.85, 0.78, 0.55], lineWidth: 0.5 });
+      let cx = m;
+      for (const c of pCols) {
+        doc.drawText(c.l, cx + 3, doc.y + 10.5, { fontSize: fsSmall, bold: true, align: c.a, boxWidth: c.w - 6 });
+        cx += c.w;
+      }
+      doc.y += 15;
+    };
+
+    drawPendingHeader();
+    let totalDuePending = 0;
+    for (const pb of pendingList) {
+      totalDuePending += Number(pb.balanceDuePaise || 0);
+      if (doc.remainingHeight(30) < 16) {
+        doc.startPage();
+        drawLedgerHeader(true);
+        drawPendingHeader();
+      }
+      doc.drawRect(m, doc.y, cw, 14, { stroke: [0.88, 0.9, 0.94], lineWidth: 0.35 });
+      const dueTxt =
+        (pb.overdueDays || 0) > 0
+          ? `${pb.dueDate || pb.billDate} (${pb.overdueDays}d overdue)`
+          : pb.dueDate || pb.billDate || '-';
+      const pVals = [
+        sanitizePdfText(pb.docNumber || ''),
+        sanitizePdfText(pb.billDate || ''),
+        sanitizePdfText(dueTxt),
+        formatRsPdf(pb.totalPaise, false),
+        formatRsPdf(pb.balanceDuePaise, false),
+      ];
+      let cx = m;
+      for (let i = 0; i < pCols.length; i++) {
+        doc.drawText(pVals[i].slice(0, 30), cx + 3, doc.y + 10, {
+          fontSize: fsSmall,
+          bold: i === 4,
+          align: pCols[i].a,
+          boxWidth: pCols[i].w - 6,
+        });
+        cx += pCols[i].w;
+      }
+      doc.y += 14;
+    }
+    doc.drawRect(m, doc.y, cw, 16, { fill: [0.973, 0.98, 0.988], stroke: [0.7, 0.75, 0.82], lineWidth: 0.5 });
+    doc.drawText('Total Pending Bill Balance Due', m + 4, doc.y + 11, { fontSize: fsSmall, bold: true });
+    doc.drawText(formatRsPdf(totalDuePending, true), m + cw * 0.62, doc.y + 11, {
+      fontSize: fsSmall,
+      bold: true,
+      align: 'RIGHT',
+      boxWidth: cw * 0.38 - 4,
+    });
+    doc.y += 24;
+    if (doc.remainingHeight(30) < 36) {
+      doc.startPage();
+      drawLedgerHeader(true);
+    }
+  }
+
   drawCols();
 
   for (const row of input.entries) {
