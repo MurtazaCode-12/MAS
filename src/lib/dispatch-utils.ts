@@ -6,6 +6,9 @@
 import { formatINR } from './money';
 import { CachedParty } from './offline-store';
 import { BillPrintData } from './printer';
+import type { EscPosStoreInfo } from './escpos-builder';
+import { loadWorkstationPrinterConfig } from './printer-config';
+import { downloadPdfBlob, generateVoucherPdfBlob, type PdfPageFormat } from './print-pdf';
 
 export function resolvePartyDispatchContacts(party?: Partial<CachedParty> | null): {
   whatsappNo: string;
@@ -71,7 +74,7 @@ export function formatBillDispatchMessage(opts: {
       `Balance Due: ${formatINR(due)}`,
       opts.dueDate ? `Due Date: ${opts.dueDate}` : null,
       ``,
-      `Kindly arrange settlement via NEFT/RTGS/UPI at your earliest convenience.`,
+      `Kindly arrange settlement via NEFT/RTGS/UPI at your earliest convenience. A PDF copy of this bill is included for your reference.`,
       ``,
       `Regards,`,
       opts.storeName,
@@ -132,6 +135,182 @@ export function dispatchViaWhatsApp(
     return { opened: false, copied: true };
   }
   return { opened: false, copied: false };
+}
+
+export interface WhatsAppPdfDispatchResult {
+  opened: boolean;
+  sharedFile: boolean;
+  downloadedPdf: boolean;
+  copiedMessage: boolean;
+  cancelled?: boolean;
+  filename: string;
+  format: PdfPageFormat;
+}
+
+export function buildBillPdfFilename(
+  bill: Pick<BillPrintData, 'invoiceType' | 'invoiceNumber'>,
+  format: PdfPageFormat = 'A4'
+): string {
+  const isTax = bill.invoiceType === 'PAKKA_GST';
+  const safeNum =
+    String(bill.invoiceNumber || 'Document')
+      .replace(/[^A-Za-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'Document';
+  return `${isTax ? 'TaxInvoice' : 'EstimateMemo'}_${safeNum}_${format}.pdf`;
+}
+
+export function resolveBillPdfFormat(
+  invoiceType: BillPrintData['invoiceType'],
+  override?: PdfPageFormat
+): PdfPageFormat {
+  if (override === 'A4' || override === 'A5') return override;
+  const cfg = loadWorkstationPrinterConfig();
+  if (invoiceType === 'PAKKA_GST') {
+    return cfg.taxInvoiceFormat === 'A5' ? 'A5' : 'A4';
+  }
+  return cfg.estimateMemoFormat === 'A4' ? 'A4' : 'A5';
+}
+
+export function isMobileShareEnvironment(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
+    navigator.userAgent || ''
+  );
+}
+
+/**
+ * Generates an English commercial PDF for the bill (Tax Invoice or Estimate Memo with strict zero-tax parity)
+ * and dispatches BOTH the PDF and the WhatsApp message together:
+ * - Mobile (Android/iOS): uses Web Share API with the PDF File + message caption together.
+ * - Desktop Browser / PWA / Tauri: triggers instant PDF download synchronously and opens WhatsApp chat
+ *   pre-filled with the message in the same click turn (zero popup-blocker interception).
+ */
+export async function dispatchBillWithPdfViaWhatsApp(opts: {
+  bill: BillPrintData;
+  phone?: string;
+  message?: string;
+  formatOverride?: PdfPageFormat;
+  storeMeta?: EscPosStoreInfo;
+}): Promise<WhatsAppPdfDispatchResult> {
+  const isTax = opts.bill.invoiceType === 'PAKKA_GST';
+  const pdfFormat = resolveBillPdfFormat(opts.bill.invoiceType, opts.formatOverride);
+  const filename = buildBillPdfFilename(opts.bill, pdfFormat);
+  const safeBill: BillPrintData = isTax
+    ? opts.bill
+    : { ...opts.bill, storeGstin: undefined, customerGstin: undefined };
+  const safeStoreMeta: EscPosStoreInfo = {
+    name: opts.storeMeta?.name || safeBill.storeName,
+    legalName: opts.storeMeta?.legalName,
+    address: opts.storeMeta?.address || safeBill.storeAddress,
+    phone: opts.storeMeta?.phone || safeBill.storePhone,
+    gstin: isTax ? opts.storeMeta?.gstin || safeBill.storeGstin : undefined,
+    stateName: opts.storeMeta?.stateName || safeBill.customerState,
+    stateCode: opts.storeMeta?.stateCode || safeBill.customerStateCode,
+  };
+
+  const { subject, body } = formatBillPrintDataMessage(safeBill);
+  const message = (opts.message || body).trim();
+  const targetPhone = opts.phone ?? safeBill.customerWhatsapp ?? safeBill.customerPhone;
+  const blob = generateVoucherPdfBlob(safeBill, pdfFormat, safeStoreMeta);
+
+  // Mobile native share sheet passes PDF attachment + caption text directly into WhatsApp mobile app
+  if (
+    isMobileShareEnvironment() &&
+    typeof File !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.canShare === 'function' &&
+    typeof navigator.share === 'function'
+  ) {
+    try {
+      const pdfFile = new File([blob], filename, { type: 'application/pdf' });
+      if (navigator.canShare({ files: [pdfFile] })) {
+        await navigator.share({
+          title: subject,
+          text: message,
+          files: [pdfFile],
+        });
+        return {
+          opened: true,
+          sharedFile: true,
+          downloadedPdf: false,
+          copiedMessage: false,
+          filename,
+          format: pdfFormat,
+        };
+      }
+    } catch (shareErr: any) {
+      if (shareErr?.name === 'AbortError') {
+        return {
+          opened: false,
+          sharedFile: false,
+          downloadedPdf: false,
+          copiedMessage: false,
+          cancelled: true,
+          filename,
+          format: pdfFormat,
+        };
+      }
+      // Non-abort share error falls through cleanly to PDF download + wa.me message
+    }
+  }
+
+  // Desktop / fallback: run synchronously inside the click gesture so Chrome/Edge never block window.open
+  let downloadedPdf = false;
+  try {
+    downloadPdfBlob(blob, filename);
+    downloadedPdf = true;
+  } catch {
+    downloadedPdf = false;
+  }
+
+  const normalized = normalizeIndianPhone(targetPhone);
+  if (normalized.length >= 10 && typeof window !== 'undefined') {
+    window.open(`https://wa.me/${normalized}?text=${encodeURIComponent(message)}`, '_blank');
+    return {
+      opened: true,
+      sharedFile: false,
+      downloadedPdf,
+      copiedMessage: false,
+      filename,
+      format: pdfFormat,
+    };
+  }
+
+  let copiedMessage = false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard) {
+    navigator.clipboard.writeText(message).catch(() => {});
+    copiedMessage = true;
+  }
+
+  return {
+    opened: false,
+    sharedFile: false,
+    downloadedPdf,
+    copiedMessage,
+    filename,
+    format: pdfFormat,
+  };
+}
+
+export function formatWhatsAppPdfToast(
+  res: WhatsAppPdfDispatchResult,
+  partyName?: string,
+  docLabel: string = 'Bill'
+): string | null {
+  if (res.cancelled) return null;
+  if (res.sharedFile) {
+    return `Shared ${docLabel} PDF (${res.filename}) & summary via Share Sheet.`;
+  }
+  if (res.opened && res.downloadedPdf) {
+    return `Downloaded ${res.filename} & opened WhatsApp for ${partyName || 'customer'} — attach the PDF with your message to send.`;
+  }
+  if (res.opened) {
+    return `Opened WhatsApp for ${partyName || 'customer'} (${res.filename}).`;
+  }
+  if (res.downloadedPdf) {
+    return `No WhatsApp # on file — downloaded ${res.filename} & copied message to clipboard!`;
+  }
+  return 'No WhatsApp # on file — bill summary copied to clipboard!';
 }
 
 export function dispatchViaEmail(

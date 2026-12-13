@@ -31,9 +31,16 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     activeStaff?.custom_permissions?.can_manage_staff
   );
 
+  const isStoreOnboardingAdmin = Boolean(
+    !profile?.store_id ||
+      isCompanyAdmin ||
+      ['OWNER', 'COMPANY_ADMIN', 'ADMIN'].includes(String(profile?.role || '').toUpperCase())
+  );
+
   const needsOnboarding = Boolean(
     profile &&
       !isStrictSuperAdmin &&
+      isStoreOnboardingAdmin &&
       (profile.has_completed_onboarding === false ||
         (!isTenantLoading &&
           activeStore?.id &&

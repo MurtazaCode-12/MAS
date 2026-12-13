@@ -7,7 +7,12 @@ import { BillPrintData } from '@/lib/printer';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
-import { formatBillPrintDataMessage, dispatchViaWhatsApp, dispatchViaEmail } from '@/lib/dispatch-utils';
+import {
+  formatBillPrintDataMessage,
+  dispatchBillWithPdfViaWhatsApp,
+  formatWhatsAppPdfToast,
+  dispatchViaEmail,
+} from '@/lib/dispatch-utils';
 
 interface KacchaReceiptModalProps {
   data: BillPrintData;
@@ -56,15 +61,17 @@ export default function KacchaReceiptModal({ data, onClose }: KacchaReceiptModal
     setTimeout(() => setFeedback(null), 3000);
   };
 
-  const handleWhatsApp = () => {
-    const { body } = formatBillPrintDataMessage(data);
-    const res = dispatchViaWhatsApp(data.customerWhatsapp || data.customerPhone, body);
-    setFeedback(
-      res.opened
-        ? `Opened WhatsApp for ${data.customerName}`
-        : 'No WhatsApp number on file — receipt summary copied to clipboard!'
-    );
-    setTimeout(() => setFeedback(null), 3000);
+  const handleWhatsApp = async () => {
+    const res = await dispatchBillWithPdfViaWhatsApp({
+      bill: data,
+      phone: data.customerWhatsapp || data.customerPhone,
+    });
+    const docLabel = data.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
+    const msg = formatWhatsAppPdfToast(res, data.customerName, docLabel);
+    if (msg) {
+      setFeedback(msg);
+      setTimeout(() => setFeedback(null), 5000);
+    }
   };
 
   const handleEmail = () => {
@@ -173,7 +180,7 @@ export default function KacchaReceiptModal({ data, onClose }: KacchaReceiptModal
               type="button"
               onClick={handleWhatsApp}
               className="bg-emerald-700 hover:bg-emerald-800 text-white px-2.5 py-1.5 rounded font-bold flex items-center space-x-1 cursor-pointer"
-              title="Send via WhatsApp (Alt+W)"
+              title="Send PDF & Message via WhatsApp (Alt+W)"
             >
               <MessageCircle className="w-3.5 h-3.5" />
               <span>Alt+W</span>

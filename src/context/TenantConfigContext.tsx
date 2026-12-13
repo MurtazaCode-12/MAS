@@ -172,11 +172,26 @@ interface TenantConfigContextType {
 
 const TenantConfigContext = createContext<TenantConfigContextType | null>(null);
 
+const UNPROVISIONED_TENANT: TenantStore = {
+  ...INITIAL_DEFAULT_TENANT,
+  id: '',
+  code: '',
+  name: '',
+  legal_name: '',
+  trade_name: '',
+  license_status: 'PENDING_ONBOARDING',
+  onboarding_completed: false,
+};
+
 export function TenantConfigProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { user, isAuthInitialized, isSuperAdmin } = useAuth();
-  const [activeStore, setActiveStore] = useState<TenantStore>(INITIAL_DEFAULT_TENANT);
-  const [storesList, setStoresList] = useState<TenantStore[]>([INITIAL_DEFAULT_TENANT]);
+  const [activeStore, setActiveStore] = useState<TenantStore>(() =>
+    isSupabaseConfigured() ? UNPROVISIONED_TENANT : INITIAL_DEFAULT_TENANT
+  );
+  const [storesList, setStoresList] = useState<TenantStore[]>(() =>
+    isSupabaseConfigured() ? [] : [INITIAL_DEFAULT_TENANT]
+  );
   const [entitlementOverrides, setEntitlementOverrides] = useState<StoreEntitlementOverride[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [activeSupportSession, setActiveSupportSession] = useState<ActiveSupportSession | null>(() => {
@@ -369,6 +384,8 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
       return null;
     }
     if (!user?.id) {
+      setActiveStore(UNPROVISIONED_TENANT);
+      setActiveSupportSession(null);
       setStoresList([]);
       setEntitlementOverrides([]);
       setIsLoading(false);
@@ -470,10 +487,20 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
           await fetchEntitlementOverrides(selected.id);
         } else {
           setStoresList(scopedList);
+          setActiveStore(UNPROVISIONED_TENANT);
           setEntitlementOverrides([]);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('mas_active_store_id');
+          }
         }
       } else {
         setStoresList([]);
+        if (!storesRes.error) {
+          setActiveStore(UNPROVISIONED_TENANT);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('mas_active_store_id');
+          }
+        }
         setEntitlementOverrides([]);
       }
     } catch (err) {

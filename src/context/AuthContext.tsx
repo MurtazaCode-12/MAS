@@ -306,6 +306,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       if (typeof window !== 'undefined') {
         window.sessionStorage.clear();
+        window.localStorage.removeItem('mas_active_store_id');
       }
       hasLoadedProfileForUserIdRef.current = null;
       setUser(null);
@@ -400,6 +401,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (data.user) {
+        if (typeof window !== 'undefined') {
+          // Clear any cached store ID from a prior user on this workstation before hydrating the signed-in tenant
+          window.localStorage.removeItem('mas_active_store_id');
+        }
         lastActivityRef.current = Date.now();
         setUser(data.user);
         setSession(data.session);
@@ -478,6 +483,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (data.user) {
+        if (typeof window !== 'undefined') {
+          // Clear any cached store ID from a prior user on this workstation before hydrating the signed-in tenant
+          window.localStorage.removeItem('mas_active_store_id');
+        }
         lastActivityRef.current = Date.now();
         setUser(data.user);
         setSession(data.session);

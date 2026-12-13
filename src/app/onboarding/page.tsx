@@ -7,6 +7,8 @@ import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig, DEFAULT_ENABLED_MODULES } from '@/context/TenantConfigContext';
 import { MasLogo } from '@/components/BrandLogo';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
+import { pickOnboardingTargetStore } from '@/lib/onboarding-utils';
 import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
 import { 
   Building2, 
@@ -55,14 +57,27 @@ export default function OnboardingPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const { user, profile, refreshProfile } = useAuth();
-  const { activeStore, applyStoreSnapshot, refreshTenantConfig } = useTenantConfig();
+  const { activeStore, storesList, applyStoreSnapshot, refreshTenantConfig } = useTenantConfig();
+
+  const hasLiveActiveStore = Boolean(
+    activeStore?.id &&
+      activeStore.id !== INITIAL_MOCK_STORE.id &&
+      (storesList.some((s) => s.id === activeStore.id) || !isSupabaseConfigured())
+  );
 
   const isExistingPendingStore = Boolean(
-    activeStore?.id &&
-    (activeStore.license_status === 'PENDING_ONBOARDING' ||
-      activeStore.onboarding_completed === false ||
-      (profile?.store_id && profile.store_id === activeStore.id))
+    hasLiveActiveStore &&
+      (activeStore.license_status === 'PENDING_ONBOARDING' ||
+        activeStore.onboarding_completed === false ||
+        profile?.has_completed_onboarding === false ||
+        (profile?.store_id && profile.store_id === activeStore.id))
   );
+
+  useEffect(() => {
+    if (isSupabaseConfigured() && user?.id) {
+      void refreshTenantConfig();
+    }
+  }, [user?.id, refreshTenantConfig]);
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [isSaving, setIsSaving] = useState(false);
@@ -314,8 +329,58 @@ export default function OnboardingPage() {
         upi_id: upiId.trim(),
       };
 
-      // 2. Determine existing provisioned store vs brand-new self-signup tenant
-      let storeId = activeStore?.id || profile?.store_id || '';
+      // 2. Resolve authoritative store from live user_stores (never trust unverified fallback/mock store IDs)
+      let storeId = '';
+      if (isSupabaseConfigured() && supabase) {
+        const { data: memRows, error: memErr } = await supabase
+          .from('user_stores')
+          .select('store_id, role, is_active, member_status')
+          .eq('user_id', effectiveUserId)
+          .eq('is_active', true)
+          .limit(20);
+
+        if (memErr) {
+          throw new Error(memErr.message || 'Unable to verify organization membership.');
+        }
+
+        const memStoreIds = Array.from(
+          new Set((memRows || []).map((m: any) => m.store_id).filter(Boolean))
+        );
+
+        let memStores: any[] = [];
+        if (memStoreIds.length > 0) {
+          const { data: storeRows } = await supabase
+            .from('stores')
+            .select(
+              'id, name, legal_name, trade_name, gstin, state_code, state, city, full_address, address_line1, pincode, license_status, onboarding_completed, track_stock'
+            )
+            .in('id', memStoreIds);
+          memStores = storeRows || [];
+        }
+
+        const resolvedTarget = pickOnboardingTargetStore({
+          memberships: memRows || [],
+          stores: memStores,
+          preferredStoreId:
+            activeStore?.id && activeStore.id !== INITIAL_MOCK_STORE.id
+              ? activeStore.id
+              : profile?.store_id,
+        });
+
+        if (resolvedTarget.status === 'STAFF_ONLY') {
+          throw new Error(
+            'Your account is linked as staff under an existing organization. Only a Store Owner or Company Admin can complete company setup — please contact your company administrator.'
+          );
+        }
+
+        storeId = resolvedTarget.storeId;
+      } else {
+        storeId =
+          activeStore?.id && activeStore.id !== INITIAL_MOCK_STORE.id
+            ? activeStore.id
+            : profile?.store_id || '';
+      }
+
       if (!storeId) {
         const storeCode = (companyName.replace(/[^A-Za-z0-9]/g, '').substring(0, 6) || 'ORG').toUpperCase();
         const { data: rpcRes, error: rpcErr } = await supabase.rpc('onboard_new_tenant_atomic', {
@@ -809,13 +874,6 @@ export default function OnboardingPage() {
             <p className="text-[10px] text-slate-500">
               * If you choose not to set a PIN right now, you can configure it later in <strong>Settings & Admin</strong>.
             </p>
-
-            {errorMsg && (
-              <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs p-3 rounded flex items-center space-x-2">
-                <AlertCircle className="w-4 h-4 text-rose-400 flex-shrink-0" />
-                <span>{errorMsg}</span>
-              </div>
-            )}
 
             <div className="pt-6 flex items-center justify-between border-t border-slate-800">
               <button

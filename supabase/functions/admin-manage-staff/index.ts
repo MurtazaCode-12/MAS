@@ -144,7 +144,7 @@ serve(async (req: Request) => {
         email,
         password: password || crypto.randomUUID(),
         email_confirm: true,
-        user_metadata: { full_name: fullName },
+        user_metadata: { full_name: fullName, onboarding_completed: true },
       });
 
       if (createdUserRes?.user) {
@@ -180,7 +180,7 @@ serve(async (req: Request) => {
       }
 
       await supabaseAdmin.from('profiles').upsert(
-        { id: employeeUserId, email, full_name: fullName, phone },
+        { id: employeeUserId, email, full_name: fullName, phone, onboarding_completed: true },
         { onConflict: 'id' }
       );
 

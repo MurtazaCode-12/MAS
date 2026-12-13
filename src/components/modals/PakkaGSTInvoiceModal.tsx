@@ -8,7 +8,12 @@ import { BillPrintData } from '@/lib/printer';
 import { PrintPaperFormat, loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
-import { formatBillPrintDataMessage, dispatchViaWhatsApp, dispatchViaEmail } from '@/lib/dispatch-utils';
+import {
+  formatBillPrintDataMessage,
+  dispatchBillWithPdfViaWhatsApp,
+  formatWhatsAppPdfToast,
+  dispatchViaEmail,
+} from '@/lib/dispatch-utils';
 import { useBusinessIdentity } from '@/config/business-identity';
 import { MasLogo } from '@/components/BrandLogo';
 
@@ -105,17 +110,20 @@ export default function PakkaGSTInvoiceModal({ data, onClose }: PakkaGSTInvoiceM
 
   const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
 
-  const handleDispatchWhatsApp = () => {
-    const { body } = formatBillPrintDataMessage({ ...data, storeName });
-    const res = dispatchViaWhatsApp(data.customerWhatsapp || data.customerPhone, body);
-    setDispatchFeedback(
-      res.opened
-        ? `Opened WhatsApp for ${data.customerName}`
-        : res.copied
-        ? 'No WhatsApp number on file — formatted bill summary copied to clipboard!'
-        : null
-    );
-    setTimeout(() => setDispatchFeedback(null), 3500);
+  const handleDispatchWhatsApp = async () => {
+    const pdfLayout: 'A4' | 'A5' = printLayout === 'A5' ? 'A5' : 'A4';
+    const res = await dispatchBillWithPdfViaWhatsApp({
+      bill: { ...data, storeName },
+      phone: data.customerWhatsapp || data.customerPhone,
+      formatOverride: pdfLayout,
+      storeMeta,
+    });
+    const docLabel = data.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
+    const msg = formatWhatsAppPdfToast(res, data.customerName, docLabel);
+    if (msg) {
+      setDispatchFeedback(msg);
+      setTimeout(() => setDispatchFeedback(null), 5000);
+    }
   };
 
   const handleDispatchEmail = () => {
@@ -243,7 +251,7 @@ export default function PakkaGSTInvoiceModal({ data, onClose }: PakkaGSTInvoiceM
               type="button"
               onClick={handleDispatchWhatsApp}
               className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs px-2.5 py-1.5 rounded-md flex items-center space-x-1 font-bold transition-colors cursor-pointer"
-              title="Send Bill via WhatsApp (Alt+W)"
+              title="Send PDF & Message via WhatsApp (Alt+W)"
             >
               <MessageCircle className="w-3.5 h-3.5" />
               <span>WhatsApp</span>

@@ -39,7 +39,13 @@ import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { paymentPayloadSchema, formatZodError } from '@/lib/validators';
 import { BillPrintData } from '@/lib/printer';
-import { dispatchViaWhatsApp, dispatchViaEmail, resolvePartyDispatchContacts } from '@/lib/dispatch-utils';
+import {
+  dispatchBillWithPdfViaWhatsApp,
+  formatBillPrintDataMessage,
+  formatWhatsAppPdfToast,
+  dispatchViaEmail,
+  resolvePartyDispatchContacts,
+} from '@/lib/dispatch-utils';
 import {
   buildFollowupMessage,
   formatFollowupTimestamp,
@@ -867,6 +873,73 @@ function InvoicesPageContent() {
     }
   };
 
+  const buildMasterInvoicePrintData = useCallback(
+    (inv: MasterInvoiceRecord, opts?: { isDuplicate?: boolean; printCount?: number }): BillPrintData => {
+      const isTax = inv.invoice_type === 'PAKKA_GST';
+      const fallbackAddress = `${INITIAL_MOCK_STORE.address_line1}, ${INITIAL_MOCK_STORE.city}, ${INITIAL_MOCK_STORE.state} - ${INITIAL_MOCK_STORE.pincode}`;
+      const lineItems =
+        inv.invoice_items && inv.invoice_items.length > 0
+          ? inv.invoice_items.map((it) => ({
+              name: it.description,
+              uom: it.uom_code || 'PCS',
+              qty: it.quantity_billed,
+              unitRatePaise: it.unit_rate_paise,
+              discountPaise: it.discount_amount_paise,
+              taxablePaise: it.taxable_value_paise,
+              gstRate: isTax ? it.gst_rate : 0,
+              totalPaise: it.total_item_paise,
+              hsn: isTax ? it.hsn_code : undefined,
+            }))
+          : [
+              {
+                name: inv.is_opening_bill
+                  ? `Opening Balance B/F (#${inv.invoice_number})`
+                  : `${isTax ? 'Tax Invoice' : 'Estimate Memo'} #${inv.invoice_number}`,
+                uom: 'PCS',
+                qty: 1,
+                unitRatePaise: inv.total_paise,
+                discountPaise: 0,
+                taxablePaise: isTax ? inv.taxable_paise : inv.total_paise,
+                gstRate: 0,
+                totalPaise: inv.total_paise,
+              },
+            ];
+
+      return {
+        invoiceNumber: inv.invoice_number,
+        invoiceType: inv.invoice_type,
+        invoiceDate: inv.invoice_date,
+        storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+        storeAddress: activeStore?.full_address || fallbackAddress,
+        storePhone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
+        storeGstin: isTax ? activeStore?.gstin || INITIAL_MOCK_STORE.gstin : undefined,
+        customerName: inv.party_name,
+        customerPhone: inv.party_phone,
+        customerWhatsapp: inv.party_whatsapp || inv.party_phone,
+        customerEmail: inv.party_email,
+        isDuplicate: opts?.isDuplicate ?? false,
+        printCount: opts?.printCount ?? inv.print_count,
+        items: lineItems,
+        subtotalPaise: inv.subtotal_paise,
+        discountPaise: inv.discount_paise,
+        packingChargesPaise: inv.packing_charges_paise || 0,
+        freightChargesPaise: inv.freight_charges_paise || 0,
+        taxablePaise: isTax ? inv.taxable_paise : 0,
+        cgstPaise: isTax ? inv.cgst_paise : 0,
+        sgstPaise: isTax ? inv.sgst_paise : 0,
+        igstPaise: isTax ? inv.igst_paise : 0,
+        roundOffPaise: inv.round_off_paise,
+        totalPaise: inv.total_paise,
+        paymentMode: inv.payment_status === 'PAID' ? 'PAID' : 'CREDIT',
+        balanceDuePaise: inv.balance_amount_paise,
+        transporterName: inv.transporter_name,
+        lrNumber: inv.lr_number,
+        vehicleNumber: inv.vehicle_number,
+      };
+    },
+    [activeStore]
+  );
+
   const recordAndOpenPrint = async (inv: MasterInvoiceRecord, isDuplicate: boolean) => {
     try {
       if (isSupabaseConfigured() && supabase) {
@@ -882,42 +955,10 @@ function InvoicesPageContent() {
         )
       );
 
-      const printPayload: BillPrintData = {
-        invoiceNumber: inv.invoice_number,
-        invoiceType: inv.invoice_type,
-        invoiceDate: inv.invoice_date,
-        storeName: activeStore?.name || INITIAL_MOCK_STORE.name,
-        storeAddress: activeStore?.full_address || `${INITIAL_MOCK_STORE.address_line1}, ${INITIAL_MOCK_STORE.city}, ${INITIAL_MOCK_STORE.state} - ${INITIAL_MOCK_STORE.pincode}`,
-        storePhone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
-        storeGstin: activeStore?.gstin || INITIAL_MOCK_STORE.gstin,
-        customerName: inv.party_name,
-        customerPhone: inv.party_phone,
-        customerWhatsapp: inv.party_whatsapp || inv.party_phone,
-        customerEmail: inv.party_email,
+      const printPayload = buildMasterInvoicePrintData(inv, {
         isDuplicate,
         printCount: inv.print_count + 1,
-        items: (inv.invoice_items || []).map((it) => ({
-          name: it.description,
-          uom: it.uom_code || 'PCS',
-          qty: it.quantity_billed,
-          unitRatePaise: it.unit_rate_paise,
-          discountPaise: it.discount_amount_paise,
-          taxablePaise: it.taxable_value_paise,
-          gstRate: it.gst_rate,
-          totalPaise: it.total_item_paise,
-          hsn: it.hsn_code,
-        })),
-        subtotalPaise: inv.subtotal_paise,
-        discountPaise: inv.discount_paise,
-        taxablePaise: inv.taxable_paise,
-        cgstPaise: inv.cgst_paise,
-        sgstPaise: inv.sgst_paise,
-        igstPaise: inv.igst_paise,
-        roundOffPaise: inv.round_off_paise,
-        totalPaise: inv.total_paise,
-        paymentMode: inv.payment_status === 'PAID' ? 'PAID' : 'CREDIT',
-        balanceDuePaise: inv.balance_amount_paise,
-      };
+      });
 
       setShowDuplicatePrompt(null);
       setPrintData(printPayload);
@@ -1227,22 +1268,37 @@ function InvoicesPageContent() {
       return;
     }
 
-    const { body, invoiceIds } = buildInvoiceFollowupPayload(inv);
-    const res = dispatchViaWhatsApp(cleanPhone, body);
+    const billPrintData = buildMasterInvoicePrintData(inv);
+    const isUnpaid = inv.balance_amount_paise > 0;
+    const followupPayload = isUnpaid ? buildInvoiceFollowupPayload(inv) : null;
+    const body = followupPayload
+      ? followupPayload.body
+      : formatBillPrintDataMessage(billPrintData).body;
+
+    const res = await dispatchBillWithPdfViaWhatsApp({
+      bill: billPrintData,
+      phone: cleanPhone,
+      message: body,
+    });
+    const docLabel = inv.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
+    const toastMsg = formatWhatsAppPdfToast(res, inv.party_name, docLabel);
+
     if (res.opened) {
-      const storeId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
-      const logged = await recordFollowupSent({
-        queryClient,
-        storeId,
-        partyId: inv.party_id,
-        invoiceIds,
-        channel: 'WHATSAPP',
-      });
-      applyFollowupBadgeUpdate(inv.party_id, logged.followupAt, 'WHATSAPP');
+      if (isUnpaid && followupPayload) {
+        const storeId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
+        const logged = await recordFollowupSent({
+          queryClient,
+          storeId,
+          partyId: inv.party_id,
+          invoiceIds: followupPayload.invoiceIds,
+          channel: 'WHATSAPP',
+        });
+        applyFollowupBadgeUpdate(inv.party_id, logged.followupAt, 'WHATSAPP');
+      }
       setReminderModalInvoice(null);
-      showFlash(`Opening WhatsApp follow-up for ${inv.party_name}...`);
+      if (toastMsg) showFlash(toastMsg);
     } else {
-      showFlash('Could not open WhatsApp — follow-up summary copied to clipboard!', 'warning');
+      showFlash(toastMsg || 'Could not open WhatsApp — summary copied to clipboard!', 'warning');
     }
   };
 
@@ -2076,18 +2132,18 @@ function InvoicesPageContent() {
                                 <RefreshCw className="w-4 h-4" />
                               </button>
                             )}
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleSendWhatsAppReminder(inv);
+                              }}
+                              className="min-h-[44px] min-w-[44px] lg:min-h-[32px] lg:min-w-[32px] inline-flex items-center justify-center hover:bg-[#ECFDF5] rounded-lg text-[#047857] cursor-pointer"
+                              title="Send Bill PDF & Message via WhatsApp (Alt+W)"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                            </button>
                             {inv.balance_amount_paise > 0 && (
                               <>
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSendWhatsAppReminder(inv);
-                                  }}
-                                  className="min-h-[44px] min-w-[44px] lg:min-h-[32px] lg:min-w-[32px] inline-flex items-center justify-center hover:bg-[#ECFDF5] rounded-lg text-[#047857] cursor-pointer"
-                                  title="Send WhatsApp Reminder (Alt+W)"
-                                >
-                                  <MessageCircle className="w-4 h-4" />
-                                </button>
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -2983,6 +3039,15 @@ function InvoicesPageContent() {
               </button>
 
               <div className="flex items-center space-x-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSendWhatsAppReminder(detailInvoice)}
+                  className="px-3 py-1.5 bg-[#ECFDF5] hover:bg-emerald-100 border border-emerald-300 text-[#047857] rounded font-semibold text-xs flex items-center space-x-1 cursor-pointer"
+                  title="Download PDF & Send via WhatsApp (Alt+W)"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>WhatsApp PDF</span>
+                </button>
                 <button
                   onClick={() => openRecoveryModal(detailInvoice)}
                   className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded font-semibold text-xs"

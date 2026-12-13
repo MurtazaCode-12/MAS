@@ -2811,3 +2811,256 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(extractedRaw.includes('8302'), true);
   });
 });
+
+describe('Onboarding Store Resolution & Provisioning Guards', () => {
+  const { pickOnboardingTargetStore, isAdminOnboardingRole } = loadTsModule('src/lib/onboarding-utils.ts');
+
+  test('ignores stale or mock fallback storeId when user has zero active memberships', () => {
+    const res = pickOnboardingTargetStore({
+      memberships: [],
+      stores: [],
+      preferredStoreId: 'a0000000-0000-0000-0000-000000000001',
+    });
+    assert.equal(res.status, 'NEEDS_PROVISION');
+    assert.equal(res.storeId, '');
+  });
+
+  test('resolves active COMPANY_ADMIN / OWNER membership even when preferredStoreId points elsewhere', () => {
+    const res = pickOnboardingTargetStore({
+      memberships: [
+        { store_id: '37791284-fcc7-46d4-ac45-5faffd857037', role: 'COMPANY_ADMIN', is_active: true, member_status: 'ACTIVE' },
+      ],
+      stores: [
+        { id: '37791284-fcc7-46d4-ac45-5faffd857037', name: 'Accurate Manufacturing', license_status: 'ACTIVE', onboarding_completed: true },
+      ],
+      preferredStoreId: 'a0000000-0000-0000-0000-000000000001',
+    });
+    assert.equal(res.status, 'READY');
+    assert.equal(res.storeId, '37791284-fcc7-46d4-ac45-5faffd857037');
+    assert.equal(res.role, 'COMPANY_ADMIN');
+    assert.equal(res.store?.name, 'Accurate Manufacturing');
+  });
+
+  test('prioritizes PENDING_ONBOARDING / un-onboarded store when admin belongs to multiple stores', () => {
+    const res = pickOnboardingTargetStore({
+      memberships: [
+        { store_id: 'store-active', role: 'OWNER', is_active: true, member_status: 'ACTIVE' },
+        { store_id: 'store-pending', role: 'company_admin', is_active: true, member_status: 'ACTIVE' },
+      ],
+      stores: [
+        { id: 'store-active', name: 'Active Co', license_status: 'ACTIVE', onboarding_completed: true },
+        { id: 'store-pending', name: 'HTC', license_status: 'PENDING_ONBOARDING', onboarding_completed: false },
+      ],
+      preferredStoreId: 'store-active',
+    });
+    assert.equal(res.status, 'READY');
+    assert.equal(res.storeId, 'store-pending');
+    assert.equal(res.role, 'COMPANY_ADMIN');
+  });
+
+  test('returns STAFF_ONLY for non-admin employees and skips inactive memberships', () => {
+    const res = pickOnboardingTargetStore({
+      memberships: [
+        { store_id: 'store-revoked-admin', role: 'OWNER', is_active: false, member_status: 'SUSPENDED' },
+        { store_id: 'store-staff', role: 'CASHIER', is_active: true, member_status: 'ACTIVE' },
+      ],
+      stores: [
+        { id: 'store-staff', name: 'Retail Store', license_status: 'ACTIVE', onboarding_completed: true },
+      ],
+    });
+    assert.equal(res.status, 'STAFF_ONLY');
+    assert.equal(res.storeId, 'store-staff');
+    assert.equal(isAdminOnboardingRole('CASHIER'), false);
+    assert.equal(isAdminOnboardingRole('company_admin'), true);
+  });
+
+  test('migration 1020 preserves role authorization and ends with PostgREST schema reload', () => {
+    const sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1020_fix_onboarding_store_resolution.sql'),
+      'utf8'
+    );
+    assert.equal(sql.includes('FORBIDDEN: Only Store Owner or Company Admin may complete onboarding.'), true);
+    assert.equal(sql.includes("UPPER(BTRIM(COALESCE(us.role, ''))) IN ('OWNER', 'COMPANY_ADMIN', 'ADMIN')"), true);
+    assert.equal(sql.trim().endsWith("NOTIFY pgrst, 'reload schema';"), true);
+  });
+});
+
+describe('WhatsApp Bill PDF & Message Combined Dispatch', () => {
+  const {
+    buildBillPdfFilename,
+    resolveBillPdfFormat,
+    dispatchBillWithPdfViaWhatsApp,
+    formatWhatsAppPdfToast,
+  } = loadTsModule('src/lib/dispatch-utils.ts');
+
+  const baseTaxBill = {
+    invoiceNumber: 'INV/26-27/0042',
+    invoiceType: 'PAKKA_GST',
+    invoiceDate: '2026-12-13',
+    storeName: 'Mcodes Hardware',
+    storeAddress: '12 Market Road, Pune - 411001',
+    storePhone: '9820000000',
+    storeGstin: '27AAPFU0939F1ZV',
+    customerName: 'Apex Traders',
+    customerWhatsapp: '9876543210',
+    items: [
+      {
+        name: 'Heavy Hinge 4 Inch',
+        uom: 'PCS',
+        qty: 10,
+        unitRatePaise: 10000,
+        discountPaise: 0,
+        taxablePaise: 100000,
+        gstRate: 18,
+        totalPaise: 118000,
+        hsn: '8302',
+      },
+    ],
+    subtotalPaise: 100000,
+    discountPaise: 0,
+    taxablePaise: 100000,
+    cgstPaise: 9000,
+    sgstPaise: 9000,
+    igstPaise: 0,
+    roundOffPaise: 0,
+    totalPaise: 118000,
+    paymentMode: 'CREDIT',
+    balanceDuePaise: 118000,
+  };
+
+  test('formats safe Tax Invoice & Estimate Memo filenames and resolves PDF layout cleanly', () => {
+    assert.equal(
+      buildBillPdfFilename({ invoiceType: 'PAKKA_GST', invoiceNumber: 'INV/26-27/0042' }, 'A4'),
+      'TaxInvoice_INV_26-27_0042_A4.pdf'
+    );
+    assert.equal(
+      buildBillPdfFilename({ invoiceType: 'KACCHA_ESTIMATE', invoiceNumber: 'EST/26-27/0019' }, 'A5'),
+      'EstimateMemo_EST_26-27_0019_A5.pdf'
+    );
+    assert.equal(resolveBillPdfFormat('PAKKA_GST'), 'A4');
+    assert.equal(resolveBillPdfFormat('KACCHA_ESTIMATE'), 'A5');
+    assert.equal(resolveBillPdfFormat('KACCHA_ESTIMATE', 'A4'), 'A4');
+  });
+
+  test('desktop WhatsApp dispatch downloads bill PDF blob and opens wa.me message together', async () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevNavigator = globalThis.navigator;
+    const prevCreateObj = URL.createObjectURL;
+    const prevRevokeObj = URL.revokeObjectURL;
+
+    let openedUrl = '';
+    let downloadedName = '';
+    let downloadedBlob = null;
+    let clicked = false;
+
+    try {
+      globalThis.window = {
+        open(url) {
+          openedUrl = String(url);
+        },
+        localStorage: {
+          getItem: () => null,
+        },
+      };
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0' },
+      });
+      URL.createObjectURL = (blob) => {
+        downloadedBlob = blob;
+        return 'blob:test-pdf-url';
+      };
+      URL.revokeObjectURL = () => {};
+      globalThis.document = {
+        createElement: () => ({
+          href: '',
+          download: '',
+          style: {},
+          click() {
+            clicked = true;
+          },
+          set setDownload(v) {
+            downloadedName = v;
+          },
+        }),
+        body: {
+          appendChild(el) {
+            downloadedName = el.download;
+          },
+          removeChild() {},
+        },
+      };
+
+      const res = await dispatchBillWithPdfViaWhatsApp({ bill: baseTaxBill });
+      assert.equal(res.opened, true);
+      assert.equal(res.downloadedPdf, true);
+      assert.equal(clicked, true);
+      assert.equal(res.filename, 'TaxInvoice_INV_26-27_0042_A4.pdf');
+      assert.equal(downloadedName, 'TaxInvoice_INV_26-27_0042_A4.pdf');
+      assert.equal(downloadedBlob?.type, 'application/pdf');
+      const header = await downloadedBlob.slice(0, 8).text();
+      assert.equal(header.startsWith('%PDF-'), true);
+      assert.equal(openedUrl.startsWith('https://wa.me/919876543210?text='), true);
+      const decodedUrl = decodeURIComponent(openedUrl);
+      assert.equal(decodedUrl.includes('Tax Invoice summary'), true);
+      assert.equal(decodedUrl.includes('Document #: INV/26-27/0042'), true);
+
+      const toast = formatWhatsAppPdfToast(res, 'Apex Traders', 'Tax Invoice');
+      assert.equal(toast.includes('TaxInvoice_INV_26-27_0042_A4.pdf'), true);
+      assert.equal(toast.includes('opened WhatsApp'), true);
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+      URL.createObjectURL = prevCreateObj;
+      URL.revokeObjectURL = prevRevokeObj;
+    }
+  });
+
+  test('mobile Web Share dispatch passes PDF File and message together via navigator.share', async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    let sharedPayload = null;
+
+    try {
+      globalThis.window = { localStorage: { getItem: () => null } };
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0.0.0 Mobile',
+          canShare: ({ files }) => Array.isArray(files) && files.length === 1,
+          share: async (payload) => {
+            sharedPayload = payload;
+          },
+        },
+      });
+
+      const memoBill = {
+        ...baseTaxBill,
+        invoiceNumber: 'EST/26-27/0010',
+        invoiceType: 'KACCHA_ESTIMATE',
+        cgstPaise: 0,
+        sgstPaise: 0,
+        igstPaise: 0,
+        taxablePaise: 0,
+        totalPaise: 100000,
+        balanceDuePaise: 100000,
+      };
+      const res = await dispatchBillWithPdfViaWhatsApp({ bill: memoBill });
+      assert.equal(res.opened, true);
+      assert.equal(res.sharedFile, true);
+      assert.equal(res.filename, 'EstimateMemo_EST_26-27_0010_A5.pdf');
+      assert.equal(sharedPayload.files.length, 1);
+      assert.equal(sharedPayload.files[0].name, 'EstimateMemo_EST_26-27_0010_A5.pdf');
+      assert.equal(sharedPayload.files[0].type, 'application/pdf');
+      assert.equal(sharedPayload.text.includes('Estimate Memo summary'), true);
+      assert.equal(sharedPayload.text.includes('Document #: EST/26-27/0010'), true);
+      const pdfStr = await sharedPayload.files[0].text();
+      assert.equal(pdfStr.includes('GSTIN'), false);
+    } finally {
+      globalThis.window = prevWindow;
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+    }
+  });
+});

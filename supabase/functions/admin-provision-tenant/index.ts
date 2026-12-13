@@ -196,6 +196,7 @@ serve(async (req: Request) => {
           email: ownerEmail,
           full_name: ownerName || companyName,
           phone: ownerPhone,
+          onboarding_completed: licenseStatus === 'ACTIVE',
         },
         { onConflict: 'id' }
       );

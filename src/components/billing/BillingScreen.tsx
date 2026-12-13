@@ -85,7 +85,8 @@ import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
 import {
   resolvePartyDispatchContacts,
   formatBillPrintDataMessage,
-  dispatchViaWhatsApp,
+  dispatchBillWithPdfViaWhatsApp,
+  formatWhatsAppPdfToast,
   dispatchViaEmail,
 } from '@/lib/dispatch-utils';
 import { getBusinessIdentity } from '@/config/business-identity';
@@ -1334,21 +1335,23 @@ export default function BillingScreen() {
     }
   });
 
-  const handleDispatchBillWhatsApp = (targetBill?: BillPrintData | null) => {
+  const handleDispatchBillWhatsApp = async (targetBill?: BillPrintData | null) => {
     const bill = targetBill || lastSavedBillData || (items.length > 0 ? buildPrintData() : null);
     if (!bill) {
       setAlertMessage('Save or add items to a bill before sending via WhatsApp.');
       setTimeout(() => setAlertMessage(null), 3000);
       return;
     }
-    const { body } = formatBillPrintDataMessage(bill);
-    const res = dispatchViaWhatsApp(bill.customerWhatsapp || bill.customerPhone, body);
-    setAlertMessage(
-      res.opened
-        ? `Opened WhatsApp dispatch for #${bill.invoiceNumber} (${bill.customerName})`
-        : 'No WhatsApp # on file — bill summary copied to clipboard!'
-    );
-    setTimeout(() => setAlertMessage(null), 3500);
+    const res = await dispatchBillWithPdfViaWhatsApp({
+      bill,
+      phone: bill.customerWhatsapp || bill.customerPhone,
+    });
+    const docLabel = bill.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
+    const msg = formatWhatsAppPdfToast(res, `${bill.customerName} (#${bill.invoiceNumber})`, docLabel);
+    if (msg) {
+      setAlertMessage(msg);
+      setTimeout(() => setAlertMessage(null), 5000);
+    }
   };
 
   const handleDispatchBillEmail = (targetBill?: BillPrintData | null) => {
@@ -3339,7 +3342,7 @@ export default function BillingScreen() {
               type="button"
               onClick={() => handleDispatchBillWhatsApp(lastSavedBillData)}
               className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold text-[11px] flex items-center space-x-1 cursor-pointer"
-              title="Send Saved Bill via WhatsApp (Alt+W)"
+              title="Send Saved Bill PDF & Message via WhatsApp (Alt+W)"
             >
               <MessageCircle className="w-3 h-3" />
               <span>WhatsApp (Alt+W)</span>
@@ -4573,7 +4576,7 @@ export default function BillingScreen() {
                 onClick={() => handleDispatchBillWhatsApp()}
                 disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
                 className="min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-50 text-[#0F172A] font-medium px-2 rounded-[6px] flex items-center justify-center gap-1 text-[12px] cursor-pointer transition-colors"
-                title={canDispatchWhatsApp ? 'Send via WhatsApp (Alt+W)' : 'WhatsApp dispatch disabled by plan/entitlements'}
+                title={canDispatchWhatsApp ? 'Send PDF & Message via WhatsApp (Alt+W)' : 'WhatsApp dispatch disabled by plan/entitlements'}
               >
                 <MessageCircle className="w-3.5 h-3.5 text-[#047857]" />
                 <span className="truncate">WhatsApp</span>
