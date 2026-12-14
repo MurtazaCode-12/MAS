@@ -3182,3 +3182,301 @@ describe('Unified WhatsApp PDF Sharing (Private Storage + 30-Day Signed URLs)', 
     assert.equal(sql.trim().endsWith("NOTIFY pgrst, 'reload schema';"), true);
   });
 });
+
+describe('AI Scan Bill / Memo (Matching, Decimal Math & Security Contracts)', () => {
+  test('matches parties by exact GSTIN, normalized phone, fuzzy name, or unmatched fallback', () => {
+    const scanUtils = loadTsModule('src/lib/scan-bill-utils.ts');
+    const catalogParties = [
+      {
+        id: '10000000-0000-4000-8000-000000000001',
+        code: 'CASH-COUNTER',
+        name: 'Counter Cash Customer',
+        is_cash_counter: true,
+        state_code: '27',
+        is_active: true,
+      },
+      {
+        id: '10000000-0000-4000-8000-000000000002',
+        code: 'P-001',
+        name: 'Shree Ganesh Electricals',
+        trade_name: 'Shree Ganesh Traders',
+        gstin: '27ABCDE1234F1Z5',
+        phone: '+91 98765 43210',
+        state_code: '27',
+        is_active: true,
+      },
+      {
+        id: '10000000-0000-4000-8000-000000000003',
+        code: 'P-002',
+        name: 'Patel Hardware Pune',
+        phone: '9988776655',
+        state_code: '27',
+        is_active: true,
+      },
+      {
+        id: '10000000-0000-4000-8000-000000000004',
+        code: 'P-003',
+        name: 'Deleted Buyer Co',
+        gstin: '27ZZZZZ9999Z1Z9',
+        is_active: true,
+        deleted_at: '2026-10-01T00:00:00Z',
+      },
+    ];
+
+    // 1. Exact GSTIN wins even if scanned name is abbreviated
+    const gstMatch = scanUtils.matchScannedParty(
+      { party_name: 'Ganesh', party_gstin: '27abcde1234f1z5' },
+      catalogParties
+    );
+    assert.equal(gstMatch.matchedParty?.id, '10000000-0000-4000-8000-000000000002');
+    assert.equal(gstMatch.matchReason, 'GSTIN');
+
+    // 2. Phone match ignores +91 and spaces
+    const phoneMatch = scanUtils.matchScannedParty(
+      { party_name: 'Patel Shop', party_phone: '99887-76655' },
+      catalogParties
+    );
+    assert.equal(phoneMatch.matchedParty?.id, '10000000-0000-4000-8000-000000000003');
+    assert.equal(phoneMatch.matchReason, 'PHONE');
+
+    // 3. Fuzzy case-insensitive name match
+    const fuzzyMatch = scanUtils.matchScannedParty(
+      { party_name: 'patel hardware' },
+      catalogParties
+    );
+    assert.equal(fuzzyMatch.matchedParty?.id, '10000000-0000-4000-8000-000000000003');
+    assert.equal(fuzzyMatch.matchReason, 'NAME_FUZZY');
+
+    // 4. Soft-deleted or unknown party stays unmatched
+    const deletedRes = scanUtils.matchScannedParty(
+      { party_name: 'Deleted Buyer Co', party_gstin: '27ZZZZZ9999Z1Z9' },
+      catalogParties
+    );
+    assert.equal(deletedRes.matchedParty, null);
+    assert.equal(deletedRes.matchReason, 'NONE');
+
+    const unknownRes = scanUtils.matchScannedParty(
+      { party_name: 'Brand New Unlisted Builders' },
+      catalogParties
+    );
+    assert.equal(unknownRes.matchedParty, null);
+    assert.equal(unknownRes.matchReason, 'NONE');
+  });
+
+  test('matches products + canonical product_variants case-insensitively and ignores hidden/deleted rows', () => {
+    const scanUtils = loadTsModule('src/lib/scan-bill-utils.ts');
+    const catalogProducts = [
+      {
+        id: '20000000-0000-4000-8000-000000000001',
+        item_code: 'ITM-0003',
+        sku: 'ITM-0003',
+        name: 'ADJUSTABLE BRACKET',
+        hsn_code: '7308',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        is_active: true,
+        variants: [
+          {
+            id: '30000000-0000-4000-8000-000000000011',
+            variant_code: 'ITM-0003-01',
+            variant_type: 'Standard',
+            size: '11 inch',
+            uom: 'PCS',
+            taxable_rate_paise: 4400,
+            memo_rate_paise: 4400,
+            gst_rate: 18,
+            is_hidden: false,
+            is_active: true,
+          },
+          {
+            id: '30000000-0000-4000-8000-000000000015',
+            variant_code: 'ITM-0003-02',
+            variant_type: 'Standard',
+            size: '15 inch',
+            uom: 'PCS',
+            taxable_rate_paise: 5900,
+            memo_rate_paise: 5900,
+            gst_rate: 18,
+            is_hidden: false,
+            is_active: true,
+          },
+          {
+            id: '30000000-0000-4000-8000-000000000099',
+            variant_code: 'ITM-0003-03',
+            variant_type: 'Standard',
+            size: '18 inch',
+            uom: 'PCS',
+            taxable_rate_paise: 7500,
+            memo_rate_paise: 7500,
+            gst_rate: 18,
+            is_hidden: true,
+            is_active: true,
+          },
+        ],
+      },
+      {
+        id: '20000000-0000-4000-8000-000000000002',
+        item_code: 'ITM-0010',
+        sku: 'ITM-0010',
+        name: 'Anchor Switch 6A',
+        hsn_code: '8536',
+        gst_rate: 18,
+        base_uom_code: 'PCS',
+        is_active: true,
+        variants: [],
+      },
+    ];
+
+    // Variant size match selects 15 inch UUID (not 11 inch)
+    const bracket15 = scanUtils.matchScannedItemToCatalog(
+      { description: 'adjustable bracket', size_or_type: '15 inch' },
+      catalogProducts
+    );
+    assert.equal(bracket15.product_id, '20000000-0000-4000-8000-000000000001');
+    assert.equal(bracket15.variant_id, '30000000-0000-4000-8000-000000000015');
+    assert.notEqual(bracket15.match_confidence, 'unmatched');
+
+    // Hidden 18 inch variant cannot be auto-selected; falls back safely or avoids hidden UUID
+    const hiddenCheck = scanUtils.matchScannedItemToCatalog(
+      { description: 'adjustable bracket', size_or_type: '18 inch' },
+      catalogProducts
+    );
+    assert.notEqual(hiddenCheck.variant_id, '30000000-0000-4000-8000-000000000099');
+
+    // Base product fallback when catalog product has 0 variants
+    const baseHit = scanUtils.matchScannedItemToCatalog(
+      { description: 'Anchor Switch 6A' },
+      catalogProducts
+    );
+    assert.equal(baseHit.product_id, '20000000-0000-4000-8000-000000000002');
+    assert.equal(baseHit.variant_id, null);
+
+    // Completely unrelated line item returns unmatched with null UUIDs
+    const miss = scanUtils.matchScannedItemToCatalog(
+      { description: 'Imported Titanium Hydraulic Pump X900', size_or_type: '50HP' },
+      catalogProducts
+    );
+    assert.equal(miss.product_id, null);
+    assert.equal(miss.variant_id, null);
+    assert.equal(miss.match_confidence, 'unmatched');
+  });
+
+  test('computes Decimal.js totals, flags discrepancy vs extracted total, and forces 0% GST on ESTIMATE_MEMO -> KACCHA_ESTIMATE', () => {
+    const scanUtils = loadTsModule('src/lib/scan-bill-utils.ts');
+
+    const taxItems = [
+      {
+        localKey: 'row-1',
+        description: 'Adjustable Bracket',
+        size_or_type: '15 inch',
+        qty: 2,
+        unit: 'PCS',
+        rate_rupees: 100,
+        gst_percent: 18,
+        extracted_amount_rupees: 236,
+        product_id: '20000000-0000-4000-8000-000000000001',
+        variant_id: '30000000-0000-4000-8000-000000000015',
+        item_code: 'ITM-0003',
+        variant_code: 'ITM-0003-02',
+        matched_product_name: 'ADJUSTABLE BRACKET',
+        matched_variant_label: '15 inch',
+        hsn_code: '7308',
+        uom_id: 'e0000000-0000-0000-0000-000000000001',
+        match_confidence: 'exact',
+      },
+    ];
+
+    // Exact match: 2 * 100 = 200 + 18% GST (18 + 18 = 36) = 236.00 (23600 paise)
+    const exactTaxSummary = scanUtils.computeScannedBillSummary({
+      voucherType: 'TAX_INVOICE',
+      items: taxItems,
+      extractedGrandTotalRupees: 236,
+      confidence: 'high',
+      isInterState: false,
+    });
+    assert.equal(exactTaxSummary.dbInvoiceType, 'PAKKA_GST');
+    assert.equal(exactTaxSummary.computedGrandTotalPaise, 23600);
+    assert.equal(exactTaxSummary.extractedGrandTotalPaise, 23600);
+    assert.equal(exactTaxSummary.hasMathDiscrepancy, false);
+    assert.equal(exactTaxSummary.canonical.cgstPaise, 1800);
+    assert.equal(exactTaxSummary.canonical.sgstPaise, 1800);
+
+    // Discrepancy check when photo total says ₹250 instead of ₹236
+    const mismatchSummary = scanUtils.computeScannedBillSummary({
+      voucherType: 'TAX_INVOICE',
+      items: taxItems,
+      extractedGrandTotalRupees: 250,
+      confidence: 'medium',
+      isInterState: false,
+    });
+    assert.equal(mismatchSummary.hasMathDiscrepancy, true);
+    assert.equal(mismatchSummary.needsVerificationBanner, true);
+    assert.equal(mismatchSummary.discrepancyPaise, -1400);
+    assert.equal(
+      mismatchSummary.verificationBannerText?.includes('differs from calculated sum'),
+      true
+    );
+
+    // Switching to ESTIMATE_MEMO maps to KACCHA_ESTIMATE and forces gst_percent = 0
+    const normalizedMemoItems = scanUtils.normalizeScanItemsForVoucherType(
+      taxItems,
+      'ESTIMATE_MEMO'
+    );
+    assert.equal(normalizedMemoItems[0].gst_percent, 0);
+
+    const memoBuilt = scanUtils.buildScannedInvoiceRpcPayload({
+      storeId: '10000000-0000-4000-8000-000000000099',
+      storeStateCode: '27',
+      party: {
+        id: '10000000-0000-4000-8000-000000000002',
+        name: 'Shree Ganesh Electricals',
+        state_code: '27',
+      },
+      voucherType: 'ESTIMATE_MEMO',
+      billDate: '2026-12-14',
+      billNumber: 'MEMO-99',
+      paymentMode: 'CREDIT',
+      items: normalizedMemoItems,
+    });
+    assert.equal(memoBuilt.validationError, undefined);
+    assert.equal(memoBuilt.payload.invoice_type, 'KACCHA_ESTIMATE');
+    assert.equal(memoBuilt.payload.grand_total_paise, 20000);
+    assert.equal(memoBuilt.payload.cgst_paise, 0);
+    assert.equal(memoBuilt.payload.sgst_paise, 0);
+    assert.equal(memoBuilt.payload.items[0].gst_rate, 0);
+
+    // Unmatched item cannot pass pre-commit validation
+    const invalidBuilt = scanUtils.buildScannedInvoiceRpcPayload({
+      storeId: '10000000-0000-4000-8000-000000000099',
+      storeStateCode: '27',
+      party: {
+        id: '10000000-0000-4000-8000-000000000002',
+        name: 'Shree Ganesh Electricals',
+        state_code: '27',
+      },
+      voucherType: 'TAX_INVOICE',
+      billDate: '2026-12-14',
+      paymentMode: 'CREDIT',
+      items: [{ ...taxItems[0], product_id: null }],
+    });
+    assert.equal(typeof invalidBuilt.validationError, 'string');
+    assert.equal(invalidBuilt.validationError.includes('unmatched'), true);
+  });
+
+  test('scan-bill-image Edge Function keeps GEMINI_API_KEY server-side and enforces size + tenant guards', () => {
+    const fnCode = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/functions/scan-bill-image/index.ts'),
+      'utf8'
+    );
+    assert.equal(fnCode.includes("Deno.env.get('GEMINI_API_KEY')"), true);
+    assert.equal(fnCode.includes('GEMINI_MODEL_CASCADE'), true);
+    assert.equal(fnCode.includes('gemini-3.5-flash'), true);
+    assert.equal(fnCode.includes("thinkingLevel: 'MINIMAL'"), true);
+    assert.equal(fnCode.includes('AbortSignal.timeout(attemptMs)'), true);
+    assert.equal(fnCode.includes('MAX_IMAGE_BYTES = 5 * 1024 * 1024'), true);
+    assert.equal(fnCode.includes('413'), true);
+    assert.equal(fnCode.includes("from('support_access_sessions')"), true);
+    assert.equal(fnCode.includes("from('user_stores')"), true);
+    assert.equal(fnCode.includes("from('stores')"), true);
+  });
+});

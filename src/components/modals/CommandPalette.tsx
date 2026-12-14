@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, usePathname } from 'next/navigation';
 import { 
   Search, 
   Users, 
@@ -19,7 +19,8 @@ import {
   X,
   CreditCard,
   PieChart,
-  ShieldAlert
+  ShieldAlert,
+  Camera
 } from 'lucide-react';
 import { getCachedParties, getCachedProducts, CachedParty, CachedProduct } from '@/lib/offline-store';
 import { useTenantConfig } from '@/context/TenantConfigContext';
@@ -84,7 +85,8 @@ const STATIC_PAGES = [
 
 export default function CommandPalette() {
   const router = useRouter();
-  const { isStockTrackingEnabled } = useTenantConfig();
+  const pathname = usePathname();
+  const { isStockTrackingEnabled, isReadOnlyLicense } = useTenantConfig();
   const { user, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading } = useAuth();
   const canShowSuperAdminConsole = Boolean(
     isAuthInitialized &&
@@ -157,6 +159,32 @@ export default function CommandPalette() {
       },
     });
   });
+
+  // Quick Action: AI Scan Bill / Memo (shown by default & on matching keywords when write-enabled)
+  if (
+    !isReadOnlyLicense &&
+    (!q ||
+      'scan bill memo ai ocr photo camera invoice'.includes(q) ||
+      q.includes('scan') ||
+      q.includes('memo') ||
+      q.includes('photo'))
+  ) {
+    items.push({
+      id: 'action-scan-bill',
+      category: 'ACTIONS',
+      title: 'Scan Bill / Memo with AI',
+      subtitle: 'Upload photo of handwritten memo or printed Tax Invoice',
+      icon: Camera,
+      action: () => {
+        setIsOpen(false);
+        if (pathname === '/') {
+          window.dispatchEvent(new CustomEvent('mas-open-scan-bill'));
+        } else {
+          router.push('/?open_scan=1');
+        }
+      },
+    });
+  }
 
   // 2. Customers matching query
   if (q) {

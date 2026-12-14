@@ -31,7 +31,8 @@ import {
   Eye,
   ShieldAlert,
   ArrowRight,
-  AlertCircle
+  AlertCircle,
+  Camera
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
@@ -52,6 +53,7 @@ import {
   sanitizeWhatsAppNumber,
 } from '@/lib/followup-message';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
+import ScanBillModal from '@/components/ScanBillModal';
 import {
   isValidUUID,
   getAllOfflineInvoices,
@@ -315,6 +317,7 @@ function InvoicesPageContent() {
   const [reminderModalInvoice, setReminderModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [voidMemoModalInvoice, setVoidMemoModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [taxInvoiceBlockNotice, setTaxInvoiceBlockNotice] = useState<MasterInvoiceRecord | null>(null);
+  const [showScanBillModal, setShowScanBillModal] = useState<boolean>(false);
 
   // Payment Form State
   const [payAmountRupees, setPayAmountRupees] = useState('');
@@ -1537,6 +1540,22 @@ function InvoicesPageContent() {
                 </span>
               </div>
             </div>
+
+            {/* SCAN BILL / MEMO (AI VISION) */}
+            <button
+              type="button"
+              disabled={isReadOnlyLicense}
+              onClick={() => setShowScanBillModal(true)}
+              className="min-h-[40px] lg:h-9 px-3 rounded-[6px] font-semibold text-xs flex items-center space-x-1.5 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              title={
+                isReadOnlyLicense
+                  ? 'Scan Bill / Memo disabled in Read-Only Support Mode or Restricted license'
+                  : 'Scan handwritten memo or printed Tax Invoice photo with AI'
+              }
+            >
+              <Camera className="w-3.5 h-3.5 text-[#2563EB]" />
+              <span>Scan Bill / Memo</span>
+            </button>
 
             {/* TODAY'S FOLLOW-UP QUEUE TOGGLE */}
             <button
@@ -3214,6 +3233,20 @@ function InvoicesPageContent() {
         onCancel={() => {
           setPendingPinAction(null);
           setShowOwnerPinModal(false);
+        }}
+      />
+
+      {/* AI Bill / Memo Scanner Modal */}
+      <ScanBillModal
+        isOpen={showScanBillModal}
+        defaultVoucherType={docScope === 'PAKKA_GST' ? 'PAKKA_GST' : 'KACCHA_ESTIMATE'}
+        onClose={() => setShowScanBillModal(false)}
+        onSaved={(res) => {
+          showFlash(
+            `Scanned ${res.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} saved (${res.invoiceNumber}).`,
+            'success'
+          );
+          void fetchInvoices();
         }}
       />
     </div>

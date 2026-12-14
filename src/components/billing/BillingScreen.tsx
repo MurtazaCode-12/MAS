@@ -31,6 +31,7 @@ import {
   Mail,
   LayoutGrid,
   List as ListIcon,
+  Camera,
 } from 'lucide-react';
 import { 
   toPaise, 
@@ -112,6 +113,7 @@ import QuickCreateProductModal from '@/components/modals/QuickCreateProductModal
 import SaveConfirmModal from '@/components/modals/SaveConfirmModal';
 import DiscardConfirmModal from '@/components/modals/DiscardConfirmModal';
 import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
+import ScanBillModal, { ScanBillOpenInBillingPayload } from '@/components/ScanBillModal';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import OwnerPinModal from '@/components/modals/OwnerPinModal';
 
@@ -519,6 +521,7 @@ export default function BillingScreen() {
   const [showDiscardConfirmDialog, setShowDiscardConfirmDialog] = useState(false);
   const [showQuickAddProductModal, setShowQuickAddProductModal] = useState(false);
   const [showHotkeysHelp, setShowHotkeysHelp] = useState(false);
+  const [showScanBillModal, setShowScanBillModal] = useState(false);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
   const [activePrintData, setActivePrintData] = useState<BillPrintData | null>(null);
   const [lastSavedBillData, setLastSavedBillData] = useState<BillPrintData | null>(null);
@@ -900,6 +903,7 @@ export default function BillingScreen() {
           }
           if (parsedDup.invoiceType) {
             setInvoiceType(parsedDup.invoiceType);
+            void generateNewInvoiceNumber(parsedDup.invoiceType);
             if (parsedDup.invoiceType === 'PAKKA_GST') {
               setFreightGstRate(savedTaxFreightGstRateRef.current || 18);
               setTransportGstRate(savedTaxTransportGstRateRef.current || 18);
@@ -910,12 +914,18 @@ export default function BillingScreen() {
               setApplyFreightTransportGst(false);
             }
           }
+          if (parsedDup.invoiceDate) setInvoiceDate(parsedDup.invoiceDate);
+          if (parsedDup.paymentMode) setPaymentMode(parsedDup.paymentMode);
           if (parsedDup.invoiceDiscountType) setInvoiceDiscountType(parsedDup.invoiceDiscountType);
           if (parsedDup.invoiceDiscountValue) setInvoiceDiscountValue(parsedDup.invoiceDiscountValue);
           if (parsedDup.freightChargesRupees) setFreightChargesRupees(parsedDup.freightChargesRupees);
           if (parsedDup.transportChargesRupees) setTransportChargesRupees(parsedDup.transportChargesRupees);
           if (parsedDup.packingChargesRupees) setPackingChargesRupees(parsedDup.packingChargesRupees);
-          setAlertMessage(`✓ Cloned ${parsedDup.invoiceNumber || 'bill'} as new draft. Adjust quantities and press Ctrl+A to save.`);
+          setAlertMessage(
+            parsedDup.source === 'AI_SCAN'
+              ? `✓ Loaded scanned ${parsedDup.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} (${repairedDupItems.length} item${repairedDupItems.length === 1 ? '' : 's'}) into Billing. Press Ctrl+A to save & print.`
+              : `✓ Cloned ${parsedDup.invoiceNumber || 'bill'} as new draft. Adjust quantities and press Ctrl+A to save.`
+          );
           setTimeout(() => setAlertMessage(null), 4000);
           await clearDuplicateBillingDraft();
         } else {
@@ -960,6 +970,17 @@ export default function BillingScreen() {
         }
       }
 
+      // Check for quick-open AI Scan request via URL query (?open_scan=1)
+      if (typeof window !== 'undefined') {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('open_scan') === '1') {
+          setShowScanBillModal(true);
+          sp.delete('open_scan');
+          const nextSearch = sp.toString();
+          window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+        }
+      }
+
       // Initial focus on Customer Name input, selected so Enter advances to items or typing searches
       setTimeout(() => {
         refCustomer.current?.focus();
@@ -968,6 +989,17 @@ export default function BillingScreen() {
     }
     init();
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOpenScanEvent = () => {
+      if (!isReadOnlyLicense) {
+        setShowScanBillModal(true);
+      }
+    };
+    window.addEventListener('mas-open-scan-bill', handleOpenScanEvent);
+    return () => window.removeEventListener('mas-open-scan-bill', handleOpenScanEvent);
+  }, [isReadOnlyLicense]);
 
   // Non-Blocking IndexedDB Draft Auto-Save (1000ms debounce + change check)
   const lastSerializedDraftRef = useRef<string>('');
@@ -1449,7 +1481,7 @@ export default function BillingScreen() {
       handleDiscardDraft();
       return;
     }
-    if (showCustomerOverlay || showItemOverlay || showCustomerModal || showQuickCreateCustomerModal || showCheckoutModal || showPakkaModal || showKacchaModal || showVariantModal || showLoadOrderModal || showQuickAddProductModal || showHotkeysHelp) {
+    if (showCustomerOverlay || showItemOverlay || showCustomerModal || showQuickCreateCustomerModal || showCheckoutModal || showPakkaModal || showKacchaModal || showVariantModal || showLoadOrderModal || showQuickAddProductModal || showHotkeysHelp || showScanBillModal) {
       return;
     }
     if (items.length > 0) {
@@ -3495,6 +3527,22 @@ export default function BillingScreen() {
 
             {/* Voucher Mode Segmented Toggle + Doc # + Date + Payment Mode */}
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0 shrink-0 w-full lg:w-auto justify-between lg:justify-end">
+              {/* Scan Bill / Memo (AI Vision) */}
+              <button
+                type="button"
+                disabled={isReadOnlyLicense}
+                onClick={() => setShowScanBillModal(true)}
+                title={
+                  isReadOnlyLicense
+                    ? 'Scan Bill / Memo disabled in Read-Only Support Mode or Restricted license'
+                    : 'Scan handwritten memo or printed Tax Invoice photo with AI'
+                }
+                className="min-h-[44px] lg:min-h-[40px] lg:h-10 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-[#0F172A] text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 shrink-0"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                <span className="whitespace-nowrap">Scan Bill / Memo</span>
+              </button>
+
               {/* Segmented Voucher Mode Toggle */}
               <div className="inline-flex items-center bg-[#F8FAFC] p-0.5 rounded-[6px] border border-[#E2E8F0] min-h-[44px] lg:min-h-[40px] lg:h-10 shrink-0">
                 <button
@@ -5015,6 +5063,42 @@ export default function BillingScreen() {
       {showHotkeysHelp && (
         <HotkeysHelpModal onClose={() => setShowHotkeysHelp(false)} />
       )}
+
+      {/* AI Bill / Memo Scanner Modal */}
+      <ScanBillModal
+        isOpen={showScanBillModal}
+        defaultVoucherType={invoiceType}
+        onClose={() => setShowScanBillModal(false)}
+        onOpenInBilling={(scanned: ScanBillOpenInBillingPayload) => {
+          const isTax = scanned.invoiceType === 'PAKKA_GST';
+          setInvoiceType(scanned.invoiceType);
+          if (isTax) {
+            setFreightGstRate(savedTaxFreightGstRateRef.current || 18);
+            setTransportGstRate(savedTaxTransportGstRateRef.current || 18);
+            setApplyFreightTransportGst(true);
+          } else {
+            setFreightGstRate(0);
+            setTransportGstRate(0);
+            setApplyFreightTransportGst(false);
+          }
+          setSelectedParty(scanned.party);
+          setCustomerSearchQuery(scanned.party.name);
+          setInvoiceDate(scanned.invoiceDate);
+          setPaymentMode(scanned.paymentMode);
+          setItems(repairCartLineItems(scanned.items, products, false));
+          void generateNewInvoiceNumber(scanned.invoiceType);
+          setAlertMessage(
+            `✓ Loaded scanned ${isTax ? 'Tax Invoice' : 'Estimate Memo'} (${scanned.items.length} item${scanned.items.length === 1 ? '' : 's'}) into Billing. Press Ctrl+A to save & print.`
+          );
+          setTimeout(() => setAlertMessage(null), 5000);
+        }}
+        onSaved={(res) => {
+          setAlertMessage(
+            `✓ Scanned ${res.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} saved (${res.invoiceNumber} • ${formatINR(res.totalPaise)})`
+          );
+          setTimeout(() => setAlertMessage(null), 5000);
+        }}
+      />
 
       {/* Dual-Mode Billing Customer Selector (List View 48px A->Z + 3-Col Tiles View, Alt+V toggle) */}
       <BillingCustomerSelector
