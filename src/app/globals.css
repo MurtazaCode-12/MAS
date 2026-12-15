@@ -251,23 +251,3 @@ button:focus-visible {
 .mas-scroll-x::-webkit-scrollbar {
   display: none;
 }
-
-/* Print Stylesheet for High-Fidelity A4 and Thermal output */
-@media print {
-  body * {
-    visibility: hidden;
-  }
-  #printable-area, #printable-area * {
-    visibility: visible;
-  }
-  #printable-area {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-  }
-  @page {
-    margin: 10mm;
-    size: auto;
-  }
-}

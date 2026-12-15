@@ -26,6 +26,8 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { CachedProduct, getCachedProducts, syncMasterDataFromSupabase } from '@/lib/offline-store';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
+import { printHtmlDocument } from '@/lib/print-engine';
+import { buildGodownChallanHtml } from '@/lib/invoice-templates';
 
 interface LiveWarehouse {
   id: string;
@@ -664,7 +666,11 @@ export default function TransfersPage() {
               </div>
               <div className="flex items-center space-x-2">
                 <button
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    if (!activeChallan) return;
+                    const html = buildGodownChallanHtml(activeChallan);
+                    void printHtmlDocument(html, 'A4', activeChallan.transfer_number);
+                  }}
                   className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold text-xs flex items-center space-x-1"
                 >
                   <Printer className="w-3.5 h-3.5" />

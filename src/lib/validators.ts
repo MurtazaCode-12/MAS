@@ -169,6 +169,8 @@ export const itemVariantSchema = z.object({
   variant_type: z.string().trim().min(1, 'Variant type is required'),
   size: z.string().trim().optional().default('Standard'),
   gst_rate: z.number().finite().min(0, 'GST % cannot be negative').max(100, 'GST % cannot exceed 100%'),
+  mrp_paise: z.number().finite().min(0, 'MRP cannot be negative').optional().default(0),
+  mrp_discount_percent: z.number().finite().min(0, 'Discount % cannot be negative').max(100, 'Discount % cannot exceed 100%').optional().default(0),
   taxable_rate_paise: z.number().finite().min(0, 'Tax Invoice rate cannot be negative'),
   memo_rate_paise: z.number().finite().min(0, 'Estimate Memo rate cannot be negative'),
   purchase_rate_paise: z.number().finite().min(0, 'Cost rate cannot be negative').optional().default(0),
@@ -177,6 +179,8 @@ export const itemVariantSchema = z.object({
 
 export const itemSchema = z.object({
   name: z.string().trim().min(1, 'Product Name is required'),
+  mrp_paise: z.number().finite().min(0, 'MRP cannot be negative').optional().default(0),
+  mrp_discount_percent: z.number().finite().min(0, 'Discount % cannot be negative').max(100, 'Discount % cannot exceed 100%').optional().default(0),
   taxable_rate_paise: z.number().finite().min(0, 'Tax Invoice rate cannot be negative').optional().default(0),
   memo_rate_paise: z.number().finite().min(0, 'Estimate Memo rate cannot be negative').optional().default(0),
   gst_rate: z.number().finite().min(0, 'GST % cannot be negative').max(100, 'GST % cannot exceed 100%'),

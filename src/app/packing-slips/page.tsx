@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
+import { printHtmlDocument } from '@/lib/print-engine';
+import { buildPackingSlipHtml } from '@/lib/invoice-templates';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import EmptyState from '@/components/ui/EmptyState';
 import ActiveFilterChips from '@/components/ui/ActiveFilterChips';
@@ -306,7 +308,17 @@ export default function PackingSlipsPage() {
               </div>
               <div className="flex items-center space-x-2">
                 <button
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    if (!activePrintSlip) return;
+                    try {
+                      const html = buildPackingSlipHtml(activePrintSlip);
+                      void printHtmlDocument(html, 'A4', activePrintSlip.packing_slip_number).catch((err) => {
+                        setNotice(err instanceof Error ? err.message : 'Unable to print packing slip.');
+                      });
+                    } catch (err) {
+                      setNotice(err instanceof Error ? err.message : 'Unable to render packing slip.');
+                    }
+                  }}
                   className="bg-purple-600 hover:bg-purple-700 text-white text-xs px-3 py-1.5 rounded flex items-center space-x-1.5 font-semibold transition-colors"
                 >
                   <Printer className="w-3.5 h-3.5" />

@@ -22,7 +22,13 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { useAuth } from '@/context/AuthContext';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import {
+  normalizeUsername,
+  sanitizeUsernameInput,
+  STAFF_PIN_POLICY_HINT,
+  validateStaffPinOrPassword,
+  type ProfileAuthMode,
+} from '@/lib/staff-auth';
 import {
   FEATURE_ENTITLEMENT_DEFS,
   MODULAR_PERMISSION_DEFS,
@@ -46,6 +52,8 @@ interface TeamMemberRow {
   full_name: string;
   email: string;
   phone?: string;
+  username?: string | null;
+  auth_mode?: ProfileAuthMode;
 }
 
 const TEMPLATE_KEYS: RoleTemplateKey[] = ['ACCOUNTANT', 'BILLING_COUNTER', 'SALES_FIELD'];
@@ -64,6 +72,7 @@ function TeamAndPermissionsContent() {
   const [inviteTemplate, setInviteTemplate] = useState<RoleTemplateKey>('BILLING_COUNTER');
   const [inviteForm, setInviteForm] = useState({
     full_name: '',
+    username: '',
     email: '',
     phone: '',
     password: '',
@@ -107,7 +116,7 @@ function TeamAndPermissionsContent() {
           if (userIds.length > 0) {
             const { data: profRows } = await supabase
               .from('profiles')
-              .select('id, full_name, email, phone')
+              .select('id, full_name, email, phone, username, auth_mode')
               .in('id', userIds);
             if (Array.isArray(profRows)) {
               profileMap = Object.fromEntries(profRows.map((p: any) => [p.id, p]));
@@ -115,7 +124,7 @@ function TeamAndPermissionsContent() {
           }
 
           const mapped: TeamMemberRow[] = usRows.map((r: any) => {
-            const prof = profileMap[r.user_id] || {};
+            const prof: any = profileMap[r.user_id] || {};
             const matchStaff = Array.isArray(staffRows)
               ? staffRows.find((s: any) => s.email && prof.email && s.email.toLowerCase() === prof.email.toLowerCase())
               : null;
@@ -137,6 +146,8 @@ function TeamAndPermissionsContent() {
               full_name: prof.full_name || matchStaff?.name || prof.email?.split('@')[0] || 'Team Member',
               email: prof.email || matchStaff?.email || r.user_id,
               phone: prof.phone || matchStaff?.phone || '',
+              username: prof.username || null,
+              auth_mode: prof.auth_mode === 'STAFF_SIMPLE' ? 'STAFF_SIMPLE' : 'STANDARD',
             };
           });
           setMembers(mapped);
@@ -174,13 +185,25 @@ function TeamAndPermissionsContent() {
       showToast(`Seat cap reached (${usedSeats}/${maxUsers}). Suspend an inactive member or contact MCodes Support.`, true);
       return;
     }
-    if (!inviteForm.email.trim() || !inviteForm.password) {
-      showToast('Valid email and initial strong password are required.', true);
+    if (!inviteForm.full_name.trim()) {
+      showToast('Full Name is required.', true);
       return;
     }
-    const pwCheck = validateStrongPassword(inviteForm.password);
-    if (!pwCheck.valid) {
-      showToast(pwCheck.reason || PASSWORD_POLICY_HINT, true);
+    let normalizedUsername = '';
+    try {
+      normalizedUsername = normalizeUsername(inviteForm.username);
+    } catch (uErr: any) {
+      showToast(uErr?.message || 'Valid Username is required.', true);
+      return;
+    }
+    const pinCheck = validateStaffPinOrPassword(inviteForm.password);
+    if (!pinCheck.valid) {
+      showToast(pinCheck.reason || STAFF_PIN_POLICY_HINT, true);
+      return;
+    }
+    const optionalEmail = inviteForm.email.trim().toLowerCase();
+    if (optionalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(optionalEmail)) {
+      showToast('Enter a valid email address or leave Email blank for Username-only login.', true);
       return;
     }
     if (!isSupabaseConfigured() || !supabase) {
@@ -193,25 +216,27 @@ function TeamAndPermissionsContent() {
       const tpl = ROLE_TEMPLATES[inviteTemplate];
       const { data, error } = await supabase.functions.invoke('admin-manage-staff', {
         body: {
-          store_id: activeStore.id,
-          action: 'INVITE',
-          email: inviteForm.email.trim().toLowerCase(),
-          full_name: inviteForm.full_name.trim() || inviteForm.email.split('@')[0],
-          phone: inviteForm.phone.trim(),
-          password: inviteForm.password,
+          storeId: activeStore.id,
+          action: 'create',
+          fullName: inviteForm.full_name.trim(),
+          username: normalizedUsername,
+          pinOrPassword: pinCheck.trimmed,
+          email: optionalEmail || undefined,
+          phone: inviteForm.phone.trim() || null,
           staff_role: tpl.staffRole,
-          membership_role: tpl.membershipRole,
-          permissions_json: inviteForm.permissions,
+          role: tpl.membershipRole,
+          permissionsJson: inviteForm.permissions,
         },
       });
 
-      if (error) throw new Error(error.message || 'Failed to invite team member.');
+      if (error) throw new Error(error.message || 'Failed to add team member.');
       if (data?.error) throw new Error(data.error);
 
-      showToast(`✓ Team member "${inviteForm.full_name || inviteForm.email}" added successfully.`);
+      showToast(`✓ Team member "${inviteForm.full_name.trim()}" (@${normalizedUsername}) added successfully.`);
       setShowInviteDrawer(false);
       setInviteForm({
         full_name: '',
+        username: '',
         email: '',
         phone: '',
         password: '',
@@ -520,6 +545,11 @@ function TeamAndPermissionsContent() {
                       <td className="py-2.5 px-4">
                         <div className="font-semibold text-[#0F172A] text-[12px] flex items-center gap-1.5">
                           <span>{m.full_name}</span>
+                          {m.username && (
+                            <span className="bg-[#F8FAFC] text-[#2563EB] border border-[#E2E8F0] px-1.5 py-0.5 rounded-[4px] text-[10px] font-mono font-semibold">
+                              @{m.username}
+                            </span>
+                          )}
                           {m.user_id === user?.id && (
                             <span className="bg-[#EFF6FF] text-[#2563EB] border border-blue-200 px-1.5 py-0.5 rounded-[4px] text-[9px] font-bold uppercase">
                               You
@@ -648,45 +678,53 @@ function TeamAndPermissionsContent() {
                     required
                     value={inviteForm.full_name}
                     onChange={(e) => setInviteForm({ ...inviteForm, full_name: e.target.value })}
-                    placeholder="e.g. Suresh Kulkarni"
+                    placeholder="e.g. Rahul Sharma"
                     className="w-full border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">Phone</label>
+                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">Username *</label>
                   <input
                     type="text"
-                    value={inviteForm.phone}
-                    onChange={(e) => setInviteForm({ ...inviteForm, phone: e.target.value })}
-                    placeholder="+91-98..."
-                    className="w-full border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={inviteForm.username}
+                    onChange={(e) =>
+                      setInviteForm({ ...inviteForm, username: sanitizeUsernameInput(e.target.value) })
+                    }
+                    placeholder="e.g. rahul_01"
+                    className="w-full font-mono border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">Staff Login Email *</label>
-                  <input
-                    type="email"
-                    required
-                    value={inviteForm.email}
-                    onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
-                    placeholder="suresh@company.com"
-                    className="w-full border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">Initial Password * (min 10, strong)</label>
+                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">PIN or Basic Password *</label>
                   <input
                     type="text"
                     required
-                    minLength={10}
+                    minLength={4}
+                    maxLength={64}
                     value={inviteForm.password}
                     onChange={(e) => setInviteForm({ ...inviteForm, password: e.target.value })}
-                    placeholder="StaffPass@2026"
-                    title={PASSWORD_POLICY_HINT}
+                    placeholder="e.g. 1234 or rahul12"
+                    title={STAFF_PIN_POLICY_HINT}
                     className="w-full font-mono border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
+                  />
+                  <div className="text-[10px] text-[#64748B] mt-1">{STAFF_PIN_POLICY_HINT}</div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                    Email (Optional — leave blank for Username-only login)
+                  </label>
+                  <input
+                    type="email"
+                    value={inviteForm.email}
+                    onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
+                    placeholder="Optional"
+                    className="w-full border border-[#CBD5E1] rounded-[6px] px-2.5 py-1.5 text-xs"
                   />
                 </div>
               </div>

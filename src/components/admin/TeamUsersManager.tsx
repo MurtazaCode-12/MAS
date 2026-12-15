@@ -16,6 +16,8 @@ import {
   CheckCircle2,
   KeyRound,
   Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useAuth } from '@/context/AuthContext';
@@ -30,7 +32,13 @@ import {
   RoleTemplateKey,
   UserStoreRole,
 } from '@/lib/rbac';
-import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import {
+  normalizeUsername,
+  sanitizeUsernameInput,
+  STAFF_PIN_POLICY_HINT,
+  validateStaffPinOrPassword,
+  type ProfileAuthMode,
+} from '@/lib/staff-auth';
 
 export interface StoreTeamMemberRow {
   id: string;
@@ -46,6 +54,8 @@ export interface StoreTeamMemberRow {
   full_name: string;
   email: string;
   phone: string | null;
+  username: string | null;
+  auth_mode: ProfileAuthMode;
 }
 
 const ADMIN_ROLE_PRESET_KEYS: RoleTemplateKey[] = [
@@ -88,19 +98,29 @@ export default function TeamUsersManager() {
   const [inviteTemplate, setInviteTemplate] = useState<RoleTemplateKey>('BILLING_STAFF');
   const [inviteForm, setInviteForm] = useState<{
     full_name: string;
+    username: string;
     email: string;
     phone: string;
     password: string;
     permissions: PermissionsJson;
   }>({
     full_name: '',
+    username: '',
     email: '',
     phone: '',
     password: '',
     permissions: { ...ROLE_TEMPLATES.BILLING_STAFF.permissions },
   });
+  const [showInviteSecret, setShowInviteSecret] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [isInviting, setIsInviting] = useState(false);
+
+  // Reset Staff PIN / Password Modal
+  const [resetPinMember, setResetPinMember] = useState<StoreTeamMemberRow | null>(null);
+  const [resetPinValue, setResetPinValue] = useState('');
+  const [showResetPinValue, setShowResetPinValue] = useState(false);
+  const [resetPinError, setResetPinError] = useState<string | null>(null);
+  const [isResettingPin, setIsResettingPin] = useState(false);
 
   // Edit Role & Permissions Modal
   const [editingMember, setEditingMember] = useState<StoreTeamMemberRow | null>(null);
@@ -161,6 +181,8 @@ export default function TeamUsersManager() {
         full_name: String(row.full_name || 'Staff Member'),
         email: String(row.email || '—'),
         phone: row.phone ? String(row.phone) : null,
+        username: row.username ? String(row.username) : null,
+        auth_mode: (row.auth_mode === 'STAFF_SIMPLE' ? 'STAFF_SIMPLE' : 'STANDARD') as ProfileAuthMode,
       }));
       setMembers(rows);
     } catch (err: unknown) {
@@ -202,13 +224,25 @@ export default function TeamUsersManager() {
       setInviteError(`Seat cap (${usedSeats}/${maxUsers}) reached. Ask Platform Admin to increase max users.`);
       return;
     }
-    if (!inviteForm.full_name.trim() || !inviteForm.email.trim()) {
-      setInviteError('Full Name and Login Email are required.');
+    if (!inviteForm.full_name.trim()) {
+      setInviteError('Full Name is required.');
       return;
     }
-    const pwCheck = validateStrongPassword(inviteForm.password);
-    if (!pwCheck.valid) {
-      setInviteError(pwCheck.reason || PASSWORD_POLICY_HINT);
+    let normalizedUsername = '';
+    try {
+      normalizedUsername = normalizeUsername(inviteForm.username);
+    } catch (uErr) {
+      setInviteError(uErr instanceof Error ? uErr.message : 'Invalid username.');
+      return;
+    }
+    const pinCheck = validateStaffPinOrPassword(inviteForm.password);
+    if (!pinCheck.valid) {
+      setInviteError(pinCheck.reason || STAFF_PIN_POLICY_HINT);
+      return;
+    }
+    const optionalEmail = inviteForm.email.trim().toLowerCase();
+    if (optionalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(optionalEmail)) {
+      setInviteError('Enter a valid email address or leave Email blank for Username-only login.');
       return;
     }
     if (!isSupabaseConfigured() || !supabase || !activeStore?.id) {
@@ -221,16 +255,16 @@ export default function TeamUsersManager() {
       const tpl = ROLE_TEMPLATES[inviteTemplate];
       const { data, error } = await supabase.functions.invoke('admin-manage-staff', {
         body: {
-          store_id: activeStore.id,
-          action: 'INVITE',
-          email: inviteForm.email.trim().toLowerCase(),
-          full_name: inviteForm.full_name.trim(),
+          storeId: activeStore.id,
+          action: 'create',
+          fullName: inviteForm.full_name.trim(),
+          username: normalizedUsername,
+          pinOrPassword: pinCheck.trimmed,
+          email: optionalEmail || undefined,
           phone: inviteForm.phone.trim() || null,
-          password: inviteForm.password,
           role: tpl.membershipRole,
           staff_role: tpl.staffRole,
-          membership_role: tpl.membershipRole,
-          permissions_json: inviteForm.permissions,
+          permissionsJson: inviteForm.permissions,
         },
       });
 
@@ -238,11 +272,15 @@ export default function TeamUsersManager() {
         throw new Error(await extractEdgeFunctionError(error, data, 'Failed to add staff member.'));
       }
 
-      showToast(`Added "${inviteForm.full_name.trim()}" (${tpl.label}) to ${activeStore.name}.`);
+      showToast(
+        `Added "${inviteForm.full_name.trim()}" (@${normalizedUsername}, ${tpl.label}) to ${activeStore.name}.`
+      );
       setShowInviteDrawer(false);
+      setShowInviteSecret(false);
       setInviteTemplate('BILLING_STAFF');
       setInviteForm({
         full_name: '',
+        username: '',
         email: '',
         phone: '',
         password: '',
@@ -256,6 +294,57 @@ export default function TeamUsersManager() {
       showToast(msg, true);
     } finally {
       setIsInviting(false);
+    }
+  };
+
+  const handleOpenResetPin = (member: StoreTeamMemberRow) => {
+    setResetPinError(null);
+    setResetPinValue('');
+    setShowResetPinValue(false);
+    setResetPinMember(member);
+  };
+
+  const handleConfirmResetPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPinMember || writeLocked || !isSupabaseConfigured() || !supabase || !activeStore?.id) {
+      return;
+    }
+    setResetPinError(null);
+    const pinCheck = validateStaffPinOrPassword(resetPinValue);
+    if (!pinCheck.valid) {
+      setResetPinError(pinCheck.reason || STAFF_PIN_POLICY_HINT);
+      return;
+    }
+
+    setIsResettingPin(true);
+    try {
+      const { data, error } = await supabase.functions.invoke('admin-manage-staff', {
+        body: {
+          storeId: activeStore.id,
+          action: 'reset_password',
+          targetUserId: resetPinMember.user_id,
+          newPinOrPassword: pinCheck.trimmed,
+        },
+      });
+
+      if (error || data?.error) {
+        throw new Error(await extractEdgeFunctionError(error, data, 'Failed to reset staff PIN / password.'));
+      }
+
+      showToast(
+        `Updated login PIN / password for ${resetPinMember.full_name}${
+          resetPinMember.username ? ` (@${resetPinMember.username})` : ''
+        }.`
+      );
+      setResetPinMember(null);
+      setResetPinValue('');
+      await loadTeamMembers();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to reset staff PIN / password.';
+      setResetPinError(msg);
+      showToast(msg, true);
+    } finally {
+      setIsResettingPin(false);
     }
   };
 
@@ -537,6 +626,11 @@ export default function TeamUsersManager() {
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-1.5 font-semibold text-[#0F172A] text-[13px]">
                           <span>{m.full_name}</span>
+                          {m.username && (
+                            <span className="px-2 py-0.5 rounded-[4px] text-[11px] font-mono font-semibold bg-[#F8FAFC] text-[#2563EB] border border-[#E2E8F0]">
+                              @{m.username}
+                            </span>
+                          )}
                           {isSelf && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#EFF6FF] text-[#2563EB] border border-blue-200">
                               You
@@ -544,7 +638,9 @@ export default function TeamUsersManager() {
                           )}
                         </div>
                         <div className="text-[11px] text-[#475569] font-mono mt-0.5">
-                          {m.email}
+                          {m.username && m.email.endsWith('@users.mas.local')
+                            ? `@${m.username} (Username Login)`
+                            : m.email}
                           {m.phone ? ` · ${m.phone}` : ''}
                         </div>
                       </td>
@@ -603,7 +699,7 @@ export default function TeamUsersManager() {
                         {isOwner ? (
                           <span className="text-[11px] text-[#64748B] font-medium">Primary Owner</span>
                         ) : (
-                          <div className="inline-flex items-center justify-end gap-1.5">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                             <button
                               type="button"
                               disabled={writeLocked || isSelf}
@@ -613,6 +709,19 @@ export default function TeamUsersManager() {
                               <Edit2 className="w-3 h-3" />
                               <span>Role / Perms</span>
                             </button>
+
+                            {(m.auth_mode === 'STAFF_SIMPLE' || m.role !== 'COMPANY_ADMIN') && (
+                              <button
+                                type="button"
+                                disabled={writeLocked || isSelf}
+                                onClick={() => handleOpenResetPin(m)}
+                                className="h-9 px-2.5 bg-white hover:bg-[#EFF6FF] disabled:opacity-40 border border-[#E2E8F0] hover:border-blue-200 rounded-[6px] text-[11px] font-semibold text-[#2563EB] inline-flex items-center gap-1 cursor-pointer"
+                                title="Reset staff PIN or basic password"
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>Reset PIN / Password</span>
+                              </button>
+                            )}
 
                             <button
                               type="button"
@@ -686,9 +795,52 @@ export default function TeamUsersManager() {
                     required
                     value={inviteForm.full_name}
                     onChange={(e) => setInviteForm({ ...inviteForm, full_name: e.target.value })}
-                    placeholder="e.g. Neha Deshmukh"
+                    placeholder="e.g. Rahul Sharma"
                     className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
                   />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#475569] mb-1">Username *</label>
+                  <input
+                    type="text"
+                    required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    value={inviteForm.username}
+                    onChange={(e) =>
+                      setInviteForm({ ...inviteForm, username: sanitizeUsernameInput(e.target.value) })
+                    }
+                    placeholder="e.g. rahul_01"
+                    className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono text-[#0F172A] mas-focus-ring"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#475569] mb-1">
+                    PIN or Basic Password *
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showInviteSecret ? 'text' : 'password'}
+                      required
+                      minLength={4}
+                      maxLength={64}
+                      value={inviteForm.password}
+                      onChange={(e) => setInviteForm({ ...inviteForm, password: e.target.value })}
+                      placeholder="e.g. 1234 or rahul12"
+                      className="h-10 w-full pl-3 pr-9 border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono text-[#0F172A] mas-focus-ring"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowInviteSecret((v) => !v)}
+                      className="absolute inset-y-0 right-0 px-2.5 flex items-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                      aria-label={showInviteSecret ? 'Hide PIN or password' : 'Show PIN or password'}
+                    >
+                      {showInviteSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#475569] mb-1">Phone</label>
@@ -701,36 +853,20 @@ export default function TeamUsersManager() {
                   />
                 </div>
               </div>
+              <p className="text-[11px] text-[#475569] -mt-2">{STAFF_PIN_POLICY_HINT}</p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">Login Email *</label>
-                  <input
-                    type="email"
-                    required
-                    value={inviteForm.email}
-                    onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
-                    placeholder="staff@company.com"
-                    className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">
-                    Temporary Password *
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    minLength={10}
-                    value={inviteForm.password}
-                    onChange={(e) => setInviteForm({ ...inviteForm, password: e.target.value })}
-                    placeholder="Min 10 chars, strong"
-                    title={PASSWORD_POLICY_HINT}
-                    className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono text-[#0F172A] mas-focus-ring"
-                  />
-                </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#475569] mb-1">
+                  Email <span className="font-normal text-[#64748B]">(Optional — leave blank for Username-only login)</span>
+                </label>
+                <input
+                  type="email"
+                  value={inviteForm.email}
+                  onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
+                  placeholder="Optional — leave blank for Username-only login"
+                  className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
+                />
               </div>
-              <p className="text-[11px] text-[#64748B] -mt-2">{PASSWORD_POLICY_HINT}</p>
 
               {/* Role Presets */}
               <div className="space-y-2">
@@ -908,6 +1044,89 @@ export default function TeamUsersManager() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* RESET STAFF PIN / PASSWORD MODAL */}
+      {resetPinMember && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmResetPin}
+            className="bg-white border border-[#E2E8F0] rounded-[6px] w-full max-w-md overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-[#F8FAFC] border-b border-[#E2E8F0] flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-bold text-[#0F172A]">
+                  Reset PIN / Password: {resetPinMember.full_name}
+                </h3>
+                <p className="text-xs text-[#475569] font-mono">
+                  {resetPinMember.username ? `@${resetPinMember.username}` : resetPinMember.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetPinMember(null)}
+                className="text-[#475569] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              {resetPinError && (
+                <div className="p-3 rounded-[6px] bg-[#FEF2F2] border border-rose-200 text-rose-900 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+                  <span>{resetPinError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-[#475569] mb-1">
+                  New PIN or Basic Password *
+                </label>
+                <div className="relative">
+                  <input
+                    type={showResetPinValue ? 'text' : 'password'}
+                    required
+                    minLength={4}
+                    maxLength={64}
+                    autoFocus
+                    value={resetPinValue}
+                    onChange={(e) => setResetPinValue(e.target.value)}
+                    placeholder="e.g. 1234 or rahul12"
+                    className="h-10 w-full pl-3 pr-9 border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono text-[#0F172A] mas-focus-ring"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPinValue((v) => !v)}
+                    className="absolute inset-y-0 right-0 px-2.5 flex items-center text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                    aria-label={showResetPinValue ? 'Hide PIN or password' : 'Show PIN or password'}
+                  >
+                    {showResetPinValue ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#475569] mt-1">{STAFF_PIN_POLICY_HINT}</p>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 bg-[#F8FAFC] border-t border-[#E2E8F0] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setResetPinMember(null)}
+                className="h-10 px-4 bg-white border border-[#E2E8F0] text-[#475569] rounded-[6px] text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isResettingPin}
+                className="h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-slate-300 text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {isResettingPin && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Save New PIN / Password</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

@@ -16,10 +16,10 @@ import {
   EscPosStoreInfo,
   buildEscPosReceipt,
   buildEscPosTestSlip,
-  buildThermalReceiptHtml,
   formatThermalPlainText,
-  printThermalHtmlIframe,
 } from './escpos-builder';
+import { buildTestPrintHtml, buildThermalReceiptHtml } from './invoice-templates';
+import { printHtmlDocumentSafely } from './print-engine';
 
 export interface ThermalBridgeResult {
   ok: boolean;
@@ -272,23 +272,40 @@ export async function dispatchThermalWithBridge(
   }
 
   // Standard Browser Print (or automatic seamless fallback when bridge is unavailable)
-  const html = buildThermalReceiptHtml(voucher, storeMeta, widthMm);
-  const iframeRes = await printThermalHtmlIframe(html);
-  const isFallback = Boolean(bridgeFailureReason);
+  const thermalWidth = widthMm === 58 ? '58mm' : '80mm';
+  try {
+    const html = options?.isTestSlip
+      ? buildTestPrintHtml(storeMeta, thermalWidth)
+      : buildThermalReceiptHtml(voucher, storeMeta, thermalWidth);
+    const docTitle = options?.isTestSlip ? `TestSlip-${thermalWidth}` : voucher.invoiceNumber;
+    const iframeRes = await printHtmlDocumentSafely(html, thermalWidth, docTitle);
+    const isFallback = Boolean(bridgeFailureReason);
 
-  return {
-    ok: iframeRes.ok,
-    format,
-    channel: 'THERMAL_IFRAME',
-    usedFallback: isFallback,
-    fallbackReason: bridgeFailureReason,
-    message: iframeRes.ok
-      ? isFallback
-        ? `Silent bridge unavailable (${bridgeFailureReason}) — opened isolated ${widthMm}mm browser print automatically.`
-        : `Opened isolated ${widthMm}mm thermal receipt print dialog.`
-      : `Thermal browser print failed: ${iframeRes.error || 'Unknown error'}`,
-    error: iframeRes.error,
-  };
+    return {
+      ok: iframeRes.ok,
+      format,
+      channel: 'THERMAL_IFRAME',
+      usedFallback: isFallback,
+      fallbackReason: bridgeFailureReason,
+      message: iframeRes.ok
+        ? isFallback
+          ? `Silent bridge unavailable (${bridgeFailureReason}) — opened isolated ${widthMm}mm browser print automatically.`
+          : `Opened isolated ${widthMm}mm thermal receipt print dialog.`
+        : `Thermal browser print failed: ${iframeRes.error || 'Unknown error'}`,
+      error: iframeRes.error,
+    };
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      format,
+      channel: 'THERMAL_IFRAME',
+      usedFallback: Boolean(bridgeFailureReason),
+      fallbackReason: bridgeFailureReason,
+      message: `Thermal print failed: ${errMsg}`,
+      error: errMsg,
+    };
+  }
 }
 
 export {

@@ -22,6 +22,7 @@ import {
   saveWorkstationPrinterConfig,
 } from '@/lib/printer-config';
 import { printWorkstationTestSlip } from '@/lib/print-dispatcher';
+import { formatUserError } from '@/lib/format-user-error';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 
 const PAPER_FORMAT_OPTIONS: Array<{ value: PrintPaperFormat; label: string }> = [
@@ -106,8 +107,13 @@ export default function PrinterSettingsPanel() {
         testFormat
       );
       setStatusBanner({
-        type: res.usedFallback ? 'warning' : res.ok ? 'success' : 'warning',
+        type: res.usedFallback ? 'warning' : res.ok ? 'success' : 'error',
         text: res.message,
+      });
+    } catch (err: unknown) {
+      setStatusBanner({
+        type: 'error',
+        text: formatUserError(err).message,
       });
     } finally {
       setIsPrintingTest(false);
@@ -179,6 +185,8 @@ export default function PrinterSettingsPanel() {
           className={`px-5 py-2.5 text-xs font-medium flex items-center gap-2 ${
             statusBanner.type === 'success'
               ? 'bg-[#ECFDF5] text-[#047857]'
+              : statusBanner.type === 'error'
+              ? 'bg-[#FEF2F2] text-[#B91C1C]'
               : 'bg-[#FFFBEB] text-[#B45309]'
           }`}
         >

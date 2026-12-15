@@ -87,6 +87,7 @@ export interface CachedProductCategory {
   code: string;
   name: string;
   description?: string;
+  default_mrp_discount_percent?: number;
   is_active?: boolean;
 }
 
@@ -98,6 +99,8 @@ export interface CachedProductSize {
   size: string; // e.g. "1.5 inch", "10mm", "XL", "500ml"
   uom?: string;
   sku?: string;
+  mrp_paise?: number;
+  mrp_discount_percent?: number;
   taxable_rate_paise: number;
   memo_rate_paise: number;
   purchase_rate_paise?: number;
@@ -118,6 +121,8 @@ export interface CachedProductVariant {
   size: string;         // e.g. "10mm", "XL", "4x2 ft", "500ml"
   uom?: string;
   sku?: string;
+  mrp_paise?: number;
+  mrp_discount_percent?: number;
   taxable_rate_paise: number;
   memo_rate_paise: number;
   purchase_rate_paise?: number;
@@ -152,6 +157,19 @@ export interface CachedArea {
   is_active?: boolean;
 }
 
+export interface CachedRoute {
+  id: string;
+  store_id?: string;
+  code?: string;
+  name: string;
+  description?: string;
+  assigned_salesman?: string;
+  area_id?: string | null;
+  area_ids: string[];
+  is_active?: boolean;
+  deleted_at?: string | null;
+}
+
 export interface CachedProduct {
   id: string;
   store_id?: string;
@@ -165,6 +183,8 @@ export interface CachedProduct {
   base_uom_id: string;
   base_uom_code: string;
   current_stock_base_qty: number;
+  mrp_paise?: number;
+  mrp_discount_percent?: number;
   taxable_rate_paise?: number;
   memo_rate_paise?: number;
   purchase_rate_paise?: number;
@@ -311,6 +331,7 @@ export interface CachedParty {
   state?: string;
   state_code?: string;
   pincode?: string;
+  route_id?: string;
   main_area?: string;
   area_id?: string;
   area_name?: string;
@@ -813,6 +834,16 @@ export function sanitizeProductPayload(
     : firstVisibleVariant?.gst_rate;
   const gstRate = Math.max(0, sanitizeNumber(rawGst, 18));
 
+  const rawMrp = isFiniteNumericInput(product?.mrp_paise) && sanitizePaise(product?.mrp_paise) > 0
+    ? product.mrp_paise
+    : firstVisibleVariant?.mrp_paise ?? product?.mrp_paise;
+  const mrpPaise = Math.max(0, sanitizePaise(rawMrp));
+
+  const rawMrpDisc = isFiniteNumericInput(product?.mrp_discount_percent)
+    ? product.mrp_discount_percent
+    : firstVisibleVariant?.mrp_discount_percent;
+  const mrpDiscountPercent = Math.min(100, Math.max(0, sanitizeNumber(rawMrpDisc, 0)));
+
   const rawStock = isFiniteNumericInput(product?.current_stock_base_qty)
     ? product.current_stock_base_qty
     : isFiniteNumericInput(product?.stock_qty)
@@ -836,7 +867,7 @@ export function sanitizeProductPayload(
   return sanitizeSupabaseUpsertPayload({
     id: isValidUUID(product?.id) ? product.id : generateUUID(),
     store_id: targetStoreId,
-    category_id: product?.category_id || null,
+    category_id: isValidUUID(product?.category_id) ? product.category_id : null,
     category_name: product?.category_name || null,
     item_code: cleanCode,
     sku: cleanSku,
@@ -845,6 +876,8 @@ export function sanitizeProductPayload(
     gst_rate: gstRate,
     base_uom_id: baseUomId,
     current_stock_base_qty: stockQty,
+    mrp_paise: mrpPaise,
+    mrp_discount_percent: mrpDiscountPercent,
     taxable_rate_paise: taxablePaise,
     memo_rate_paise: memoPaise,
     last_purchase_cost_paise: lastPurchaseCostPaise,
@@ -890,6 +923,16 @@ export function sanitizeVariantPayload(
     parentProduct?.last_purchase_cost_paise;
   const purchasePaise = Math.max(0, sanitizePaise(rawCost));
 
+  const rawMrp = isFiniteNumericInput(variant?.mrp_paise)
+    ? variant.mrp_paise
+    : parentProduct?.mrp_paise;
+  const mrpPaise = Math.max(0, sanitizePaise(rawMrp));
+
+  const rawMrpDisc = isFiniteNumericInput(variant?.mrp_discount_percent)
+    ? variant.mrp_discount_percent
+    : parentProduct?.mrp_discount_percent;
+  const mrpDiscountPercent = Math.min(100, Math.max(0, sanitizeNumber(rawMrpDisc, 0)));
+
   const rawGst = isFiniteNumericInput(variant?.gst_rate)
     ? variant.gst_rate
     : parentProduct?.gst_rate;
@@ -913,6 +956,8 @@ export function sanitizeVariantPayload(
     sku: String(variant?.sku || vCode).trim() || vCode,
     hsn_code: String(variant?.hsn_code ?? parentProduct?.hsn_code ?? '').trim(),
     gst_rate: gstRate,
+    mrp_paise: mrpPaise,
+    mrp_discount_percent: mrpDiscountPercent,
     purchase_rate_paise: purchasePaise,
     taxable_rate_paise: taxablePaise,
     memo_rate_paise: memoPaise,
@@ -998,6 +1043,7 @@ export function sanitizePartyPayload(
     shipping_address: party?.shipping_address || null,
     district_id: isValidUUID(party?.district_id) ? party.district_id : null,
     district_name: party?.district_name || null,
+    route_id: isValidUUID(party?.route_id) ? party.route_id : null,
     area_id: isValidUUID(party?.area_id) ? party.area_id : null,
     main_area: party?.main_area || null,
     area_name: party?.area_name || null,
@@ -1120,6 +1166,8 @@ export async function cacheProducts(
         sku: sanitizedVar.sku,
         hsn_code: sanitizedVar.hsn_code,
         gst_rate: sanitizedVar.gst_rate,
+        mrp_paise: sanitizedVar.mrp_paise,
+        mrp_discount_percent: sanitizedVar.mrp_discount_percent,
         purchase_rate_paise: sanitizedVar.purchase_rate_paise,
         taxable_rate_paise: sanitizedVar.taxable_rate_paise,
         memo_rate_paise: sanitizedVar.memo_rate_paise,
@@ -1130,6 +1178,8 @@ export async function cacheProducts(
     return {
       ...prod,
       id: prodUuid,
+      mrp_paise: sanitizedParent.mrp_paise,
+      mrp_discount_percent: sanitizedParent.mrp_discount_percent,
       taxable_rate_paise: sanitizedParent.taxable_rate_paise,
       memo_rate_paise: sanitizedParent.memo_rate_paise,
       purchase_rate_paise: sanitizedParent.last_purchase_cost_paise,
@@ -1277,6 +1327,8 @@ export async function saveProductVariants(
       sku: sanitized.sku,
       hsn_code: sanitized.hsn_code,
       gst_rate: sanitized.gst_rate,
+      mrp_paise: sanitized.mrp_paise,
+      mrp_discount_percent: sanitized.mrp_discount_percent,
       purchase_rate_paise: sanitized.purchase_rate_paise,
       taxable_rate_paise: sanitized.taxable_rate_paise,
       memo_rate_paise: sanitized.memo_rate_paise,
@@ -2250,6 +2302,8 @@ export async function syncMasterDataFromSupabase(
           sku: row.sku || row.variant_code || undefined,
           hsn_code: row.hsn_code || undefined,
           gst_rate: row.gst_rate !== null && row.gst_rate !== undefined ? Number(row.gst_rate) : undefined,
+          mrp_paise: Number(row.mrp_paise || 0),
+          mrp_discount_percent: Number(row.mrp_discount_percent || 0),
           purchase_rate_paise: Number(row.purchase_rate_paise || 0),
           taxable_rate_paise: Number(row.taxable_rate_paise || 0),
           memo_rate_paise: Number(row.memo_rate_paise || 0),
@@ -2317,6 +2371,7 @@ export async function syncMasterDataFromSupabase(
           billing_address: row.billing_address || undefined,
           shipping_same_as_billing: row.shipping_same_as_billing ?? true,
           shipping_address: row.shipping_address || undefined,
+          route_id: row.route_id || undefined,
           main_area: row.main_area || undefined,
           area_id: row.area_id || undefined,
           area_name: row.area_name || undefined,
@@ -2396,9 +2451,11 @@ export async function syncMasterDataFromSupabase(
           base_uom_id: row.base_uom_id || 'e0000000-0000-0000-0000-000000000001',
           base_uom_code: existing?.base_uom_code || 'PCS',
           current_stock_base_qty: Number(row.current_stock_base_qty || 0),
+          mrp_paise: Number(row.mrp_paise || 0),
+          mrp_discount_percent: Number(row.mrp_discount_percent || 0),
           taxable_rate_paise: Number(row.taxable_rate_paise || 0),
           memo_rate_paise: Number(row.memo_rate_paise || 0),
-          purchase_rate_paise: Number(row.purchase_rate_paise || 0),
+          purchase_rate_paise: Number(row.last_purchase_cost_paise ?? row.purchase_rate_paise ?? 0),
           reorder_level_qty: Number(row.reorder_level_qty || 10),
           default_godown_id: row.default_godown_id || undefined,
           is_active: row.is_active !== false,

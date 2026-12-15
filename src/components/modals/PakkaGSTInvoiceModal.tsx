@@ -8,6 +8,7 @@ import { BillPrintData } from '@/lib/printer';
 import { PrintPaperFormat, loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
+import { formatUserError } from '@/lib/format-user-error';
 import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
@@ -210,6 +211,8 @@ export default function PakkaGSTInvoiceModal({
       if ((printLayout === 'THERMAL_80MM' || printLayout === 'THERMAL_58MM') && !res.usedFallback) {
         onClose();
       }
+    } catch (err: unknown) {
+      setPrintError(formatUserError(err).message);
     } finally {
       setIsPrinting(false);
     }
@@ -376,8 +379,7 @@ export default function PakkaGSTInvoiceModal({
           </div>
         ) : (
           /* Printable A4 / A5 Layout View */
-          <div 
-            id="printable-area" 
+          <div
             className={`text-slate-800 bg-white font-sans leading-tight overflow-y-auto max-h-[82vh] ${
               printLayout === 'A5' ? 'p-4 text-[10px]' : 'p-8 text-xs'
             }`}

@@ -2260,10 +2260,14 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
       assert.equal(gitignore.includes(pattern), true, `.gitignore must include ${pattern}`);
     }
 
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    );
     const tauriConf = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'tauri.conf.json'), 'utf8')
     );
-    assert.equal(tauriConf.version, '1.0.0');
+    assert.match(tauriConf.version, /^\d+\.\d+\.\d+$/);
+    assert.equal(tauriConf.version, pkgJson.version);
     assert.equal(tauriConf.bundle?.createUpdaterArtifacts, true);
     assert.equal(Array.isArray(tauriConf.bundle?.targets) && tauriConf.bundle.targets.includes('nsis'), true);
     assert.equal(tauriConf.plugins?.updater?.windows?.installMode, 'passive');
@@ -2278,6 +2282,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(capDefault.permissions.includes('process:default'), true);
 
     const cargoToml = fs.readFileSync(path.resolve(process.cwd(), 'src-tauri', 'Cargo.toml'), 'utf8');
+    assert.equal(cargoToml.includes(`version = "${tauriConf.version}"`), true);
     assert.equal(cargoToml.includes('tauri-plugin-updater'), true);
     assert.equal(cargoToml.includes('tauri-plugin-process'), true);
 
@@ -3478,5 +3483,352 @@ describe('AI Scan Bill / Memo (Matching, Decimal Math & Security Contracts)', ()
     assert.equal(fnCode.includes("from('support_access_sessions')"), true);
     assert.equal(fnCode.includes("from('user_stores')"), true);
     assert.equal(fnCode.includes("from('stores')"), true);
+  });
+
+  test('Isolated Iframe Print Engine & Invoice Templates: escapeHtml, Standalone Light Mode, Zero Marathi, Exact Paise Parity & Source Guards', async () => {
+    const engineMod = loadTsModule('src/lib/print-engine.ts');
+    const tplMod = loadTsModule('src/lib/invoice-templates.ts');
+    const {
+      escapeHtml,
+      normalizePrintPageSize,
+      buildStandalonePrintDocument,
+      printHtmlDocument,
+    } = engineMod;
+    const {
+      buildA4InvoiceHtml,
+      buildThermalReceiptHtml,
+      buildTestPrintHtml,
+    } = tplMod;
+
+    // 1. HTML escaping edge cases & empty HTML assertion
+    assert.equal(escapeHtml('A & B <Traders>'), 'A &amp; B &lt;Traders&gt;');
+    assert.equal(escapeHtml('3/4" Bolt'), '3/4&quot; Bolt');
+    assert.equal(escapeHtml("Rohan's Store"), 'Rohan&#39;s Store');
+    assert.equal(escapeHtml(null), '');
+    assert.equal(escapeHtml(undefined), '');
+    await assert.rejects(() => printHtmlDocument('<div>too short</div>', 'A4'), /empty or incomplete/i);
+
+    assert.equal(normalizePrintPageSize('THERMAL_80MM'), '80mm');
+    assert.equal(normalizePrintPageSize('THERMAL_58MM'), '58mm');
+    assert.equal(normalizePrintPageSize('A5'), 'A5');
+    assert.equal(normalizePrintPageSize('A4'), 'A4');
+
+    // 2. Standalone print document wrapper guarantees light-mode reset CSS, opacity: 1, & safe title
+    const wrappedDoc = buildStandalonePrintDocument(
+      '<div>Hello</div>',
+      'A4',
+      'INV/26-27/001'
+    );
+    assert.equal(wrappedDoc.includes(':root { color-scheme: light only; }'), true);
+    assert.equal(wrappedDoc.includes('background: #FFFFFF !important;'), true);
+    assert.equal(wrappedDoc.includes('color: #000000 !important;'), true);
+    assert.equal(wrappedDoc.includes('opacity: 1 !important;'), true);
+    assert.equal(wrappedDoc.includes('visibility: visible !important;'), true);
+    assert.equal(wrappedDoc.includes('<title>INV-26-27-001</title>'), true);
+    assert.equal(wrappedDoc.includes('thead { display: table-header-group; }'), true);
+
+    // 3. A4 / A5 HTML generation with special characters, Marathi suppression, snake_case invoice_items & grand_total_paise parity
+    const specialTaxInvoice = {
+      invoice_number: 'INV/26-27/0501',
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-12-14',
+      customerName: 'A & B <Traders>',
+      marname: 'ए अँड बी ट्रेडर्स',
+      mar_address: 'पुणे',
+      customerGstin: '27AAACA1234A1Z5',
+      items: [
+        {
+          name: '3/4" Bolt',
+          uom: 'PCS',
+          qty: 10,
+          unitRatePaise: 10000,
+          taxablePaise: 100000,
+          gstRate: 18,
+          totalPaise: 118000,
+          hsn: '7318',
+        },
+      ],
+      subtotalPaise: 100000,
+      discountPaise: 0,
+      taxablePaise: 100000,
+      cgstPaise: 9000,
+      sgstPaise: 9000,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      grand_total_paise: 118000,
+      paymentMode: 'CREDIT',
+    };
+    const a4TaxHtml = buildA4InvoiceHtml(
+      specialTaxInvoice,
+      { name: 'MCodes & Sons', gstin: '27AAACM0000A1Z5' },
+      'A4'
+    );
+    assert.equal(a4TaxHtml.includes('TAX INVOICE'), true);
+    assert.equal(a4TaxHtml.includes('A &amp; B &lt;Traders&gt;'), true);
+    assert.equal(a4TaxHtml.includes('3/4&quot; Bolt'), true);
+    assert.equal(a4TaxHtml.includes('1,180.00'), true);
+    assert.equal(a4TaxHtml.includes('ए अँड बी'), false);
+    assert.equal(a4TaxHtml.includes('पुणे'), false);
+    assert.equal(a4TaxHtml.includes(':root { color-scheme: light only; }'), true);
+
+    // 3b. Raw Supabase MasterInvoiceRecord (`invoice_items` + `party.name` + `total_amount`) mapping
+    const rawRegisterInvoice = {
+      invoice_number: 'EST/26-27/0909',
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-14',
+      party: { name: 'Shree Ganesh Hardware' },
+      invoice_items: [
+        {
+          description: 'Brass Hinge 4 Inch',
+          uom_code: 'BOX',
+          quantity_billed: 5,
+          unit_rate_paise: 25000,
+          discount_amount_paise: 5000,
+          taxable_value_paise: 120000,
+          gst_rate: 0,
+          total_item_paise: 120000,
+        },
+      ],
+      total_amount: 120000,
+    };
+    const rawRegisterHtml = buildA4InvoiceHtml(rawRegisterInvoice, { name: 'MCodes & Sons' }, 'A4');
+    assert.equal(rawRegisterHtml.includes('Shree Ganesh Hardware'), true);
+    assert.equal(rawRegisterHtml.includes('Brass Hinge 4 Inch'), true);
+    assert.equal(rawRegisterHtml.includes('1,200.00'), true);
+    assert.equal(rawRegisterHtml.includes('ESTIMATE MEMO'), true);
+
+    // 4. Estimate Memo strict zero-tax / zero-GSTIN / zero-Chitti compliance (A5 + 80mm + 58mm)
+    const specialMemo = {
+      ...specialTaxInvoice,
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_number: 'EST/26-27/0502',
+      taxablePaise: 0,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      grand_total_paise: 100000,
+      items: [
+        {
+          ...specialTaxInvoice.items[0],
+          totalPaise: 100000,
+        },
+      ],
+    };
+    const a5MemoHtml = buildA4InvoiceHtml(specialMemo, { name: 'MCodes & Sons', gstin: '27AAACM0000A1Z5' }, 'A5');
+    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), true);
+    assert.equal(a5MemoHtml.includes('TAX INVOICE'), false);
+    assert.equal(a5MemoHtml.includes('GSTIN'), false);
+    assert.equal(a5MemoHtml.includes('CGST'), false);
+    assert.equal(a5MemoHtml.includes('Chitti'), false);
+    assert.equal(a5MemoHtml.includes('Kaccha'), false);
+    assert.equal(a5MemoHtml.includes('1,000.00'), true);
+
+    const thermal80Memo = buildThermalReceiptHtml(specialMemo, { name: 'MCodes & Sons', gstin: '27AAACM0000A1Z5' }, '80mm');
+    assert.equal(thermal80Memo.includes('size: 80mm auto'), true);
+    assert.equal(thermal80Memo.includes('ESTIMATE MEMO'), true);
+    assert.equal(thermal80Memo.includes('GST SUMMARY'), false);
+    assert.equal(thermal80Memo.includes('GSTIN'), false);
+    assert.equal(thermal80Memo.includes('A &amp; B &lt;Traders&gt;'), true);
+    assert.equal(thermal80Memo.includes('3/4&quot; Bolt'), true);
+
+    const thermal58Tax = buildThermalReceiptHtml(specialTaxInvoice, { name: 'MCodes & Sons', gstin: '27AAACM0000A1Z5' }, '58mm');
+    assert.equal(thermal58Tax.includes('size: 58mm auto'), true);
+    assert.equal(thermal58Tax.includes('TAX INVOICE'), true);
+    assert.equal(thermal58Tax.includes('GST SUMMARY'), true);
+
+    // 5. Test slip generator across paper sizes
+    for (const sz of ['A4', 'A5', '80mm', '58mm']) {
+      const testHtml = buildTestPrintHtml({ name: 'MCodes Hardware', marname: 'मराठी' }, sz);
+      assert.equal(testHtml.includes('3/4&quot; Bolt'), true);
+      assert.equal(testHtml.includes('&lt;Sample&gt;'), true);
+      assert.equal(testHtml.includes('मराठी'), false);
+    }
+
+    // 6. Regression source guards: persistent same-origin iframe (doc.open/write/close), 150ms paint settle, 120s cleanup fallback, opacity: 1
+    const engineCode = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/print-engine.ts'), 'utf8');
+    assert.equal(engineCode.includes("left = '-9999px'"), true);
+    assert.equal(engineCode.includes("opacity = '1'"), true);
+    assert.equal(engineCode.includes("visibility = 'visible'"), true);
+    assert.equal(engineCode.includes("zIndex = '-1'"), true);
+    assert.equal(engineCode.includes("opacity = '0'"), false);
+    assert.equal(engineCode.includes('doc.open()'), true);
+    assert.equal(engineCode.includes('doc.write(fullHtml)'), true);
+    assert.equal(engineCode.includes('doc.close()'), true);
+    assert.equal(engineCode.includes('new Blob([fullHtml]'), false);
+    assert.equal(engineCode.includes("console.info('[MAS Print]'"), true);
+    assert.equal(engineCode.includes("width: '210mm'"), true);
+    assert.equal(engineCode.includes("afterprint"), true);
+    assert.equal(engineCode.includes('PRINT_PAINT_DELAY_MS = 150'), true);
+    assert.equal(engineCode.includes('AFTERPRINT_CLEANUP_DELAY_MS = 1000'), true);
+    assert.equal(engineCode.includes('FALLBACK_CLEANUP_TIMEOUT_MS = 120_000'), true);
+    assert.equal(engineCode.includes("style.width = '0'"), false);
+
+    // 7. Error surfacing & dispatcher try/catch source guards
+    const dispatcherSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/print-dispatcher.ts'), 'utf8');
+    assert.equal(dispatcherSrc.includes('catch (err: unknown)'), true);
+    const printerPanelSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/admin/PrinterSettingsPanel.tsx'),
+      'utf8'
+    );
+    assert.equal(printerPanelSrc.includes('catch (err: unknown)'), true);
+    assert.equal(printerPanelSrc.includes('formatUserError(err).message'), true);
+
+    const globalsCss = fs.readFileSync(path.resolve(process.cwd(), 'src/app/globals.css'), 'utf8');
+    assert.equal(globalsCss.includes('visibility: hidden'), false);
+    const customersPage = fs.readFileSync(path.resolve(process.cwd(), 'src/app/customers/page.tsx'), 'utf8');
+    assert.equal(customersPage.includes('@media print'), false);
+
+    const checkNoWindowPrint = (relPath) => {
+      const txt = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      assert.equal(txt.includes('window.print('), false, `Found raw window.print() in ${relPath}`);
+    };
+    checkNoWindowPrint('src/app/aging/page.tsx');
+    checkNoWindowPrint('src/app/packing-slips/page.tsx');
+    checkNoWindowPrint('src/app/transfers/page.tsx');
+    checkNoWindowPrint('src/components/customers/PartyMasterEditor.tsx');
+  });
+});
+
+describe('Staff Simple Auth (Username + 4-Digit PIN / Basic Password)', () => {
+  test('normalizeUsername accepts valid usernames and rejects spaces/empty strings', () => {
+    const staffAuth = loadTsModule('src/lib/staff-auth.ts');
+    const { normalizeUsername, sanitizeUsernameInput } = staffAuth;
+
+    assert.equal(normalizeUsername('rahul_01'), 'rahul_01');
+    assert.equal(normalizeUsername('  Rahul.Store-2 '), 'rahul.store-2');
+    assert.equal(sanitizeUsernameInput(' Rahul 01 '), 'rahul01');
+
+    assert.throws(() => normalizeUsername(''), /Username must be 3/);
+    assert.throws(() => normalizeUsername('    '), /Username must be 3/);
+    assert.throws(() => normalizeUsername('ab'), /Username must be 3/);
+    assert.throws(() => normalizeUsername('rahul@shop'), /Username must be 3/);
+  });
+
+  test('validateStaffPinOrPassword allows 4-digit PINs and basic words while rejecting <4 chars', () => {
+    const staffAuth = loadTsModule('src/lib/staff-auth.ts');
+    const valMod = loadTsModule('src/lib/validators.ts');
+    const { validateStaffPinOrPassword, toSupabaseStaffPassword } = staffAuth;
+
+    assert.equal(validateStaffPinOrPassword('1234').valid, true);
+    assert.equal(validateStaffPinOrPassword('shop1').valid, true);
+    assert.equal(validateStaffPinOrPassword('rahul').valid, true);
+    assert.equal(validateStaffPinOrPassword('123').valid, false);
+    assert.equal(validateStaffPinOrPassword('  12  ').valid, false);
+    assert.equal(validateStaffPinOrPassword('').valid, false);
+
+    const derived = toSupabaseStaffPassword('1234');
+    assert.equal(derived, 'MasStaff1!#1234');
+    assert.equal(valMod.validateStrongPassword(derived).valid, true);
+    assert.equal(derived.length >= 10, true);
+  });
+
+  test('migration 1022 and admin-manage-staff preserve OWNER/Super-Admin security and STAFF_SIMPLE onboarding bypass', () => {
+    const migSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1022_staff_simple_auth.sql'),
+      'utf8'
+    );
+    assert.equal(migSql.includes('ADD COLUMN IF NOT EXISTS username TEXT'), true);
+    assert.equal(migSql.includes('ADD COLUMN IF NOT EXISTS auth_mode TEXT'), true);
+    assert.equal(migSql.includes('idx_profiles_username_lower'), true);
+    assert.equal(migSql.includes('CREATE OR REPLACE FUNCTION public.resolve_login_identity'), true);
+    assert.equal(migSql.includes('GRANT EXECUTE ON FUNCTION public.resolve_login_identity(TEXT) TO anon, authenticated'), true);
+    assert.equal(migSql.includes('DROP FUNCTION IF EXISTS public.get_store_team_members(UUID)'), true);
+    assert.equal(migSql.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+    const fnCode = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/functions/admin-manage-staff/index.ts'),
+      'utf8'
+    );
+    assert.equal(fnCode.includes("MasStaff1!#"), true);
+    assert.equal(fnCode.includes('onboarding_completed: true'), true);
+    assert.equal(fnCode.includes("auth_mode: 'STAFF_SIMPLE'"), true);
+    assert.equal(fnCode.includes("action === 'RESET_PASSWORD'"), true);
+    assert.equal(fnCode.includes('is_super_admin === true'), true);
+    assert.equal(fnCode.includes("action: 'STAFF_CREATED'"), true);
+    assert.equal(fnCode.includes("action: 'STAFF_PIN_RESET'"), true);
+  });
+});
+
+describe('Multi-Area Routes, MRP & Category Discounts, and Fast Entry Removal', () => {
+  test('normalizeRouteAreaIds, toggleAreaSelection, and partyMatchesRoute handle multiple areas & legacy records', () => {
+    const routeMod = loadTsModule('src/lib/route-area-utils.ts');
+    const a1 = '11111111-1111-4111-8111-111111111111';
+    const a2 = '22222222-2222-4222-8222-222222222222';
+    const a3 = '33333333-3333-4333-8333-333333333333';
+    const rId = '99999999-9999-4999-8999-999999999999';
+
+    assert.deepEqual(
+      routeMod.normalizeRouteAreaIds({ area_id: a2, area_ids: [a1, a2, 'not-a-uuid', a1] }),
+      [a1, a2]
+    );
+    assert.deepEqual(routeMod.toggleAreaSelection([a1], a2), [a1, a2]);
+    assert.deepEqual(routeMod.toggleAreaSelection([a1, a2], a1), [a2]);
+
+    const areas = [
+      { id: a1, code: 'AREA-1', name: 'Kondhwa' },
+      { id: a2, code: 'AREA-2', name: 'Saswad' },
+      { id: a3, code: 'AREA-3', name: 'Baner' },
+    ];
+    const areaMap = routeMod.buildAreaLookupMap(areas);
+    const route = { id: rId, name: 'South Beat', area_id: a1, area_ids: [a1, a2] };
+
+    assert.equal(routeMod.partyMatchesRoute({ area_id: a1 }, route, areaMap), true);
+    assert.equal(routeMod.partyMatchesRoute({ area_id: a2 }, route, areaMap), true);
+    assert.equal(routeMod.partyMatchesRoute({ area_name: 'saswad' }, route, areaMap), true);
+    assert.equal(routeMod.partyMatchesRoute({ route_id: rId }, route, areaMap), true);
+    assert.equal(routeMod.partyMatchesRoute({ main_area: 'South Beat' }, route, areaMap), true);
+    assert.equal(routeMod.partyMatchesRoute({ area_id: a3, area_name: 'Baner' }, route, areaMap), false);
+  });
+
+  test('MRP & Category Discount pricing uses exact Decimal.ROUND_HALF_UP paise math', () => {
+    const mrpMod = loadTsModule('src/lib/mrp-pricing.ts');
+
+    assert.equal(mrpMod.clampMrpDiscountPercent(-5), 0);
+    assert.equal(mrpMod.clampMrpDiscountPercent(120), 100);
+    assert.equal(mrpMod.clampMrpDiscountPercent('15.556'), 15.56);
+
+    // 1000.00 (100000p) * (1 - 15/100) = 850.00 (85000p)
+    assert.equal(mrpMod.calculateMrpSalePricePaise(100000, 15), 85000);
+    // 99.99 (9999p) * 0.85 = 8499.15 -> 8499p
+    assert.equal(mrpMod.calculateMrpSalePricePaise(9999, 15), 8499);
+    // Half-up edge: 100.05 (10005p) * 10% off (9004.5p) -> 9005p
+    assert.equal(mrpMod.calculateMrpSalePricePaise(10005, 10), 9005);
+
+    assert.equal(mrpMod.calculateMrpSalePriceRupeesString('500', '20'), '400.00');
+    assert.equal(mrpMod.calculateMrpSalePriceRupeesString('0', '20'), null);
+  });
+
+  test('Fast Keyboard Item Entry removed from Item Master & migration 1023 contains all schema updates', () => {
+    const productsPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/app/products/page.tsx'),
+      'utf8'
+    );
+    const editorSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/products/ItemEditorWorkspace.tsx'),
+      'utf8'
+    );
+    const areasPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/app/areas/page.tsx'),
+      'utf8'
+    );
+
+    assert.equal(productsPageSrc.includes('Fast Keyboard Item Entry'), false);
+    assert.equal(productsPageSrc.includes('handleFastAddItem'), false);
+    assert.equal(editorSrc.includes('100% Enter-Driven Grid'), false);
+    assert.equal(editorSrc.includes('emptyEnterArmedRow'), false);
+    assert.equal(areasPageSrc.includes('MultiSelectAreaPicker'), true);
+
+    const mig1023 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1023_routes_mrp_category_discounts.sql'),
+      'utf8'
+    );
+    assert.equal(mig1023.includes('CREATE TABLE IF NOT EXISTS public.routes'), true);
+    assert.equal(mig1023.includes('area_ids UUID[]'), true);
+    assert.equal(mig1023.includes('ENABLE ROW LEVEL SECURITY'), true);
+    assert.equal(mig1023.includes('mrp_paise BIGINT NOT NULL DEFAULT 0'), true);
+    assert.equal(mig1023.includes('mrp_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0'), true);
+    assert.equal(mig1023.includes('default_mrp_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0'), true);
+    assert.equal(mig1023.includes('update_category_discount_and_reprice_atomic'), true);
+    assert.equal(mig1023.includes("NOTIFY pgrst, 'reload schema';"), true);
   });
 });

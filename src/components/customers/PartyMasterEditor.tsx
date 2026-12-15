@@ -3,6 +3,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useMasterData } from '@/context/MasterDataContext';
+import { printHtmlDocument } from '@/lib/print-engine';
+import { buildPartyEnvelopeHtml, buildPartyProfileHtml } from '@/lib/invoice-templates';
 import Decimal from 'decimal.js';
 import {
   User,
@@ -132,6 +135,7 @@ export default function PartyMasterEditor({
 }: PartyMasterEditorProps) {
   const queryClient = useQueryClient();
   const { activeStore, isReadOnlyLicense } = useTenantConfig();
+  const { areas, routes } = useMasterData();
   const isNew = !party;
   const [activeTab, setActiveTab] = useState<PartyTabKey>(controlledTab || 'INFO');
 
@@ -532,6 +536,17 @@ export default function PartyMasterEditor({
           .filter(Boolean)
           .join(', ') + (regFields.pincode.trim() ? ` - ${regFields.pincode.trim()}` : '');
 
+      const matchedArea = areas.find(
+        (a) => a.name.trim().toLowerCase() === regFields.areaName.trim().toLowerCase()
+      );
+      const matchedRoute =
+        routes.find((r) => r.name.trim().toLowerCase() === regFields.mainArea.trim().toLowerCase()) ||
+        (matchedArea
+          ? routes.find((r) =>
+              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea.id.toLowerCase())
+            )
+          : undefined);
+
       const savedParty: CachedParty = {
         ...(party || {}),
         id: partyId,
@@ -557,6 +572,8 @@ export default function PartyMasterEditor({
         marathi_enabled: regFields.marathiEnabled,
         marname: regFields.marname.trim() || undefined,
         mar_address: regFields.marAddress.trim() || undefined,
+        route_id: matchedRoute?.id || party?.route_id || undefined,
+        area_id: matchedArea?.id || party?.area_id || undefined,
         main_area: regFields.mainArea.trim() || undefined,
         district_name: regFields.mainArea.trim() || undefined,
         area_name: regFields.areaName.trim() || undefined,
@@ -1637,7 +1654,27 @@ export default function PartyMasterEditor({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={async () => {
+                  try {
+                    const html = buildPartyEnvelopeHtml({
+                      name: regFields.name,
+                      displayName: regFields.displayName,
+                      addressParts: [
+                        regFields.officeAddress,
+                        regFields.areaName,
+                        regFields.mainArea,
+                        regFields.city,
+                        regFields.state,
+                      ],
+                      pincode: regFields.pincode,
+                      contact: regFields.whatsappNo || regFields.contacts.owner?.contact,
+                      bookingStation: regFields.bookingStation,
+                    });
+                    await printHtmlDocument(html, 'A4', `Envelope_${regFields.name || 'Party'}`);
+                  } catch (err) {
+                    setSaveNotice({ type: 'error', text: formatUserError(err).message });
+                  }
+                }}
                 className="px-4 py-1.5 bg-blue-600 text-white rounded font-bold flex items-center space-x-1"
               >
                 <Printer className="w-3.5 h-3.5" />
@@ -1695,7 +1732,32 @@ export default function PartyMasterEditor({
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={async () => {
+                  try {
+                    const html = buildPartyProfileHtml({
+                      name: regFields.name,
+                      acCode: regFields.acCode,
+                      groupName: regFields.groupName,
+                      accountType: regFields.accountType,
+                      gstin: regFields.gstin,
+                      panNo: regFields.panNo,
+                      addressParts: [
+                        regFields.officeAddress,
+                        regFields.areaName,
+                        regFields.mainArea,
+                        regFields.city,
+                        regFields.state,
+                      ],
+                      pincode: regFields.pincode,
+                      whatsappNo: regFields.whatsappNo,
+                      creditDays: Number(regFields.creditDays || 0),
+                      creditLimitPaise: toPaise(regFields.creditLimitRupees || '0'),
+                    });
+                    await printHtmlDocument(html, 'A4', `Profile_${regFields.name || 'Party'}`);
+                  } catch (err) {
+                    setSaveNotice({ type: 'error', text: formatUserError(err).message });
+                  }
+                }}
                 className="px-4 py-1.5 bg-blue-600 text-white rounded font-bold flex items-center space-x-1"
               >
                 <Printer className="w-3.5 h-3.5" />

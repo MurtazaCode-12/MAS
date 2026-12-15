@@ -1,6 +1,6 @@
 {
   "name": "mas-accounting",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "MAS (Mcodes Accounting Software) - High Performance Retail & Wholesale Accounting System",
   "scripts": {

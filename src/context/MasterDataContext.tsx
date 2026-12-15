@@ -8,6 +8,7 @@ import {
   CachedProductCategory,
   CachedDistrict,
   CachedArea,
+  CachedRoute,
   getCachedProducts, 
   getCachedParties, 
   replaceLocalProductsCache,
@@ -25,7 +26,8 @@ import {
 } from '@/lib/mock-data';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useAuth } from '@/context/AuthContext';
-import { isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { normalizeRouteAreaIds } from '@/lib/route-area-utils';
 import { useRealtimeSync } from '@/hooks/useRealtimeSync';
 import { CustomerOverlayRecord, ItemOverlayRecord } from '@/components/modals/AlphabeticalOverlayModal';
 import { buildCatalogEntriesFromProducts } from '@/lib/catalog-filter';
@@ -37,6 +39,7 @@ export interface MasterDataSnapshot {
   categories: CachedProductCategory[];
   districts: CachedDistrict[];
   areas: CachedArea[];
+  routes: CachedRoute[];
   customerOverlayRecords: CustomerOverlayRecord[];
   itemOverlayRecords: ItemOverlayRecord[];
   isReady: boolean;
@@ -48,6 +51,7 @@ export const masterDataMemoryStore: MasterDataSnapshot = {
   categories: INITIAL_MOCK_CATEGORIES,
   districts: INITIAL_MOCK_DISTRICTS,
   areas: INITIAL_MOCK_AREAS,
+  routes: [],
   customerOverlayRecords: [],
   itemOverlayRecords: [],
   isReady: false,
@@ -102,6 +106,7 @@ interface MasterDataContextValue {
   categories: CachedProductCategory[];
   districts: CachedDistrict[];
   areas: CachedArea[];
+  routes: CachedRoute[];
   customerOverlayRecords: CustomerOverlayRecord[];
   itemOverlayRecords: ItemOverlayRecord[];
   isReady: boolean;
@@ -156,10 +161,126 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
     trackStock: isStockTrackingEnabled,
   });
 
-  const [categories] = useState<CachedProductCategory[]>(INITIAL_MOCK_CATEGORIES);
   const [districts] = useState<CachedDistrict[]>(INITIAL_MOCK_DISTRICTS);
-  const [areas] = useState<CachedArea[]>(INITIAL_MOCK_AREAS);
   const [financialVersion, setFinancialVersion] = useState(0);
+
+  const categoriesQuery = useQuery<CachedProductCategory[]>({
+    queryKey: ['categories', activeStoreId],
+    queryFn: async () => {
+      if (!isSupabaseConfigured() || !supabase) {
+        return INITIAL_MOCK_CATEGORIES;
+      }
+      const { data, error } = await supabase
+        .from('product_categories')
+        .select('id, store_id, code, name, description, default_mrp_discount_percent, is_active')
+        .eq('store_id', activeStoreId)
+        .is('deleted_at', null)
+        .order('name', { ascending: true });
+      if (error) {
+        throw error;
+      }
+      return (data || []).map((row: any) => ({
+        id: row.id,
+        store_id: row.store_id,
+        code: row.code || '',
+        name: row.name,
+        description: row.description || undefined,
+        default_mrp_discount_percent: Number(row.default_mrp_discount_percent || 0),
+        is_active: row.is_active !== false,
+      }));
+    },
+    enabled: canFetchCatalog,
+    staleTime: Infinity,
+    gcTime: 1000 * 60 * 60,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    placeholderData: () => (isSupabaseConfigured() ? [] : INITIAL_MOCK_CATEGORIES),
+  });
+
+  const areasQuery = useQuery<CachedArea[]>({
+    queryKey: ['areas', activeStoreId],
+    queryFn: async () => {
+      if (!isSupabaseConfigured() || !supabase) {
+        return INITIAL_MOCK_AREAS;
+      }
+      const { data, error } = await supabase
+        .from('areas')
+        .select('id, store_id, district_id, code, name, city, assigned_salesman, route_sequence, is_active')
+        .eq('store_id', activeStoreId)
+        .is('deleted_at', null)
+        .order('route_sequence', { ascending: true })
+        .order('name', { ascending: true });
+      if (error) {
+        throw error;
+      }
+      return (data || []).map((row: any) => ({
+        id: row.id,
+        store_id: row.store_id,
+        district_id: row.district_id || undefined,
+        code: row.code || '',
+        name: row.name,
+        city: row.city || undefined,
+        assigned_salesman: row.assigned_salesman || undefined,
+        route_sequence: row.route_sequence ?? 1,
+        is_active: row.is_active !== false,
+      }));
+    },
+    enabled: canFetchCatalog,
+    staleTime: Infinity,
+    gcTime: 1000 * 60 * 60,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    placeholderData: () => (isSupabaseConfigured() ? [] : INITIAL_MOCK_AREAS),
+  });
+
+  const routesQuery = useQuery<CachedRoute[]>({
+    queryKey: ['routes', activeStoreId],
+    queryFn: async () => {
+      if (!isSupabaseConfigured() || !supabase) {
+        return [];
+      }
+      const { data, error } = await supabase
+        .from('routes')
+        .select('id, store_id, code, name, description, assigned_salesman, area_id, area_ids, is_active, deleted_at')
+        .eq('store_id', activeStoreId)
+        .is('deleted_at', null)
+        .order('name', { ascending: true });
+      if (error) {
+        throw error;
+      }
+      return (data || []).map((row: any) => ({
+        id: row.id,
+        store_id: row.store_id,
+        code: row.code || undefined,
+        name: row.name,
+        description: row.description || undefined,
+        assigned_salesman: row.assigned_salesman || undefined,
+        area_id: row.area_id || null,
+        area_ids: normalizeRouteAreaIds({ area_id: row.area_id, area_ids: row.area_ids }),
+        is_active: row.is_active !== false,
+        deleted_at: row.deleted_at ?? null,
+      }));
+    },
+    enabled: canFetchCatalog,
+    staleTime: Infinity,
+    gcTime: 1000 * 60 * 60,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    placeholderData: () => [],
+  });
+
+  const categories = useMemo(
+    () => categoriesQuery.data ?? (isSupabaseConfigured() ? [] : INITIAL_MOCK_CATEGORIES),
+    [categoriesQuery.data]
+  );
+  const areas = useMemo(
+    () => areasQuery.data ?? (isSupabaseConfigured() ? [] : INITIAL_MOCK_AREAS),
+    [areasQuery.data]
+  );
+  const routes = useMemo(() => routesQuery.data ?? [], [routesQuery.data]);
 
   // TanStack Query In-Memory Catalog Index (staleTime: Infinity, gcTime: 60 mins)
   const productsQuery = useQuery<CachedProduct[]>({
@@ -220,10 +341,13 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
   useEffect(() => {
     masterDataMemoryStore.products = products;
     masterDataMemoryStore.parties = parties;
+    masterDataMemoryStore.categories = categories;
+    masterDataMemoryStore.areas = areas;
+    masterDataMemoryStore.routes = routes;
     masterDataMemoryStore.customerOverlayRecords = customerOverlayRecords;
     masterDataMemoryStore.itemOverlayRecords = itemOverlayRecords;
     masterDataMemoryStore.isReady = isReady;
-  }, [products, parties, customerOverlayRecords, itemOverlayRecords, isReady]);
+  }, [products, parties, categories, areas, routes, customerOverlayRecords, itemOverlayRecords, isReady]);
 
   const loadData = useCallback(async () => {
     if (!canFetchCatalog) return;
@@ -232,6 +356,9 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['products', activeStoreId] }),
         queryClient.invalidateQueries({ queryKey: ['parties', activeStoreId] }),
+        queryClient.invalidateQueries({ queryKey: ['categories', activeStoreId] }),
+        queryClient.invalidateQueries({ queryKey: ['areas', activeStoreId] }),
+        queryClient.invalidateQueries({ queryKey: ['routes', activeStoreId] }),
       ]);
     } catch (e) {
       console.warn('Error refreshing master data:', e);
@@ -250,6 +377,9 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       if (!detail?.skipParties) {
         queryClient.invalidateQueries({ queryKey: ['parties', activeStoreId] });
       }
+      queryClient.invalidateQueries({ queryKey: ['categories', activeStoreId] });
+      queryClient.invalidateQueries({ queryKey: ['areas', activeStoreId] });
+      queryClient.invalidateQueries({ queryKey: ['routes', activeStoreId] });
     };
     const handleMasterQueueUpdated = (event?: Event) => {
       const detail = (
@@ -343,6 +473,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       categories,
       districts,
       areas,
+      routes,
       customerOverlayRecords,
       itemOverlayRecords,
       isReady,
@@ -360,6 +491,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
       categories,
       districts,
       areas,
+      routes,
       customerOverlayRecords,
       itemOverlayRecords,
       isReady,
@@ -383,6 +515,7 @@ export function useMasterData(): MasterDataContextValue {
       categories: masterDataMemoryStore.categories,
       districts: masterDataMemoryStore.districts,
       areas: masterDataMemoryStore.areas,
+      routes: masterDataMemoryStore.routes,
       customerOverlayRecords: masterDataMemoryStore.customerOverlayRecords,
       itemOverlayRecords: masterDataMemoryStore.itemOverlayRecords,
       isReady: masterDataMemoryStore.isReady,

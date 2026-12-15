@@ -49,6 +49,7 @@ import {
 } from '@/lib/followup-message';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
+import { buildAreaLookupMap, normalizeRouteAreaIds, partyMatchesRoute } from '@/lib/route-area-utils';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
 import PartyMasterEditor from '@/components/customers/PartyMasterEditor';
@@ -117,7 +118,9 @@ function CustomersPageContent() {
   const router = useRouter();
   const { activeStore, isReadOnlyLicense, hasFeature } = useTenantConfig();
   const canDispatchWhatsApp = hasFeature('whatsapp_dispatch');
-  const { parties, setPartiesState, refreshMasterData, financialVersion } = useMasterData();
+  const { parties, areas, routes, setPartiesState, refreshMasterData, financialVersion } = useMasterData();
+  const areaById = useMemo(() => buildAreaLookupMap(areas), [areas]);
+  const [ledgerActionError, setLedgerActionError] = useState<string | null>(null);
   const activeStoreId = activeStore?.id || INITIAL_MOCK_STORE.id;
   const activeStoreName = activeStore?.name || INITIAL_MOCK_STORE.name;
 
@@ -219,26 +222,60 @@ function CustomersPageContent() {
     }
   }, []);
 
-  // Derived area filter options from real party records
-  const mainAreaOptions = useMemo(() => {
-    const s = new Set<string>();
+  // Derived route & area filter options from real Route Master + legacy party records
+  const routeFilterOptions = useMemo(() => {
+    const routeNameSet = new Set(routes.map((r) => r.name.trim().toLowerCase()));
+    const legacyNames = new Set<string>();
     parties.forEach((p) => {
       const ma = (p.main_area || p.district_name || '').trim();
-      if (ma) s.add(ma);
+      if (ma && !routeNameSet.has(ma.toLowerCase())) {
+        legacyNames.add(ma);
+      }
     });
-    return Array.from(s).sort((a, b) => a.localeCompare(b));
-  }, [parties]);
+    const savedOptions = [...routes]
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+      .map((r) => ({
+        value: `route:${r.id}`,
+        label: r.name,
+        route: r,
+      }));
+    const legacyOptions = Array.from(legacyNames)
+      .sort((a, b) => a.localeCompare(b))
+      .map((ma) => ({
+        value: `legacy:${ma}`,
+        label: ma,
+        route: null as (typeof routes)[number] | null,
+      }));
+    return [...savedOptions, ...legacyOptions];
+  }, [routes, parties]);
+
+  const activeRouteOption = useMemo(
+    () => routeFilterOptions.find((opt) => opt.value === selectedMainAreaFilter) || null,
+    [routeFilterOptions, selectedMainAreaFilter]
+  );
 
   const areaNameOptions = useMemo(() => {
     const s = new Set<string>();
+    if (activeRouteOption?.route) {
+      for (const id of normalizeRouteAreaIds(activeRouteOption.route)) {
+        const area = areaById.get(id.toLowerCase());
+        if (area?.name) s.add(area.name);
+      }
+    }
     parties.forEach((p) => {
-      const ma = (p.main_area || p.district_name || '').trim();
-      if (selectedMainAreaFilter !== 'ALL' && ma !== selectedMainAreaFilter) return;
+      if (activeRouteOption?.route && !partyMatchesRoute(p, activeRouteOption.route, areaById)) {
+        return;
+      }
+      if (selectedMainAreaFilter.startsWith('legacy:')) {
+        const target = selectedMainAreaFilter.slice('legacy:'.length);
+        const ma = (p.main_area || p.district_name || '').trim();
+        if (ma !== target) return;
+      }
       const an = (p.area_name || '').trim();
       if (an) s.add(an);
     });
     return Array.from(s).sort((a, b) => a.localeCompare(b));
-  }, [parties, selectedMainAreaFilter]);
+  }, [parties, selectedMainAreaFilter, activeRouteOption, areaById]);
 
   // Memoized filtered party list (200ms debounced across all 8 search dimensions)
   const filteredParties = useMemo(() => {
@@ -246,11 +283,24 @@ function CustomersPageContent() {
       const partyMainArea = (p.main_area || p.district_name || '').trim();
       const partyAreaName = (p.area_name || '').trim();
 
-      if (selectedMainAreaFilter !== 'ALL' && partyMainArea !== selectedMainAreaFilter) {
-        return false;
+      if (selectedMainAreaFilter !== 'ALL') {
+        if (activeRouteOption?.route) {
+          if (!partyMatchesRoute(p, activeRouteOption.route, areaById)) {
+            return false;
+          }
+        } else if (selectedMainAreaFilter.startsWith('legacy:')) {
+          const target = selectedMainAreaFilter.slice('legacy:'.length);
+          if (partyMainArea !== target) return false;
+        } else if (partyMainArea !== selectedMainAreaFilter) {
+          return false;
+        }
       }
-      if (selectedAreaFilter !== 'ALL' && partyAreaName !== selectedAreaFilter) {
-        return false;
+      if (selectedAreaFilter !== 'ALL') {
+        const matchedAreaObj = p.area_id ? areaById.get(p.area_id.toLowerCase()) : undefined;
+        const resolvedAreaName = (partyAreaName || matchedAreaObj?.name || '').trim();
+        if (resolvedAreaName.toLowerCase() !== selectedAreaFilter.trim().toLowerCase()) {
+          return false;
+        }
       }
       if (!debouncedSearch) return true;
 
@@ -279,7 +329,7 @@ function CustomersPageContent() {
 
       return haystack.includes(debouncedSearch);
     });
-  }, [parties, debouncedSearch, selectedMainAreaFilter, selectedAreaFilter]);
+  }, [parties, debouncedSearch, selectedMainAreaFilter, selectedAreaFilter, activeRouteOption, areaById]);
 
   // Fetch raw ledger transactions + ALL unpaid/partial bills (decoupled from date filter!)
   useEffect(() => {
@@ -1035,8 +1085,8 @@ function CustomersPageContent() {
             className="w-1/2 h-[44px] lg:h-10 px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] cursor-pointer mas-focus-ring"
           >
             <option value="ALL">All Routes</option>
-            {mainAreaOptions.map((ma) => (
-              <option key={ma} value={ma}>{ma}</option>
+            {routeFilterOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
           </select>
           <select
@@ -1144,26 +1194,6 @@ function CustomersPageContent() {
 
       {/* RIGHT COLUMN: Top Mode Strip + Party Master Editor OR Segregated Ledger & Bill-Wise Outstanding */}
       <div id="customer-statement-area" className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        <style>{`
-          @media print {
-            body * {
-              visibility: hidden;
-            }
-            #customer-statement-area, #customer-statement-area * {
-              visibility: visible;
-            }
-            #customer-statement-area {
-              position: absolute;
-              left: 0;
-              top: 0;
-              width: 100%;
-              background: white !important;
-            }
-            .no-print {
-              display: none !important;
-            }
-          }
-        `}</style>
 
         {/* Flash Notice */}
         {flashMessage && (
@@ -1358,51 +1388,59 @@ function CustomersPageContent() {
 
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!selectedParty) return;
-                      const englishAddress = [
-                        selectedParty.office_address || selectedParty.billing_address || selectedParty.address_line1,
-                        selectedParty.address_line2,
-                        selectedParty.area_name,
-                        selectedParty.main_area,
-                        selectedParty.city,
-                        selectedParty.state,
-                        selectedParty.pincode,
-                      ]
-                        .filter(Boolean)
-                        .join(', ');
-                      void printCustomerLedgerStatement(
-                        {
-                          store: {
-                            name: activeStore?.name || INITIAL_MOCK_STORE.name,
-                            address:
-                              activeStore?.full_address ||
-                              `${INITIAL_MOCK_STORE.address_line1}, ${INITIAL_MOCK_STORE.city}, ${INITIAL_MOCK_STORE.state} - ${INITIAL_MOCK_STORE.pincode}`,
-                            phone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
-                            gstin: activeStore?.gstin || INITIAL_MOCK_STORE.gstin,
+                      setLedgerActionError(null);
+                      try {
+                        const englishAddress = [
+                          selectedParty.office_address || selectedParty.billing_address || selectedParty.address_line1,
+                          selectedParty.address_line2,
+                          selectedParty.area_name,
+                          selectedParty.main_area,
+                          selectedParty.city,
+                          selectedParty.state,
+                          selectedParty.pincode,
+                        ]
+                          .filter(Boolean)
+                          .join(', ');
+                        const res = await printCustomerLedgerStatement(
+                          {
+                            store: {
+                              name: activeStore?.name || INITIAL_MOCK_STORE.name,
+                              address:
+                                activeStore?.full_address ||
+                                `${INITIAL_MOCK_STORE.address_line1}, ${INITIAL_MOCK_STORE.city}, ${INITIAL_MOCK_STORE.state} - ${INITIAL_MOCK_STORE.pincode}`,
+                              phone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
+                              gstin: activeStore?.gstin || INITIAL_MOCK_STORE.gstin,
+                            },
+                            partyName: selectedParty.name,
+                            partyLegalName: selectedParty.legal_name || undefined,
+                            partyAcCode: selectedParty.ac_code || selectedParty.code || undefined,
+                            partyPhone: selectedParty.whatsapp_no || selectedParty.phone || undefined,
+                            partyGstin: selectedParty.gstin || undefined,
+                            partyAddress: englishAddress || undefined,
+                            scopeLabel:
+                              ledgerScope === 'TAX_ONLY'
+                                ? 'Tax Invoice Ledger'
+                                : ledgerScope === 'MEMO_ONLY'
+                                ? 'Estimate Memo Ledger'
+                                : 'Consolidated Ledger',
+                            fromDate: fromDate || 'Opening',
+                            toDate: toDate || new Date().toISOString().split('T')[0],
+                            openingBalancePaise,
+                            closingBalancePaise: closingBalance,
+                            totalDebitsPaise: totalDebits,
+                            totalCreditsPaise: totalCredits,
+                            entries: ledgerEntries,
                           },
-                          partyName: selectedParty.name,
-                          partyLegalName: selectedParty.legal_name || undefined,
-                          partyAcCode: selectedParty.ac_code || selectedParty.code || undefined,
-                          partyPhone: selectedParty.whatsapp_no || selectedParty.phone || undefined,
-                          partyGstin: selectedParty.gstin || undefined,
-                          partyAddress: englishAddress || undefined,
-                          scopeLabel:
-                            ledgerScope === 'TAX_ONLY'
-                              ? 'Tax Invoice Ledger'
-                              : ledgerScope === 'MEMO_ONLY'
-                              ? 'Estimate Memo Ledger'
-                              : 'Consolidated Ledger',
-                          fromDate: fromDate || 'Opening',
-                          toDate: toDate || new Date().toISOString().split('T')[0],
-                          openingBalancePaise,
-                          closingBalancePaise: closingBalance,
-                          totalDebitsPaise: totalDebits,
-                          totalCreditsPaise: totalCredits,
-                          entries: ledgerEntries,
-                        },
-                        { format: 'A4' }
-                      );
+                          { format: 'A4' }
+                        );
+                        if (!res.ok) {
+                          setLedgerActionError(res.error || 'Unable to open ledger statement print dialog.');
+                        }
+                      } catch (err) {
+                        setLedgerActionError(formatUserError(err).message);
+                      }
                     }}
                     className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold rounded-[6px] text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                     title="Print / Export Clean English Ledger PDF"
@@ -1421,6 +1459,15 @@ function CustomersPageContent() {
                   </button>
                 </div>
               </div>
+
+              {ledgerActionError && (
+                <div className="mt-3 p-2.5 bg-[#FEF2F2] border border-red-200 rounded-[6px] text-xs font-semibold text-[#B91C1C] flex items-center justify-between gap-2 no-print">
+                  <span>{ledgerActionError}</span>
+                  <button type="button" onClick={() => setLedgerActionError(null)} className="opacity-70 hover:opacity-100 cursor-pointer">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* Inline WhatsApp Number Prompt when missing on file */}
               {showWhatsappPrompt && (

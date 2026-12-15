@@ -50,6 +50,7 @@ import { partySchema, formatZodError } from '@/lib/validators';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useMasterData } from '@/context/MasterDataContext';
 
 export interface PartyRegistrationFields {
   accountType: 'CUSTOMER' | 'SUPPLIER' | 'BOTH';
@@ -262,10 +263,19 @@ export default function PartyRegistrationForm({
   const [logoError, setLogoError] = useState<string | null>(null);
   const [isCompressingLogo, setIsCompressingLogo] = useState(false);
 
-  // Live Areas Master + Unlisted GSTIN Area Add
-  const [areasMaster, setAreasMaster] = useState<CachedArea[]>(INITIAL_MOCK_AREAS);
+  // Live Areas & Routes Master + Unlisted GSTIN Area Add
+  const { areas: ctxAreas, routes: ctxRoutes } = useMasterData();
+  const [areasMaster, setAreasMaster] = useState<CachedArea[]>(() =>
+    ctxAreas.length > 0 ? ctxAreas : isSupabaseConfigured() ? [] : INITIAL_MOCK_AREAS
+  );
   const [suggestedUnlistedArea, setSuggestedUnlistedArea] = useState<string | null>(null);
   const [isAddingArea, setIsAddingArea] = useState(false);
+
+  useEffect(() => {
+    if (ctxAreas.length > 0) {
+      setAreasMaster(ctxAreas);
+    }
+  }, [ctxAreas]);
 
   // GSTIN Verification State & Duplicate-Call Debounce
   const [verifiedGstinProfile, setVerifiedGstinProfile] = useState<GstinLookupResult | null>(null);
@@ -315,12 +325,15 @@ export default function PartyRegistrationForm({
 
   const mainAreaSuggestions = useMemo(() => {
     const s = new Set<string>();
+    ctxRoutes.forEach((r) => {
+      if (r.name) s.add(r.name);
+    });
     existingParties.forEach((p) => {
       if (p.main_area) s.add(p.main_area);
       if (p.district_name) s.add(p.district_name);
     });
-    return Array.from(s).sort();
-  }, [existingParties]);
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  }, [ctxRoutes, existingParties]);
 
   const areaSuggestions = useMemo(() => {
     const s = new Set<string>();
@@ -431,7 +444,7 @@ export default function PartyRegistrationForm({
         is_active: true,
       };
       if (isSupabaseConfigured() && supabase && typeof navigator !== 'undefined' && navigator.onLine) {
-        await supabase.from('areas').insert({
+        const { error: areaErr } = await supabase.from('areas').insert({
           id: newAreaObj.id,
           store_id: storeId,
           code: newAreaObj.code,
@@ -439,10 +452,16 @@ export default function PartyRegistrationForm({
           city: newAreaObj.city || null,
           is_active: true,
         });
+        if (areaErr) {
+          throw areaErr;
+        }
+        await queryClient.invalidateQueries({ queryKey: ['areas', storeId] });
       }
       setAreasMaster((prev) => [...prev, newAreaObj]);
       updateFields({ areaName: newAreaObj.name });
       setSuggestedUnlistedArea(null);
+    } catch (err: any) {
+      setFormError(formatUserError(err).message);
     } finally {
       setIsAddingArea(false);
     }
@@ -711,6 +730,16 @@ export default function PartyRegistrationForm({
         .join(', ');
 
       const newPartyId = party?.id || generateUUID();
+      const matchedArea = areasMaster.find(
+        (a) => a.name.trim().toLowerCase() === fields.areaName.trim().toLowerCase()
+      );
+      const matchedRoute =
+        ctxRoutes.find((r) => r.name.trim().toLowerCase() === fields.mainArea.trim().toLowerCase()) ||
+        (matchedArea
+          ? ctxRoutes.find((r) =>
+              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea.id.toLowerCase())
+            )
+          : undefined);
 
       const savedParty: CachedParty = {
         ...(party || {}),
@@ -734,6 +763,8 @@ export default function PartyRegistrationForm({
         marathi_enabled: fields.marathiEnabled,
         marname: fields.marathiEnabled ? fields.marname.trim() || undefined : undefined,
         mar_address: fields.marathiEnabled ? fields.marAddress.trim() || undefined : undefined,
+        route_id: matchedRoute?.id || party?.route_id || undefined,
+        area_id: matchedArea?.id || party?.area_id || undefined,
         main_area: fields.mainArea.trim() || undefined,
         district_name: fields.mainArea.trim() || undefined,
         area_name: fields.areaName.trim() || undefined,

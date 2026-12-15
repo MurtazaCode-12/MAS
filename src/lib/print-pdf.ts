@@ -13,6 +13,10 @@
 import type { BillPrintData } from './printer';
 import { computePercentagePaise, splitIntraStateGstPaise, toRupees } from './money';
 import type { EscPosStoreInfo } from './escpos-builder';
+import { printHtmlDocumentSafely, type PrintPageSize } from './print-engine';
+import { amountInIndianWords, buildA4InvoiceHtml } from './invoice-templates';
+
+export { amountInIndianWords };
 
 export type PdfPageFormat = 'A4' | 'A5';
 
@@ -90,71 +94,6 @@ export function formatRsPdf(paise: number | null | undefined, withPrefix: boolea
       : intPart;
   const sign = num < 0 ? '-' : '';
   return withPrefix ? `${sign}Rs. ${indianInt}.${decPart}` : `${sign}${indianInt}.${decPart}`;
-}
-
-// ============================================================================
-// INDIAN NUMBERING AMOUNT IN WORDS (LAKHS / CRORES)
-// ============================================================================
-
-const ONES = [
-  '',
-  'One',
-  'Two',
-  'Three',
-  'Four',
-  'Five',
-  'Six',
-  'Seven',
-  'Eight',
-  'Nine',
-  'Ten',
-  'Eleven',
-  'Twelve',
-  'Thirteen',
-  'Fourteen',
-  'Fifteen',
-  'Sixteen',
-  'Seventeen',
-  'Eighteen',
-  'Nineteen',
-];
-const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seven' + 'ty', 'Eighty', 'Ninety'];
-
-function twoDigitsToWords(n: number): string {
-  if (n < 20) return ONES[n];
-  const t = Math.floor(n / 10);
-  const o = n % 10;
-  return `${TENS[t]}${o > 0 ? ' ' + ONES[o] : ''}`.trim();
-}
-
-function intToIndianWords(n: number): string {
-  const num = Math.floor(Math.abs(n));
-  if (num === 0) return 'Zero';
-
-  const crore = Math.floor(num / 10000000);
-  const lakh = Math.floor((num % 10000000) / 100000);
-  const thousand = Math.floor((num % 100000) / 1000);
-  const hundred = Math.floor((num % 1000) / 100);
-  const rest = num % 100;
-
-  const parts: string[] = [];
-  if (crore > 0) parts.push(`${intToIndianWords(crore)} Crore`);
-  if (lakh > 0) parts.push(`${twoDigitsToWords(lakh)} Lakh`);
-  if (thousand > 0) parts.push(`${twoDigitsToWords(thousand)} Thousand`);
-  if (hundred > 0) parts.push(`${ONES[hundred]} Hundred`);
-  if (rest > 0) parts.push(twoDigitsToWords(rest));
-  return parts.join(' ').trim();
-}
-
-export function amountInIndianWords(paise: number | null | undefined): string {
-  const total = Math.max(0, Math.round(Number(paise || 0)));
-  const rupees = Math.floor(total / 100);
-  const remPaise = total % 100;
-  const rupeePart = `Rupees ${intToIndianWords(rupees)}`;
-  if (remPaise > 0) {
-    return `${rupeePart} and ${twoDigitsToWords(remPaise)} Paise Only`;
-  }
-  return `${rupeePart} Only`;
 }
 
 // Approximate Helvetica glyph width estimation (points at given fontSize)
@@ -1204,626 +1143,27 @@ export function generateLedgerPdfBlob(input: LedgerPdfInput, format: PdfPageForm
 }
 
 // ============================================================================
-// HIDDEN IFRAME PDF PRINT & BROWSER DOWNLOAD HELPERS
+// ISOLATED IFRAME PRINT & BROWSER DOWNLOAD HELPERS
 // ============================================================================
 
-function escapeHtmlPrint(input?: string | null): string {
-  if (!input) return '';
-  return String(input)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function formatInrHtml(paise: number | null | undefined, withSymbol: boolean = true): string {
-  const num = Number(paise || 0);
-  const absStr = toRupees(Math.abs(num));
-  const [intPart, decPart] = absStr.split('.');
-  const indianInt =
-    intPart.length > 3
-      ? intPart.slice(0, intPart.length - 3).replace(/\B(?=(\d{2})+(?!\d))/g, ',') +
-        ',' +
-        intPart.slice(intPart.length - 3)
-      : intPart;
-  const sign = num < 0 ? '-' : '';
-  return withSymbol ? `${sign}&#8377; ${indianInt}.${decPart}` : `${sign}${indianInt}.${decPart}`;
-}
-
-/**
- * Self-contained A4 (210x297mm) & A5 (148x210mm) HTML Invoice/Estimate print renderer
- * for isolated iframe printing (zero sidebar/navbar/modal bleed, English commercial fields only).
- */
 export function buildVoucherPrintHtml(
   data: BillPrintData,
   format: PdfPageFormat = 'A4',
   storeMeta: EscPosStoreInfo = {}
 ): string {
-  const isA5 = format === 'A5';
-  const isTax = data.invoiceType === 'PAKKA_GST';
-
-  const storeName = escapeHtmlPrint(sanitizePdfText(storeMeta.name || data.storeName || 'MAS ENTERPRISE'));
-  const storeAddress = escapeHtmlPrint(sanitizePdfText(storeMeta.address || data.storeAddress || ''));
-  const storePhone = escapeHtmlPrint(sanitizePdfText(storeMeta.phone || data.storePhone || ''));
-  const storeGstin = isTax ? escapeHtmlPrint(sanitizePdfText(storeMeta.gstin || data.storeGstin || '')) : '';
-  const stateName = escapeHtmlPrint(sanitizePdfText(storeMeta.stateName || 'Maharashtra'));
-  const stateCode = escapeHtmlPrint(sanitizePdfText(storeMeta.stateCode || '27'));
-
-  // Strictly English commercial buyer details (zero marname / mar_address)
-  const customerName = escapeHtmlPrint(
-    sanitizePdfText(
-      (isTax && data.customerLegalName ? data.customerLegalName : data.customerName) ||
-        'Counter Cash Customer'
-    )
-  );
-  const customerAddress = escapeHtmlPrint(sanitizePdfText(data.customerAddress || ''));
-  const customerShipping = escapeHtmlPrint(sanitizePdfText(data.customerShippingAddress || ''));
-  const customerPhone = escapeHtmlPrint(sanitizePdfText(data.customerWhatsapp || data.customerPhone || ''));
-  const customerGstin = isTax ? escapeHtmlPrint(sanitizePdfText(data.customerGstin || '')) : '';
-
-  const isInter = Boolean(data.igstPaise > 0);
-  const hsnMap = new Map<string, { hsn: string; rate: number; taxablePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number }>();
-  if (isTax) {
-    for (const it of data.items) {
-      const hsn = sanitizePdfText(it.hsn || '8536') || '8536';
-      const rate = Number(it.gstRate || 0);
-      const key = `${hsn}::${rate}`;
-      const prev = hsnMap.get(key) || { hsn, rate, taxablePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0 };
-      prev.taxablePaise += it.taxablePaise || 0;
-      hsnMap.set(key, prev);
-    }
-    for (const entry of Array.from(hsnMap.values())) {
-      if (isInter) {
-        entry.igstPaise = computePercentagePaise(entry.taxablePaise, entry.rate);
-      } else {
-        const split = splitIntraStateGstPaise(entry.taxablePaise, entry.rate);
-        entry.cgstPaise = split.cgstPaise;
-        entry.sgstPaise = split.sgstPaise;
-      }
-    }
-  }
-  const hsnRows = Array.from(hsnMap.values()).sort((a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate);
-
-  const addlDisc = data.additionalDiscountPaise || data.invoiceDiscountPaise || 0;
-
-  const itemRowsHtml = data.items
-    .map((it, idx) => {
-      const varParts = [
-        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
-        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
-      ].filter(Boolean);
-      const itemLabel = escapeHtmlPrint(sanitizePdfText(it.name));
-      const varSub =
-        varParts.length > 0
-          ? `<div class="var-sub">${escapeHtmlPrint(sanitizePdfText(varParts.join(' • ')))}</div>`
-          : '';
-      const discText =
-        it.discountPaise && it.discountPaise > 0
-          ? it.discountType === 'FLAT'
-            ? formatInrHtml(it.discountPaise, false)
-            : `${it.discountValue || 0}%`
-          : '&mdash;';
-
-      return `
-      <tr>
-        <td class="c">${idx + 1}</td>
-        <td>
-          <div class="item-name">${itemLabel}</div>
-          ${varSub}
-        </td>
-        ${isTax ? `<td class="c mono">${escapeHtmlPrint(sanitizePdfText(it.hsn || '8536'))}</td>` : ''}
-        <td class="r num">${it.qty}</td>
-        <td class="c">${escapeHtmlPrint(sanitizePdfText(it.uom || 'PCS'))}</td>
-        <td class="r num">${formatInrHtml(it.unitRatePaise, false)}</td>
-        <td class="r num">${discText}</td>
-        ${
-          isTax
-            ? `<td class="r num">${formatInrHtml(it.taxablePaise, false)}</td>
-               <td class="c num">${it.gstRate || 0}%</td>`
-            : ''
-        }
-        <td class="r num bold">${formatInrHtml(it.totalPaise, false)}</td>
-      </tr>`;
-    })
-    .join('');
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>${isTax ? 'TAX INVOICE' : 'ESTIMATE MEMO'} - ${escapeHtmlPrint(data.invoiceNumber)}</title>
-<style>
-  @page {
-    size: ${isA5 ? 'A5' : 'A4'} portrait;
-    margin: ${isA5 ? '8mm' : '10mm'};
-  }
-  * {
-    box-sizing: border-box;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: #FFFFFF;
-    color: #0F172A;
-    font-family: 'Inter', 'Segoe UI', Arial, sans-serif;
-    font-size: ${isA5 ? '9.5px' : '11px'};
-    line-height: 1.35;
-  }
-  .doc {
-    width: 100%;
-    max-width: ${isA5 ? '132mm' : '190mm'};
-    margin: 0 auto;
-  }
-  .num, .mono {
-    font-variant-numeric: tabular-nums;
-    font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
-  }
-  .r { text-align: right; }
-  .c { text-align: center; }
-  .bold { font-weight: 700; }
-  .muted { color: #475569; }
-  .dup-banner {
-    border: 1.5px solid #B91C1C;
-    background: #FEF2F2;
-    color: #B91C1C;
-    text-align: center;
-    font-weight: 700;
-    font-size: ${isA5 ? '8.5px' : '10px'};
-    padding: 3px 6px;
-    margin-bottom: 6px;
-    letter-spacing: 0.08em;
-  }
-  .header-box {
-    border: 1px solid #94A3B8;
-    border-top: ${isTax ? '3px solid #2563EB' : '1px solid #94A3B8'};
-    background: #F8FAFC;
-    padding: ${isA5 ? '6px 8px' : '8px 10px'};
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 6px;
-  }
-  .brand-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .doc-title {
-    font-size: ${isA5 ? '13px' : '15px'};
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: #0F172A;
-    margin: 0;
-  }
-  .doc-sub {
-    font-size: ${isA5 ? '8px' : '9.5px'};
-    color: #475569;
-    margin: 1px 0 0 0;
-  }
-  .copy-tag {
-    display: inline-block;
-    border: 1px solid #CBD5E1;
-    background: #FFFFFF;
-    padding: 2px 6px;
-    border-radius: 3px;
-    font-size: ${isA5 ? '8px' : '9px'};
-    font-weight: 700;
-    color: #334155;
-    text-transform: uppercase;
-  }
-  .meta-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    border: 1px solid #94A3B8;
-    margin-bottom: 6px;
-  }
-  .meta-cell {
-    padding: ${isA5 ? '6px 8px' : '8px 10px'};
-  }
-  .meta-cell:first-child {
-    border-right: 1px solid #94A3B8;
-  }
-  .seller-name {
-    font-size: ${isA5 ? '11px' : '13px'};
-    font-weight: 700;
-    color: #0F172A;
-    margin-bottom: 2px;
-  }
-  .meta-kv {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px 8px;
-  }
-  .kv-lbl {
-    display: block;
-    font-size: ${isA5 ? '7.5px' : '9px'};
-    color: #64748B;
-    text-transform: uppercase;
-    font-weight: 600;
-  }
-  .kv-val {
-    font-weight: 700;
-    color: #0F172A;
-  }
-  .buyer-box {
-    border: 1px solid #94A3B8;
-    padding: ${isA5 ? '6px 8px' : '7px 10px'};
-    margin-bottom: 6px;
-    display: grid;
-    grid-template-columns: 1.2fr 0.8fr;
-    gap: 8px;
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 6px;
-  }
-  thead {
-    display: table-header-group;
-  }
-  th, td {
-    border: 1px solid #CBD5E1;
-    padding: ${isA5 ? '3.5px 4px' : '5px 6px'};
-    vertical-align: top;
-  }
-  th {
-    background: #F1F5F9;
-    color: #1E293B;
-    font-weight: 700;
-    font-size: ${isA5 ? '8px' : '9.5px'};
-    border-color: #94A3B8;
-  }
-  tbody tr:nth-child(even) {
-    background: #F8FAFC;
-  }
-  tr, .totals-block, .words-block, .hsn-summary-block, .signature-block {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
-  .item-name {
-    font-weight: 600;
-    color: #0F172A;
-  }
-  .var-sub {
-    font-size: ${isA5 ? '7.5px' : '9px'};
-    color: #475569;
-  }
-  .totals-block {
-    display: grid;
-    grid-template-columns: 1.15fr 0.85fr;
-    border: 1px solid #94A3B8;
-    margin-bottom: 6px;
-  }
-  .totals-left {
-    padding: ${isA5 ? '6px 8px' : '8px 10px'};
-    border-right: 1px solid #94A3B8;
-    font-size: ${isA5 ? '8px' : '9.5px'};
-    color: #475569;
-  }
-  .totals-right {
-    padding: ${isA5 ? '6px 8px' : '8px 10px'};
-  }
-  .tot-row {
-    display: flex;
-    justify-content: space-between;
-    padding: 1.5px 0;
-  }
-  .tot-grand {
-    border-top: 1.5px solid #0F172A;
-    margin-top: 4px;
-    padding-top: 4px;
-    font-size: ${isA5 ? '11px' : '12.5px'};
-    font-weight: 700;
-    color: ${isTax ? '#2563EB' : '#0F172A'};
-  }
-  .words-block {
-    border: 1px solid #94A3B8;
-    background: #F8FAFC;
-    padding: ${isA5 ? '4px 8px' : '5px 10px'};
-    font-weight: 600;
-    margin-bottom: 6px;
-  }
-  .hsn-summary-block {
-    margin-bottom: 6px;
-  }
-  .hsn-title {
-    font-weight: 700;
-    font-size: ${isA5 ? '8px' : '9.5px'};
-    background: #F1F5F9;
-    border: 1px solid #94A3B8;
-    border-bottom: 0;
-    padding: 3px 6px;
-    text-transform: uppercase;
-  }
-  .signature-block {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    border: 1px solid #94A3B8;
-  }
-  .sig-box {
-    padding: ${isA5 ? '6px 8px' : '8px 10px'};
-    height: ${isA5 ? '44px' : '54px'};
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    font-size: ${isA5 ? '8px' : '9.5px'};
-  }
-  .sig-box:first-child {
-    border-right: 1px solid #94A3B8;
-    justify-content: flex-end;
-    color: #64748B;
-  }
-</style>
-</head>
-<body>
-  <div class="doc">
-    ${data.isDuplicate ? '<div class="dup-banner">*** DUPLICATE COPY — ISSUED FOR REFERENCE / RECORD ***</div>' : ''}
-    <div class="header-box">
-      <div class="brand-left">
-        <svg width="${isA5 ? '22' : '26'}" height="${isA5 ? '22' : '26'}" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="2" y="3" width="5" height="18" fill="#0F172A" />
-          <rect x="9.5" y="7" width="5" height="14" fill="#2563EB" />
-          <rect x="17" y="3" width="5" height="18" fill="#0F172A" />
-        </svg>
-        <div>
-          <h1 class="doc-title">${isTax ? 'TAX INVOICE' : 'ESTIMATE MEMO'}</h1>
-          <p class="doc-sub">${
-            isTax
-              ? 'Issued under Section 31 of CGST Act, 2017'
-              : 'Commercial Estimate & Dispatch Memo — Non-Statutory'
-          }</p>
-        </div>
-      </div>
-      <div class="r">
-        <span class="copy-tag">${
-          data.isDuplicate
-            ? 'Duplicate Copy'
-            : isTax
-            ? 'Original for Recipient'
-            : 'Commercial Copy'
-        }</span>
-        <div class="muted mono" style="font-size:8px;margin-top:2px;">${format} Format</div>
-      </div>
-    </div>
-
-    <div class="meta-grid">
-      <div class="meta-cell">
-        <div class="seller-name">${storeName}</div>
-        ${storeAddress ? `<div class="muted">${storeAddress}</div>` : ''}
-        ${storePhone ? `<div class="muted">Ph: ${storePhone}</div>` : ''}
-        ${isTax && storeGstin ? `<div class="bold mono" style="margin-top:2px;">GSTIN: ${storeGstin}</div>` : ''}
-        ${isTax ? `<div class="muted">State: ${stateName} (Code: ${stateCode})</div>` : ''}
-      </div>
-      <div class="meta-cell">
-        <div class="meta-kv">
-          <div>
-            <span class="kv-lbl">Document No</span>
-            <span class="kv-val mono">${escapeHtmlPrint(data.invoiceNumber)}</span>
-          </div>
-          <div>
-            <span class="kv-lbl">Date</span>
-            <span class="kv-val mono">${escapeHtmlPrint(data.invoiceDate)}</span>
-          </div>
-          <div>
-            <span class="kv-lbl">Payment Mode</span>
-            <span class="kv-val">${escapeHtmlPrint(data.paymentMode || 'CASH')}</span>
-          </div>
-          ${
-            isTax
-              ? `<div>
-                   <span class="kv-lbl">Place of Supply</span>
-                   <span class="kv-val">${escapeHtmlPrint(sanitizePdfText(data.placeOfSupply || `${data.customerState || stateName} (${data.customerStateCode || stateCode})`))}</span>
-                 </div>`
-              : `<div>
-                   <span class="kv-lbl">Document Type</span>
-                   <span class="kv-val">Estimate Memo</span>
-                 </div>`
-          }
-          ${
-            data.transporterName || data.lrNumber
-              ? `<div style="grid-column:span 2;margin-top:2px;">
-                   <span class="kv-lbl">Dispatch / LR</span>
-                   <span class="mono">${escapeHtmlPrint(sanitizePdfText([data.transporterName, data.lrNumber ? `LR: ${data.lrNumber}` : ''].filter(Boolean).join(' | ')))}</span>
-                 </div>`
-              : ''
-          }
-        </div>
-      </div>
-    </div>
-
-    <div class="buyer-box">
-      <div>
-        <span class="kv-lbl">${isTax ? 'Billed To (Buyer)' : 'Customer'}</span>
-        <div class="bold" style="font-size:${isA5 ? '10px' : '12px'};margin-top:1px;">${customerName}</div>
-        ${customerAddress ? `<div class="muted">${customerAddress}</div>` : ''}
-        ${customerShipping && customerShipping !== customerAddress ? `<div class="muted">Ship To: ${customerShipping}</div>` : ''}
-        ${customerPhone ? `<div class="muted">Contact: ${customerPhone}</div>` : ''}
-      </div>
-      <div>
-        ${
-          isTax
-            ? `${customerGstin ? `<div class="bold mono">Buyer GSTIN: ${customerGstin}</div>` : '<div class="muted">Unregistered Consumer (B2C)</div>'}
-               <div class="muted">State: ${escapeHtmlPrint(sanitizePdfText(data.customerState || stateName))} (${escapeHtmlPrint(sanitizePdfText(data.customerStateCode || stateCode))})</div>`
-            : `<div class="muted">Area / Location: ${escapeHtmlPrint(sanitizePdfText(data.customerState || 'Local'))}</div>`
-        }
-      </div>
-    </div>
-
-    <table>
-      <thead>
-        <tr>
-          <th class="c" style="width:24px;">#</th>
-          <th style="text-align:left;">Description of Goods</th>
-          ${isTax ? '<th class="c" style="width:52px;">HSN</th>' : ''}
-          <th class="r" style="width:42px;">Qty</th>
-          <th class="c" style="width:38px;">Unit</th>
-          <th class="r" style="width:62px;">Rate</th>
-          <th class="r" style="width:46px;">Disc</th>
-          ${isTax ? '<th class="r" style="width:66px;">Taxable</th><th class="c" style="width:38px;">GST %</th>' : ''}
-          <th class="r" style="width:74px;">Amount</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${itemRowsHtml}
-      </tbody>
-    </table>
-
-    <div class="totals-block">
-      <div class="totals-left">
-        <div class="bold" style="color:#0F172A;margin-bottom:3px;">Terms &amp; Settlement Notes</div>
-        <div>1. Goods once sold will not be taken back without valid bill.</div>
-        <div>2. Subject to local jurisdiction.</div>
-      </div>
-      <div class="totals-right">
-        <div class="tot-row"><span class="muted">Gross Subtotal</span><span class="num">${formatInrHtml(data.subtotalPaise)}</span></div>
-        ${data.discountPaise > 0 ? `<div class="tot-row"><span class="muted">Line Discounts</span><span class="num">-${formatInrHtml(data.discountPaise)}</span></div>` : ''}
-        ${addlDisc > 0 ? `<div class="tot-row"><span class="muted">Addl Discount</span><span class="num">-${formatInrHtml(addlDisc)}</span></div>` : ''}
-        ${data.freightChargesPaise && data.freightChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Freight Charges</span><span class="num">+${formatInrHtml(data.freightChargesPaise)}</span></div>` : ''}
-        ${data.transportChargesPaise && data.transportChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Transport Charges</span><span class="num">+${formatInrHtml(data.transportChargesPaise)}</span></div>` : ''}
-        ${data.packingChargesPaise && data.packingChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Packing Charges</span><span class="num">+${formatInrHtml(data.packingChargesPaise)}</span></div>` : ''}
-        ${
-          isTax
-            ? `<div class="tot-row"><span class="muted">CGST</span><span class="num">${formatInrHtml(data.cgstPaise)}</span></div>
-               <div class="tot-row"><span class="muted">SGST</span><span class="num">${formatInrHtml(data.sgstPaise)}</span></div>
-               ${data.igstPaise > 0 ? `<div class="tot-row"><span class="muted">IGST</span><span class="num">${formatInrHtml(data.igstPaise)}</span></div>` : ''}`
-            : ''
-        }
-        ${data.roundOffPaise !== 0 ? `<div class="tot-row"><span class="muted">Round Off</span><span class="num">${formatInrHtml(data.roundOffPaise)}</span></div>` : ''}
-        <div class="tot-row tot-grand">
-          <span>${isTax ? 'INVOICE TOTAL' : 'ESTIMATE TOTAL'}</span>
-          <span class="num">${formatInrHtml(data.totalPaise)}</span>
-        </div>
-        ${data.cashTenderedPaise && data.cashTenderedPaise > 0 ? `<div class="tot-row"><span class="muted">Paid Applied</span><span class="num">${formatInrHtml(data.cashTenderedPaise)}</span></div>` : ''}
-        ${data.balanceDuePaise && data.balanceDuePaise > 0 ? `<div class="tot-row bold"><span>Balance Due</span><span class="num">${formatInrHtml(data.balanceDuePaise)}</span></div>` : ''}
-      </div>
-    </div>
-
-    <div class="words-block">
-      Amount in Words: ${escapeHtmlPrint(amountInIndianWords(data.totalPaise))}
-    </div>
-
-    ${
-      isTax && hsnRows.length > 0
-        ? `<div class="hsn-summary-block">
-             <div class="hsn-title">HSN / SAC Tax Summary</div>
-             <table style="margin-bottom:0;">
-               <thead>
-                 <tr>
-                   <th style="text-align:left;">HSN</th>
-                   <th class="c">GST %</th>
-                   <th class="r">Taxable</th>
-                   ${
-                     isInter
-                       ? '<th class="r">IGST</th>'
-                       : '<th class="r">CGST</th><th class="r">SGST</th>'
-                   }
-                   <th class="r">Total Tax</th>
-                 </tr>
-               </thead>
-               <tbody>
-                 ${hsnRows
-                   .map(
-                     (h) => `
-                   <tr>
-                     <td class="mono">${escapeHtmlPrint(h.hsn)}</td>
-                     <td class="c num">${h.rate}%</td>
-                     <td class="r num">${formatInrHtml(h.taxablePaise, false)}</td>
-                     ${
-                       isInter
-                         ? `<td class="r num">${formatInrHtml(h.igstPaise, false)}</td>`
-                         : `<td class="r num">${formatInrHtml(h.cgstPaise, false)}</td><td class="r num">${formatInrHtml(h.sgstPaise, false)}</td>`
-                     }
-                     <td class="r num bold">${formatInrHtml(h.cgstPaise + h.sgstPaise + h.igstPaise, false)}</td>
-                   </tr>`
-                   )
-                   .join('')}
-               </tbody>
-             </table>
-           </div>`
-        : ''
-    }
-
-    <div class="signature-block">
-      <div class="sig-box">Receiver Signature / Acceptance</div>
-      <div class="sig-box r">
-        <div class="bold">For ${storeName}</div>
-        <div class="muted">Authorized Signatory</div>
-      </div>
-    </div>
-  </div>
-</body>
-</html>`;
+  return buildA4InvoiceHtml(data, storeMeta, format);
 }
 
 /**
- * Unified hidden <iframe> HTML print trigger used for A4, A5, 80mm, and 58mm prints.
- * Cleans up cleanly after `afterprint` or safety timeout with zero dashboard bleed.
+ * Unified off-screen <iframe> HTML print trigger used for A4, A5, 80mm, and 58mm prints.
+ * Delegates to the bulletproof print-engine so previews never render blank.
  */
-export function printHtmlInIsolatedIframe(html: string): Promise<{ ok: boolean; error?: string }> {
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return Promise.resolve({ ok: false, error: 'DOM print is unavailable outside browser.' });
-  }
-
-  return new Promise((resolve) => {
-    try {
-      const iframe = document.createElement('iframe');
-      iframe.style.position = 'fixed';
-      iframe.style.right = '0';
-      iframe.style.bottom = '0';
-      iframe.style.width = '0';
-      iframe.style.height = '0';
-      iframe.style.border = '0';
-      iframe.style.opacity = '0';
-      iframe.style.pointerEvents = 'none';
-      iframe.setAttribute('aria-hidden', 'true');
-
-      let cleaned = false;
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        setTimeout(() => {
-          if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        }, 1200);
-      };
-
-      const timeoutGuard = setTimeout(() => {
-        cleanup();
-        resolve({ ok: true });
-      }, 8000);
-
-      iframe.onload = () => {
-        try {
-          const win = iframe.contentWindow;
-          if (!win) {
-            clearTimeout(timeoutGuard);
-            cleanup();
-            resolve({ ok: false, error: 'Print iframe contentWindow unavailable.' });
-            return;
-          }
-          win.onafterprint = () => {
-            clearTimeout(timeoutGuard);
-            cleanup();
-          };
-          win.focus();
-          win.print();
-          clearTimeout(timeoutGuard);
-          cleanup();
-          resolve({ ok: true });
-        } catch (err: any) {
-          clearTimeout(timeoutGuard);
-          cleanup();
-          resolve({ ok: false, error: err?.message || String(err) });
-        }
-      };
-
-      document.body.appendChild(iframe);
-      iframe.srcdoc = html;
-    } catch (err: any) {
-      resolve({ ok: false, error: err?.message || String(err) });
-    }
-  });
+export function printHtmlInIsolatedIframe(
+  html: string,
+  pageSize: PrintPageSize = 'A4',
+  documentTitle?: string
+): Promise<{ ok: boolean; error?: string }> {
+  return printHtmlDocumentSafely(html, pageSize, documentTitle);
 }
 
 export function downloadPdfBlob(blob: Blob, filename: string): void {
@@ -1842,72 +1182,86 @@ export function downloadPdfBlob(blob: Blob, filename: string): void {
 }
 
 /**
- * Renders the generated PDF Blob inside a temporary hidden <iframe>, triggers print(),
- * and revokes the Object URL cleanly on completion without printing any dashboard chrome.
+ * Renders the generated PDF Blob inside a layout-sized off-screen <iframe>, triggers print(),
+ * and removes the iframe only after `afterprint` (with a 60s fallback) so preview never blanks.
  */
 export function printPdfBlob(blob: Blob): Promise<{ ok: boolean; error?: string }> {
-  if (typeof document === 'undefined' || typeof window === 'undefined' || typeof URL === 'undefined') {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || typeof URL === 'undefined' || !document.body) {
     return Promise.resolve({ ok: false, error: 'PDF iframe printing requires a browser DOM.' });
   }
 
   return new Promise((resolve) => {
+    const stale = document.getElementById('mas-print-iframe');
+    if (stale?.parentNode) stale.parentNode.removeChild(stale);
+
     const blobUrl = URL.createObjectURL(blob);
     const iframe = document.createElement('iframe');
+    iframe.id = 'mas-print-iframe';
     iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '1px';
-    iframe.style.height = '1px';
+    iframe.style.left = '-9999px';
+    iframe.style.top = '0';
+    iframe.style.width = '210mm';
+    iframe.style.height = '297mm';
     iframe.style.border = '0';
-    iframe.style.opacity = '0';
+    iframe.style.opacity = '1';
+    iframe.style.visibility = 'visible';
     iframe.style.pointerEvents = 'none';
+    iframe.style.zIndex = '-1';
     iframe.setAttribute('aria-hidden', 'true');
 
     let cleaned = false;
+    let afterPrintTimer: ReturnType<typeof setTimeout> | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      setTimeout(() => {
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-        URL.revokeObjectURL(blobUrl);
-      }, 2500);
+      if (afterPrintTimer) clearTimeout(afterPrintTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      URL.revokeObjectURL(blobUrl);
     };
-
-    const timeoutGuard = setTimeout(() => {
-      cleanup();
-      resolve({ ok: true });
-    }, 8000);
 
     iframe.onload = () => {
       try {
         const win = iframe.contentWindow;
         if (!win) {
-          clearTimeout(timeoutGuard);
           cleanup();
           resolve({ ok: false, error: 'PDF iframe contentWindow unavailable.' });
           return;
         }
-        win.onafterprint = () => {
-          clearTimeout(timeoutGuard);
-          cleanup();
-        };
-        setTimeout(() => {
-          try {
-            win.focus();
-            win.print();
-            clearTimeout(timeoutGuard);
-            cleanup();
-            resolve({ ok: true });
-          } catch (printErr: any) {
-            clearTimeout(timeoutGuard);
-            cleanup();
-            resolve({ ok: false, error: printErr?.message || String(printErr) });
-          }
-        }, 120);
-      } catch (err: any) {
-        clearTimeout(timeoutGuard);
+        win.addEventListener(
+          'afterprint',
+          () => {
+            if (!cleaned && !afterPrintTimer) {
+              afterPrintTimer = setTimeout(cleanup, 500);
+            }
+          },
+          { once: true }
+        );
+        fallbackTimer = setTimeout(cleanup, 60_000);
+        const raf =
+          typeof win.requestAnimationFrame === 'function'
+            ? win.requestAnimationFrame.bind(win)
+            : window.requestAnimationFrame.bind(window);
+        raf(() => {
+          raf(() => {
+            try {
+              win.focus();
+              win.print();
+              resolve({ ok: true });
+            } catch (printErr: unknown) {
+              cleanup();
+              resolve({
+                ok: false,
+                error: printErr instanceof Error ? printErr.message : String(printErr),
+              });
+            }
+          });
+        });
+      } catch (err: unknown) {
         cleanup();
-        resolve({ ok: false, error: err?.message || String(err) });
+        resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     };
 

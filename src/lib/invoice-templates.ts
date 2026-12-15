@@ -1,0 +1,1483 @@
+/**
+ * Standalone Light-Mode Commercial HTML Print Templates (A4, A5, 80mm, 58mm).
+ *
+ * Guarantees:
+ * - Strict light-mode isolation (`:root { color-scheme: light only; }`, `#FFFFFF` / `#000000`)
+ * - Strict XSS & markup safety via `escapeHtml` on every user, store, party, and item string
+ * - Strict English commercial output only (zero `marname` / `mar_address`, zero Marathi text)
+ * - Exact `PAKKA_GST` -> `TAX INVOICE` vs `KACCHA_ESTIMATE` -> `ESTIMATE MEMO` (zero GST/GSTIN)
+ * - Exact integer `BIGINT` paise formatting via `Decimal.js` (`toRupees`) & `tabular-nums`
+ */
+
+import type { BillPrintData } from './printer';
+import { computePercentagePaise, splitIntraStateGstPaise, toRupees } from './money';
+import { escapeHtml, normalizePrintPageSize, type PrintPageSize } from './print-engine';
+import type { PrintPaperFormat } from './printer-config';
+
+export interface PrintStoreMetaInput {
+  name?: string | null;
+  legalName?: string | null;
+  legal_name?: string | null;
+  address?: string | null;
+  full_address?: string | null;
+  address_line1?: string | null;
+  address_line2?: string | null;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  phone?: string | null;
+  gstin?: string | null;
+  stateName?: string | null;
+  stateCode?: string | null;
+  state_code?: string | null;
+}
+
+export interface LedgerStatementRowLike {
+  transaction_date: string;
+  document_number: string;
+  document_type: string;
+  description: string;
+  debit_paise: number;
+  credit_paise: number;
+  running_balance_paise: number;
+}
+
+export interface LedgerPendingBillRowLike {
+  docNumber: string;
+  billDate: string;
+  dueDate?: string;
+  docType?: string;
+  totalPaise: number;
+  paidPaise?: number;
+  balanceDuePaise: number;
+  overdueDays?: number;
+}
+
+export interface LedgerPrintInput {
+  store: PrintStoreMetaInput;
+  partyName: string;
+  partyLegalName?: string;
+  partyAcCode?: string;
+  partyPhone?: string;
+  partyGstin?: string;
+  partyAddress?: string;
+  scopeLabel: string;
+  fromDate: string;
+  toDate: string;
+  openingBalancePaise: number;
+  closingBalancePaise: number;
+  totalDebitsPaise: number;
+  totalCreditsPaise: number;
+  entries: LedgerStatementRowLike[];
+  pendingBills?: LedgerPendingBillRowLike[];
+}
+
+/** Strips non-ASCII / Marathi characters while preserving printable ASCII (`&`, `<`, `>`, `"`, `'`, etc.). */
+export function sanitizeEnglishPrintText(input?: unknown): string {
+  if (input === null || input === undefined) return '';
+  return String(input)
+    .replace(/₹/g, 'Rs. ')
+    .replace(/[—–]/g, '-')
+    .replace(/[•·]/g, '*')
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/…/g, '...')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanHtmlText(input?: unknown): string {
+  return escapeHtml(sanitizeEnglishPrintText(input));
+}
+
+/** Formats integer paise with Indian digit grouping (`12,34,567.00`) strictly via Decimal. */
+export function formatIndianRupeesGrouped(paise: number | null | undefined): {
+  sign: string;
+  formatted: string;
+} {
+  const num = Number.isFinite(Number(paise)) ? Math.round(Number(paise || 0)) : 0;
+  const absStr = toRupees(Math.abs(num));
+  const [intPart, decPart] = absStr.split('.');
+  const indianInt =
+    intPart.length > 3
+      ? intPart.slice(0, intPart.length - 3).replace(/\B(?=(\d{2})+(?!\d))/g, ',') +
+        ',' +
+        intPart.slice(intPart.length - 3)
+      : intPart;
+  return {
+    sign: num < 0 ? '-' : '',
+    formatted: `${indianInt}.${decPart}`,
+  };
+}
+
+export function formatInrHtml(paise: number | null | undefined, withSymbol: boolean = true): string {
+  const { sign, formatted } = formatIndianRupeesGrouped(paise);
+  return withSymbol ? `${sign}&#8377; ${formatted}` : `${sign}${formatted}`;
+}
+
+export function formatRsPlain(paise: number | null | undefined, withPrefix: boolean = true): string {
+  const { sign, formatted } = formatIndianRupeesGrouped(paise);
+  return withPrefix ? `${sign}Rs. ${formatted}` : `${sign}${formatted}`;
+}
+
+const ONES = [
+  '',
+  'One',
+  'Two',
+  'Three',
+  'Four',
+  'Five',
+  'Six',
+  'Seven',
+  'Eight',
+  'Nine',
+  'Ten',
+  'Eleven',
+  'Twelve',
+  'Thirteen',
+  'Fourteen',
+  'Fifteen',
+  'Sixteen',
+  'Seventeen',
+  'Eighteen',
+  'Nineteen',
+];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+function twoDigitsToWords(n: number): string {
+  if (n < 20) return ONES[n];
+  const t = Math.floor(n / 10);
+  const o = n % 10;
+  return `${TENS[t]}${o > 0 ? ' ' + ONES[o] : ''}`.trim();
+}
+
+function intToIndianWords(n: number): string {
+  const num = Math.floor(Math.abs(n));
+  if (num === 0) return 'Zero';
+
+  const crore = Math.floor(num / 10000000);
+  const lakh = Math.floor((num % 10000000) / 100000);
+  const thousand = Math.floor((num % 100000) / 1000);
+  const hundred = Math.floor((num % 1000) / 100);
+  const rest = num % 100;
+
+  const parts: string[] = [];
+  if (crore > 0) parts.push(`${intToIndianWords(crore)} Crore`);
+  if (lakh > 0) parts.push(`${twoDigitsToWords(lakh)} Lakh`);
+  if (thousand > 0) parts.push(`${twoDigitsToWords(thousand)} Thousand`);
+  if (hundred > 0) parts.push(`${ONES[hundred]} Hundred`);
+  if (rest > 0) parts.push(twoDigitsToWords(rest));
+  return parts.join(' ').trim();
+}
+
+/** Converts integer paise into Indian Lakh/Crore Amount in Words. */
+export function amountInIndianWords(paise: number | null | undefined): string {
+  const total = Math.max(0, Math.round(Number(paise || 0)));
+  const rupees = Math.floor(total / 100);
+  const remPaise = total % 100;
+  const rupeePart = `Rupees ${intToIndianWords(rupees)}`;
+  if (remPaise > 0) {
+    return `${rupeePart} and ${twoDigitsToWords(remPaise)} Paise Only`;
+  }
+  return `${rupeePart} Only`;
+}
+
+function normalizeStoreMeta(store: PrintStoreMetaInput = {}, fallback?: Partial<BillPrintData>) {
+  const addressParts = [
+    store.full_address || store.address,
+    store.address_line1,
+    store.address_line2,
+    store.city,
+    store.state,
+    store.pincode,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  const composedAddress =
+    store.address || store.full_address || addressParts.join(', ') || fallback?.storeAddress || '';
+
+  return {
+    name: sanitizeEnglishPrintText(store.name || store.legalName || store.legal_name || fallback?.storeName || 'MAS ENTERPRISE'),
+    address: sanitizeEnglishPrintText(composedAddress),
+    phone: sanitizeEnglishPrintText(store.phone || fallback?.storePhone || ''),
+    gstin: sanitizeEnglishPrintText(store.gstin || fallback?.storeGstin || ''),
+    stateName: sanitizeEnglishPrintText(store.stateName || store.state || fallback?.customerState || 'Maharashtra'),
+    stateCode: sanitizeEnglishPrintText(store.stateCode || store.state_code || fallback?.customerStateCode || '27'),
+  };
+}
+
+function intPaise(v: unknown): number {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+
+type FlexibleVoucher = Partial<BillPrintData> & Record<string, any>;
+
+function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
+  const rawType = raw.invoiceType || raw.invoice_type;
+  const invoiceType: 'PAKKA_GST' | 'KACCHA_ESTIMATE' =
+    rawType === 'PAKKA_GST' ? 'PAKKA_GST' : 'KACCHA_ESTIMATE';
+
+  const rawItems: any[] = Array.isArray(raw.items)
+    ? raw.items
+    : Array.isArray(raw.invoice_items)
+      ? raw.invoice_items
+      : [];
+
+  const items = rawItems.map((it) => ({
+    name: String(it.name || it.product_name || it.description || 'Item'),
+    variantType: it.variantType || it.variant_type || undefined,
+    variantSize: it.variantSize || it.variant_size || undefined,
+    uom: String(it.uom || it.uom_code || 'PCS'),
+    qty: Number(it.qty ?? it.quantity ?? it.quantity_billed ?? 1),
+    unitRatePaise: intPaise(it.unitRatePaise ?? it.unit_rate_paise),
+    discountType: it.discountType || it.discount_type || undefined,
+    discountValue: it.discountValue !== undefined ? Number(it.discountValue) : undefined,
+    discountPaise: intPaise(it.discountPaise ?? it.discount_paise ?? it.discount_amount_paise),
+    taxablePaise: intPaise(
+      it.taxablePaise ?? it.taxable_amount_paise ?? it.taxable_value_paise ?? it.taxable_paise
+    ),
+    gstRate: invoiceType === 'PAKKA_GST' ? Number(it.gstRate ?? it.gst_rate ?? 0) : 0,
+    totalPaise: intPaise(
+      it.totalPaise ?? it.total_paise ?? it.total_item_paise ?? it.line_total_paise ?? it.total_amount
+    ),
+    hsn: it.hsn || it.hsn_code || undefined,
+  }));
+
+  const isTax = invoiceType === 'PAKKA_GST';
+  const totalPaise = intPaise(
+    raw.totalPaise ?? raw.grand_total_paise ?? raw.total_paise ?? raw.total_amount
+  );
+
+  return {
+    invoiceNumber: String(raw.invoiceNumber || raw.invoice_number || 'DOC-001'),
+    invoiceType,
+    invoiceDate: String(raw.invoiceDate || raw.invoice_date || ''),
+    storeName: String(raw.storeName || raw.store_name || ''),
+    storeAddress: String(raw.storeAddress || raw.store_address || ''),
+    storePhone: raw.storePhone || raw.store_phone || undefined,
+    storeGstin: isTax ? (raw.storeGstin || raw.store_gstin || undefined) : undefined,
+    customerName: String(
+      raw.customerName ||
+        raw.customer_name ||
+        raw.party_name ||
+        raw.party?.name ||
+        'Counter Cash Customer'
+    ),
+    customerLegalName: raw.customerLegalName || raw.customer_legal_name || undefined,
+    customerPhone: raw.customerPhone || raw.customer_phone || raw.party_phone || undefined,
+    customerWhatsapp: raw.customerWhatsapp || raw.customer_whatsapp || raw.party_whatsapp || undefined,
+    customerEmail: raw.customerEmail || raw.customer_email || undefined,
+    customerGstin: isTax ? (raw.customerGstin || raw.customer_gstin || raw.party_gstin || undefined) : undefined,
+    customerAddress: raw.customerAddress || raw.customer_address || raw.party_address || undefined,
+    customerShippingAddress: raw.customerShippingAddress || raw.customer_shipping_address || undefined,
+    customerState: raw.customerState || raw.customer_state || undefined,
+    customerStateCode: raw.customerStateCode || raw.customer_state_code || undefined,
+    placeOfSupply: isTax ? (raw.placeOfSupply || raw.place_of_supply || undefined) : undefined,
+    isDuplicate: Boolean(raw.isDuplicate),
+    printCount: raw.printCount,
+    items,
+    subtotalPaise: intPaise(raw.subtotalPaise ?? raw.subtotal_paise ?? totalPaise),
+    discountPaise: intPaise(raw.discountPaise ?? raw.discount_paise),
+    invoiceDiscountPaise: intPaise(raw.invoiceDiscountPaise ?? raw.invoice_discount_paise),
+    additionalDiscountPaise: intPaise(raw.additionalDiscountPaise ?? raw.additional_discount_paise),
+    packingChargesPaise: intPaise(raw.packingChargesPaise ?? raw.packing_charges_paise),
+    freightChargesPaise: intPaise(raw.freightChargesPaise ?? raw.freight_charges_paise),
+    transportChargesPaise: intPaise(raw.transportChargesPaise ?? raw.transport_charges_paise),
+    taxablePaise: isTax ? intPaise(raw.taxablePaise ?? raw.taxable_amount_paise ?? raw.taxable_paise) : 0,
+    cgstPaise: isTax ? intPaise(raw.cgstPaise ?? raw.cgst_paise) : 0,
+    sgstPaise: isTax ? intPaise(raw.sgstPaise ?? raw.sgst_paise) : 0,
+    igstPaise: isTax ? intPaise(raw.igstPaise ?? raw.igst_paise) : 0,
+    roundOffPaise: intPaise(raw.roundOffPaise ?? raw.round_off_paise),
+    totalPaise,
+    paymentMode: String(raw.paymentMode || raw.payment_mode || 'CASH'),
+    cashTenderedPaise: intPaise(raw.cashTenderedPaise ?? raw.cash_tendered_paise),
+    changeReturnedPaise: intPaise(raw.changeReturnedPaise ?? raw.change_returned_paise),
+    balanceDuePaise: intPaise(raw.balanceDuePaise ?? raw.balance_due_paise ?? raw.balance_amount_paise),
+    transporterName: raw.transporterName || raw.transporter_name || undefined,
+    lrNumber: raw.lrNumber || raw.lr_number || undefined,
+    vehicleNumber: raw.vehicleNumber || raw.vehicle_number || undefined,
+    dispatchMode: raw.dispatchMode || raw.dispatch_mode || undefined,
+    packedBy: raw.packedBy || raw.packed_by || undefined,
+  };
+}
+
+/**
+ * Self-contained A4 (210x297mm) & A5 (148x210mm) HTML Invoice/Estimate print renderer
+ * for isolated iframe printing (strict light-mode, zero dark bleed, English fields only).
+ */
+export function buildA4InvoiceHtml(
+  invoice: FlexibleVoucher,
+  store: PrintStoreMetaInput = {},
+  format: 'A4' | 'A5' = 'A4'
+): string {
+  const data = normalizeVoucherData(invoice);
+  const storeInfo = normalizeStoreMeta(store, data);
+  const isA5 = format === 'A5';
+  const isTax = data.invoiceType === 'PAKKA_GST';
+
+  const storeName = escapeHtml(storeInfo.name);
+  const storeAddress = escapeHtml(storeInfo.address);
+  const storePhone = escapeHtml(storeInfo.phone);
+  const storeGstin = isTax ? escapeHtml(storeInfo.gstin) : '';
+  const stateName = escapeHtml(storeInfo.stateName);
+  const stateCode = escapeHtml(storeInfo.stateCode);
+
+  const customerName = cleanHtmlText(
+    (isTax && data.customerLegalName ? data.customerLegalName : data.customerName) ||
+      'Counter Cash Customer'
+  );
+  const customerAddress = cleanHtmlText(data.customerAddress || '');
+  const customerShipping = cleanHtmlText(data.customerShippingAddress || '');
+  const customerPhone = cleanHtmlText(data.customerWhatsapp || data.customerPhone || '');
+  const customerGstin = isTax ? cleanHtmlText(data.customerGstin || '') : '';
+
+  const isInter = isTax && Boolean(data.igstPaise > 0);
+  const hsnMap = new Map<
+    string,
+    { hsn: string; rate: number; taxablePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number }
+  >();
+  if (isTax) {
+    for (const it of data.items) {
+      const hsn = sanitizeEnglishPrintText(it.hsn || '8536') || '8536';
+      const rate = Number(it.gstRate || 0);
+      const key = `${hsn}::${rate}`;
+      const prev = hsnMap.get(key) || { hsn, rate, taxablePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0 };
+      prev.taxablePaise += it.taxablePaise || 0;
+      hsnMap.set(key, prev);
+    }
+    for (const entry of Array.from(hsnMap.values())) {
+      if (isInter) {
+        entry.igstPaise = computePercentagePaise(entry.taxablePaise, entry.rate);
+      } else {
+        const split = splitIntraStateGstPaise(entry.taxablePaise, entry.rate);
+        entry.cgstPaise = split.cgstPaise;
+        entry.sgstPaise = split.sgstPaise;
+      }
+    }
+  }
+  const hsnRows = Array.from(hsnMap.values()).sort((a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate);
+  const addlDisc = data.additionalDiscountPaise || data.invoiceDiscountPaise || 0;
+
+  const itemRowsHtml = data.items
+    .map((it, idx) => {
+      const varParts = [
+        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
+        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
+      ].filter(Boolean);
+      const itemLabel = cleanHtmlText(it.name);
+      const varSub =
+        varParts.length > 0 ? `<div class="var-sub">${cleanHtmlText(varParts.join(' • '))}</div>` : '';
+      const discText =
+        it.discountPaise && it.discountPaise > 0
+          ? it.discountType === 'FLAT'
+            ? formatInrHtml(it.discountPaise, false)
+            : `${it.discountValue || 0}%`
+          : '&mdash;';
+
+      return `
+      <tr>
+        <td class="c">${idx + 1}</td>
+        <td>
+          <div class="item-name">${itemLabel}</div>
+          ${varSub}
+        </td>
+        ${isTax ? `<td class="c mono">${cleanHtmlText(it.hsn || '8536')}</td>` : ''}
+        <td class="r num">${it.qty}</td>
+        <td class="c">${cleanHtmlText(it.uom || 'PCS')}</td>
+        <td class="r num">${formatInrHtml(it.unitRatePaise, false)}</td>
+        <td class="r num">${discText}</td>
+        ${isTax ? `<td class="r num">${formatInrHtml(it.taxablePaise, false)}</td><td class="c num">${it.gstRate}%</td>` : ''}
+        <td class="r num bold">${formatInrHtml(it.totalPaise, false)}</td>
+      </tr>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${cleanHtmlText(data.invoiceNumber)}</title>
+<style>
+  :root { color-scheme: light only; }
+  @page {
+    size: ${isA5 ? 'A5' : 'A4'} portrait;
+    margin: ${isA5 ? '8mm' : '10mm'};
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    color: #000000 !important;
+    background: #FFFFFF !important;
+    font-size: ${isA5 ? '9px' : '10.5px'};
+    line-height: 1.35;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .doc { width: 100%; background: #FFFFFF; }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .bold { font-weight: 700; }
+  .muted { color: #334155; }
+  .c { text-align: center; }
+  .r { text-align: right; }
+  .dup-banner {
+    background: #FEF2F2;
+    border: 1.5px solid #DC2626;
+    color: #B91C1C;
+    text-align: center;
+    font-weight: 700;
+    font-size: 9px;
+    letter-spacing: 0.08em;
+    padding: 4px;
+    margin-bottom: 6px;
+  }
+  .header-box {
+    border: 1px solid #334155;
+    background: #F8FAFC;
+    padding: ${isA5 ? '6px 8px' : '8px 10px'};
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .brand-left { display: flex; align-items: center; gap: 10px; }
+  .doc-title {
+    font-size: ${isA5 ? '14px' : '17px'};
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: #000000;
+    margin: 0;
+  }
+  .doc-sub {
+    font-size: ${isA5 ? '8px' : '9.5px'};
+    color: #334155;
+    margin: 1px 0 0 0;
+  }
+  .copy-tag {
+    display: inline-block;
+    border: 1px solid #64748B;
+    background: #FFFFFF;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-size: ${isA5 ? '8px' : '9px'};
+    font-weight: 700;
+    color: #0F172A;
+    text-transform: uppercase;
+  }
+  .meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border: 1px solid #475569;
+    margin-bottom: 6px;
+  }
+  .meta-cell { padding: ${isA5 ? '6px 8px' : '8px 10px'}; }
+  .meta-cell:first-child { border-right: 1px solid #475569; }
+  .seller-name {
+    font-size: ${isA5 ? '11px' : '13px'};
+    font-weight: 700;
+    color: #000000;
+    margin-bottom: 2px;
+  }
+  .meta-kv {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+  }
+  .kv-lbl {
+    display: block;
+    font-size: ${isA5 ? '7.5px' : '9px'};
+    color: #475569;
+    text-transform: uppercase;
+    font-weight: 600;
+  }
+  .kv-val { font-weight: 700; color: #000000; }
+  .buyer-box {
+    border: 1px solid #475569;
+    padding: ${isA5 ? '6px 8px' : '7px 10px'};
+    margin-bottom: 6px;
+    display: grid;
+    grid-template-columns: 1.2fr 0.8fr;
+    gap: 8px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 6px;
+  }
+  thead { display: table-header-group; }
+  th, td {
+    border: 1px solid #94A3B8;
+    padding: ${isA5 ? '3.5px 4px' : '5px 6px'};
+    vertical-align: top;
+    color: #000000;
+  }
+  th {
+    background: #F1F5F9;
+    color: #0F172A;
+    font-weight: 700;
+    font-size: ${isA5 ? '8px' : '9.5px'};
+    border-color: #475569;
+  }
+  tbody tr:nth-child(even) { background: #F8FAFC; }
+  tr, .totals-block, .words-block, .hsn-summary-block, .signature-block {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .item-name { font-weight: 600; color: #000000; }
+  .var-sub { font-size: ${isA5 ? '7.5px' : '9px'}; color: #334155; }
+  .totals-block {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    border: 1px solid #475569;
+    margin-bottom: 6px;
+  }
+  .totals-left {
+    padding: ${isA5 ? '6px 8px' : '8px 10px'};
+    border-right: 1px solid #475569;
+    font-size: ${isA5 ? '8px' : '9.5px'};
+    color: #334155;
+  }
+  .totals-right { padding: ${isA5 ? '6px 8px' : '8px 10px'}; }
+  .tot-row { display: flex; justify-content: space-between; padding: 1.5px 0; }
+  .tot-grand {
+    border-top: 1.5px solid #000000;
+    margin-top: 4px;
+    padding-top: 4px;
+    font-size: ${isA5 ? '11px' : '12.5px'};
+    font-weight: 700;
+    color: ${isTax ? '#1D4ED8' : '#000000'};
+  }
+  .words-block {
+    border: 1px solid #475569;
+    background: #F8FAFC;
+    padding: ${isA5 ? '4px 8px' : '5px 10px'};
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .hsn-summary-block { margin-bottom: 6px; }
+  .hsn-title {
+    font-weight: 700;
+    font-size: ${isA5 ? '8px' : '9.5px'};
+    background: #F1F5F9;
+    border: 1px solid #475569;
+    border-bottom: 0;
+    padding: 3px 6px;
+    text-transform: uppercase;
+  }
+  .signature-block {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border: 1px solid #475569;
+  }
+  .sig-box {
+    padding: ${isA5 ? '6px 8px' : '8px 10px'};
+    height: ${isA5 ? '44px' : '54px'};
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    font-size: ${isA5 ? '8px' : '9.5px'};
+  }
+  .sig-box:first-child {
+    border-right: 1px solid #475569;
+    justify-content: flex-end;
+    color: #334155;
+  }
+</style>
+</head>
+<body>
+  <div class="doc">
+    ${data.isDuplicate ? '<div class="dup-banner">*** DUPLICATE COPY — ISSUED FOR REFERENCE / RECORD ***</div>' : ''}
+    <div class="header-box">
+      <div class="brand-left">
+        <svg width="${isA5 ? '22' : '26'}" height="${isA5 ? '22' : '26'}" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="5" height="18" fill="#0F172A" />
+          <rect x="9.5" y="7" width="5" height="14" fill="#2563EB" />
+          <rect x="17" y="3" width="5" height="18" fill="#0F172A" />
+        </svg>
+        <div>
+          <h1 class="doc-title">${isTax ? 'TAX INVOICE' : 'ESTIMATE MEMO'}</h1>
+          <p class="doc-sub">${
+            isTax
+              ? 'Issued under Section 31 of CGST Act, 2017'
+              : 'Commercial Estimate &amp; Dispatch Memo &mdash; Non-Statutory'
+          }</p>
+        </div>
+      </div>
+      <div class="r">
+        <span class="copy-tag">${
+          data.isDuplicate
+            ? 'Duplicate Copy'
+            : isTax
+              ? 'Original for Recipient'
+              : 'Commercial Copy'
+        }</span>
+        <div class="muted mono" style="font-size:8px;margin-top:2px;">${format} Format</div>
+      </div>
+    </div>
+
+    <div class="meta-grid">
+      <div class="meta-cell">
+        <div class="seller-name">${storeName}</div>
+        ${storeAddress ? `<div class="muted">${storeAddress}</div>` : ''}
+        ${storePhone ? `<div class="muted">Ph: ${storePhone}</div>` : ''}
+        ${isTax && storeGstin ? `<div class="bold mono" style="margin-top:2px;">GSTIN: ${storeGstin}</div>` : ''}
+        ${isTax ? `<div class="muted">State: ${stateName} (Code: ${stateCode})</div>` : ''}
+      </div>
+      <div class="meta-cell">
+        <div class="meta-kv">
+          <div>
+            <span class="kv-lbl">Document No</span>
+            <span class="kv-val mono">${cleanHtmlText(data.invoiceNumber)}</span>
+          </div>
+          <div>
+            <span class="kv-lbl">Date</span>
+            <span class="kv-val mono">${cleanHtmlText(data.invoiceDate)}</span>
+          </div>
+          <div>
+            <span class="kv-lbl">Payment Mode</span>
+            <span class="kv-val">${cleanHtmlText(data.paymentMode || 'CASH')}</span>
+          </div>
+          ${
+            isTax
+              ? `<div>
+                   <span class="kv-lbl">Place of Supply</span>
+                   <span class="kv-val">${cleanHtmlText(data.placeOfSupply || `${data.customerState || storeInfo.stateName} (${data.customerStateCode || storeInfo.stateCode})`)}</span>
+                 </div>`
+              : `<div>
+                   <span class="kv-lbl">Document Type</span>
+                   <span class="kv-val">Estimate Memo</span>
+                 </div>`
+          }
+          ${
+            data.transporterName || data.lrNumber
+              ? `<div style="grid-column:span 2;margin-top:2px;">
+                   <span class="kv-lbl">Dispatch / LR</span>
+                   <span class="mono">${cleanHtmlText([data.transporterName, data.lrNumber ? `LR: ${data.lrNumber}` : ''].filter(Boolean).join(' | '))}</span>
+                 </div>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+
+    <div class="buyer-box">
+      <div>
+        <span class="kv-lbl">${isTax ? 'Billed To (Buyer)' : 'Customer'}</span>
+        <div class="bold" style="font-size:${isA5 ? '10px' : '12px'};margin-top:1px;">${customerName}</div>
+        ${customerAddress ? `<div class="muted">${customerAddress}</div>` : ''}
+        ${customerShipping && customerShipping !== customerAddress ? `<div class="muted">Ship To: ${customerShipping}</div>` : ''}
+        ${customerPhone ? `<div class="muted">Contact: ${customerPhone}</div>` : ''}
+      </div>
+      <div>
+        ${
+          isTax
+            ? `${customerGstin ? `<div class="bold mono">Buyer GSTIN: ${customerGstin}</div>` : '<div class="muted">Unregistered Consumer (B2C)</div>'}
+               <div class="muted">State: ${cleanHtmlText(data.customerState || storeInfo.stateName)} (${cleanHtmlText(data.customerStateCode || storeInfo.stateCode)})</div>`
+            : `<div class="muted">Area / Location: ${cleanHtmlText(data.customerState || 'Local')}</div>`
+        }
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="c" style="width:24px;">#</th>
+          <th style="text-align:left;">Description of Goods</th>
+          ${isTax ? '<th class="c" style="width:52px;">HSN</th>' : ''}
+          <th class="r" style="width:42px;">Qty</th>
+          <th class="c" style="width:38px;">Unit</th>
+          <th class="r" style="width:62px;">Rate</th>
+          <th class="r" style="width:46px;">Disc</th>
+          ${isTax ? '<th class="r" style="width:66px;">Taxable</th><th class="c" style="width:38px;">GST %</th>' : ''}
+          <th class="r" style="width:74px;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${itemRowsHtml}
+      </tbody>
+    </table>
+
+    <div class="totals-block">
+      <div class="totals-left">
+        <div class="bold" style="color:#000000;margin-bottom:3px;">Terms &amp; Settlement Notes</div>
+        <div>1. Goods once sold will not be taken back without valid bill.</div>
+        <div>2. Subject to local jurisdiction.</div>
+      </div>
+      <div class="totals-right">
+        <div class="tot-row"><span class="muted">Gross Subtotal</span><span class="num">${formatInrHtml(data.subtotalPaise)}</span></div>
+        ${data.discountPaise > 0 ? `<div class="tot-row"><span class="muted">Line Discounts</span><span class="num">-${formatInrHtml(data.discountPaise)}</span></div>` : ''}
+        ${addlDisc > 0 ? `<div class="tot-row"><span class="muted">Addl Discount</span><span class="num">-${formatInrHtml(addlDisc)}</span></div>` : ''}
+        ${data.freightChargesPaise && data.freightChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Freight Charges</span><span class="num">+${formatInrHtml(data.freightChargesPaise)}</span></div>` : ''}
+        ${data.transportChargesPaise && data.transportChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Transport Charges</span><span class="num">+${formatInrHtml(data.transportChargesPaise)}</span></div>` : ''}
+        ${data.packingChargesPaise && data.packingChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Packing Charges</span><span class="num">+${formatInrHtml(data.packingChargesPaise)}</span></div>` : ''}
+        ${
+          isTax
+            ? `<div class="tot-row"><span class="muted">CGST</span><span class="num">${formatInrHtml(data.cgstPaise)}</span></div>
+               <div class="tot-row"><span class="muted">SGST</span><span class="num">${formatInrHtml(data.sgstPaise)}</span></div>
+               ${data.igstPaise > 0 ? `<div class="tot-row"><span class="muted">IGST</span><span class="num">${formatInrHtml(data.igstPaise)}</span></div>` : ''}`
+            : ''
+        }
+        ${data.roundOffPaise !== 0 ? `<div class="tot-row"><span class="muted">Round Off</span><span class="num">${formatInrHtml(data.roundOffPaise)}</span></div>` : ''}
+        <div class="tot-row tot-grand">
+          <span>${isTax ? 'INVOICE TOTAL' : 'ESTIMATE TOTAL'}</span>
+          <span class="num">${formatInrHtml(data.totalPaise)}</span>
+        </div>
+        ${data.cashTenderedPaise && data.cashTenderedPaise > 0 ? `<div class="tot-row"><span class="muted">Paid Applied</span><span class="num">${formatInrHtml(data.cashTenderedPaise)}</span></div>` : ''}
+        ${data.balanceDuePaise && data.balanceDuePaise > 0 ? `<div class="tot-row bold"><span>Balance Due</span><span class="num">${formatInrHtml(data.balanceDuePaise)}</span></div>` : ''}
+      </div>
+    </div>
+
+    <div class="words-block">
+      Amount in Words: ${escapeHtml(amountInIndianWords(data.totalPaise))}
+    </div>
+
+    ${
+      isTax && hsnRows.length > 0
+        ? `<div class="hsn-summary-block">
+             <div class="hsn-title">HSN / SAC Tax Summary</div>
+             <table style="margin-bottom:0;">
+               <thead>
+                 <tr>
+                   <th style="text-align:left;">HSN</th>
+                   <th class="c">GST %</th>
+                   <th class="r">Taxable</th>
+                   ${
+                     isInter
+                       ? '<th class="r">IGST</th>'
+                       : '<th class="r">CGST</th><th class="r">SGST</th>'
+                   }
+                   <th class="r">Total Tax</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 ${hsnRows
+                   .map(
+                     (h) => `
+                   <tr>
+                     <td class="mono">${escapeHtml(h.hsn)}</td>
+                     <td class="c num">${h.rate}%</td>
+                     <td class="r num">${formatInrHtml(h.taxablePaise, false)}</td>
+                     ${
+                       isInter
+                         ? `<td class="r num">${formatInrHtml(h.igstPaise, false)}</td>`
+                         : `<td class="r num">${formatInrHtml(h.cgstPaise, false)}</td><td class="r num">${formatInrHtml(h.sgstPaise, false)}</td>`
+                     }
+                     <td class="r num bold">${formatInrHtml(h.cgstPaise + h.sgstPaise + h.igstPaise, false)}</td>
+                   </tr>`
+                   )
+                   .join('')}
+               </tbody>
+             </table>
+           </div>`
+        : ''
+    }
+
+    <div class="signature-block">
+      <div class="sig-box">Receiver Signature / Acceptance</div>
+      <div class="sig-box r">
+        <div class="bold">For ${storeName}</div>
+        <div class="muted">Authorized Signatory</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Self-contained 80mm / 58mm thermal receipt HTML generator for isolated iframe printing.
+ * Accepts `'80mm' | '58mm'` or numeric `80 | 58`.
+ */
+export function buildThermalReceiptHtml(
+  invoice: FlexibleVoucher,
+  store: PrintStoreMetaInput = {},
+  width: '80mm' | '58mm' | 80 | 58 = '80mm'
+): string {
+  const voucher = normalizeVoucherData(invoice);
+  const storeInfo = normalizeStoreMeta(store, voucher);
+  const widthMm: 80 | 58 = width === 58 || width === '58mm' ? 58 : 80;
+  const isTax = voucher.invoiceType === 'PAKKA_GST';
+  const isNarrow = widthMm === 58;
+  const pageMargin = isNarrow ? '1.5mm' : '2mm';
+
+  const storeName = storeInfo.name.toUpperCase();
+  const storeAddress = storeInfo.address;
+  const storePhone = storeInfo.phone;
+  const storeGstin = isTax ? storeInfo.gstin : '';
+
+  const customerName = sanitizeEnglishPrintText(
+    (isTax && voucher.customerLegalName ? voucher.customerLegalName : voucher.customerName) ||
+      'Counter Cash Customer'
+  );
+  const customerPhone = sanitizeEnglishPrintText(voucher.customerWhatsapp || voucher.customerPhone || '');
+  const customerGstin = isTax ? sanitizeEnglishPrintText(voucher.customerGstin || '') : '';
+  const addlDisc = voucher.additionalDiscountPaise || voucher.invoiceDiscountPaise || 0;
+
+  const isInter = isTax && Boolean(voucher.igstPaise > 0);
+  const thermalGstSlabs: Array<{ rate: number; taxablePaise: number; taxPaise: number }> = [];
+  if (isTax) {
+    const slabMap = new Map<number, number>();
+    for (const it of voucher.items) {
+      const rate = Number(it.gstRate || 0);
+      slabMap.set(rate, (slabMap.get(rate) || 0) + (it.taxablePaise || 0));
+    }
+    for (const [rate, taxablePaise] of Array.from(slabMap.entries()).sort((a, b) => a[0] - b[0])) {
+      let taxPaise = 0;
+      if (isInter) {
+        taxPaise = computePercentagePaise(taxablePaise, rate);
+      } else {
+        const s = splitIntraStateGstPaise(taxablePaise, rate);
+        taxPaise = s.cgstPaise + s.sgstPaise;
+      }
+      thermalGstSlabs.push({ rate, taxablePaise, taxPaise });
+    }
+  }
+
+  const itemRows = voucher.items
+    .map((it, idx) => {
+      const varParts = [
+        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
+        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
+      ].filter(Boolean);
+      const itemTitle =
+        varParts.length > 0
+          ? `${idx + 1}. ${sanitizeEnglishPrintText(it.name)} (${sanitizeEnglishPrintText(varParts.join(' '))})`
+          : `${idx + 1}. ${sanitizeEnglishPrintText(it.name)}`;
+
+      const qtyRate = `${it.qty} ${sanitizeEnglishPrintText(it.uom || 'PCS')} x Rs.${toRupees(it.unitRatePaise)}`;
+      const lineAmt = formatRsPlain(it.totalPaise);
+      const metaParts: string[] = [];
+      if (it.discountPaise && it.discountPaise > 0) {
+        metaParts.push(
+          it.discountType === 'FLAT'
+            ? `Disc: -${formatRsPlain(it.discountPaise)}`
+            : `Disc ${it.discountValue || 0}%: -${formatRsPlain(it.discountPaise)}`
+        );
+      }
+      if (isTax && it.hsn) {
+        metaParts.push(`HSN ${sanitizeEnglishPrintText(it.hsn)} (${it.gstRate || 0}%)`);
+      }
+
+      return `
+      <div class="item-row">
+        <div class="item-name">${escapeHtml(itemTitle)}</div>
+        <div class="item-calc">
+          <span class="qty-rate">${escapeHtml(qtyRate)}</span>
+          <span class="amt num">${escapeHtml(lineAmt)}</span>
+        </div>
+        ${metaParts.length > 0 ? `<div class="item-meta">${escapeHtml(metaParts.join(' | '))}</div>` : ''}
+      </div>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${cleanHtmlText(voucher.invoiceNumber)}</title>
+<style>
+  :root { color-scheme: light only; }
+  @page {
+    size: ${widthMm}mm auto;
+    margin: ${pageMargin};
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: ${isNarrow ? '54mm' : '74mm'};
+    font-family: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+    font-size: ${isNarrow ? '10px' : '11px'};
+    line-height: 1.32;
+    color: #000000 !important;
+    background: #FFFFFF !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .slip { width: 100%; }
+  .center { text-align: center; }
+  .bold { font-weight: 700; }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .store-name {
+    font-size: ${isNarrow ? '12px' : '14px'};
+    font-weight: 800;
+    letter-spacing: 0.03em;
+  }
+  .doc-banner {
+    font-size: ${isNarrow ? '11px' : '13px'};
+    font-weight: 800;
+    text-align: center;
+    letter-spacing: 0.06em;
+    padding: 2px 0;
+  }
+  .sep-dbl { border-top: 2px solid #000000; margin: 4px 0; }
+  .sep-thin { border-top: 1px dashed #334155; margin: 4px 0; }
+  .kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 1px 0;
+  }
+  .item-row { padding: 3px 0; border-bottom: 1px dotted #CBD5E1; break-inside: avoid; page-break-inside: avoid; }
+  .item-name { font-weight: 700; word-break: break-word; }
+  .item-calc {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    padding-left: 6px;
+  }
+  .item-meta {
+    font-size: ${isNarrow ? '9px' : '10px'};
+    color: #334155;
+    padding-left: 6px;
+  }
+  .grand {
+    font-size: ${isNarrow ? '12px' : '13.5px'};
+    font-weight: 800;
+    padding: 2px 0;
+  }
+  .totals-block, .signature-block { break-inside: avoid; page-break-inside: avoid; }
+</style>
+</head>
+<body>
+  <div class="slip">
+    <div class="center store-name">${escapeHtml(storeName)}</div>
+    ${storeAddress ? `<div class="center">${escapeHtml(storeAddress)}</div>` : ''}
+    ${storePhone ? `<div class="center">Ph: ${escapeHtml(storePhone)}</div>` : ''}
+    ${isTax && storeGstin ? `<div class="center bold">GSTIN: ${escapeHtml(storeGstin)}</div>` : ''}
+
+    <div class="sep-dbl"></div>
+    ${voucher.isDuplicate ? '<div class="center bold">*** DUPLICATE COPY ***</div>' : ''}
+    <div class="doc-banner">${isTax ? 'TAX INVOICE' : 'ESTIMATE MEMO'}</div>
+    <div class="sep-dbl"></div>
+
+    <div class="kv bold">
+      <span>No: ${cleanHtmlText(voucher.invoiceNumber)}</span>
+      <span class="num">${cleanHtmlText(voucher.invoiceDate)}</span>
+    </div>
+    <div>Party: ${escapeHtml(customerName)}</div>
+    ${customerPhone ? `<div>Mob: ${escapeHtml(customerPhone)}</div>` : ''}
+    ${customerGstin ? `<div class="bold">Party GSTIN: ${escapeHtml(customerGstin)}</div>` : ''}
+
+    <div class="sep-thin"></div>
+    <div class="kv bold">
+      <span>ITEM / QTY x RATE</span>
+      <span>AMOUNT</span>
+    </div>
+    <div class="sep-thin"></div>
+
+    ${itemRows}
+
+    <div class="totals-block">
+      <div class="sep-thin"></div>
+      <div class="kv"><span>Subtotal</span><span class="num">${escapeHtml(formatRsPlain(voucher.subtotalPaise))}</span></div>
+      ${voucher.discountPaise > 0 ? `<div class="kv"><span>Line Discounts</span><span class="num">-${escapeHtml(formatRsPlain(voucher.discountPaise))}</span></div>` : ''}
+      ${addlDisc > 0 ? `<div class="kv"><span>Addl Discount</span><span class="num">-${escapeHtml(formatRsPlain(addlDisc))}</span></div>` : ''}
+      ${voucher.freightChargesPaise && voucher.freightChargesPaise > 0 ? `<div class="kv"><span>Freight</span><span class="num">+${escapeHtml(formatRsPlain(voucher.freightChargesPaise))}</span></div>` : ''}
+      ${voucher.transportChargesPaise && voucher.transportChargesPaise > 0 ? `<div class="kv"><span>Transport</span><span class="num">+${escapeHtml(formatRsPlain(voucher.transportChargesPaise))}</span></div>` : ''}
+      ${voucher.packingChargesPaise && voucher.packingChargesPaise > 0 ? `<div class="kv"><span>Packing</span><span class="num">+${escapeHtml(formatRsPlain(voucher.packingChargesPaise))}</span></div>` : ''}
+      ${
+        isTax
+          ? `${voucher.cgstPaise > 0 ? `<div class="kv"><span>CGST</span><span class="num">${escapeHtml(formatRsPlain(voucher.cgstPaise))}</span></div>` : ''}
+             ${voucher.sgstPaise > 0 ? `<div class="kv"><span>SGST</span><span class="num">${escapeHtml(formatRsPlain(voucher.sgstPaise))}</span></div>` : ''}
+             ${voucher.igstPaise > 0 ? `<div class="kv"><span>IGST</span><span class="num">${escapeHtml(formatRsPlain(voucher.igstPaise))}</span></div>` : ''}
+             ${
+               thermalGstSlabs.length > 0
+                 ? `<div class="sep-thin"></div>
+                    <div class="bold" style="font-size:${isNarrow ? '9px' : '10px'};">GST SUMMARY</div>
+                    ${thermalGstSlabs
+                      .map(
+                        (s) =>
+                          `<div class="kv item-meta" style="padding-left:0;"><span>${s.rate}% on ${escapeHtml(formatRsPlain(s.taxablePaise))}</span><span class="num">${escapeHtml(formatRsPlain(s.taxPaise))}</span></div>`
+                      )
+                      .join('')}`
+                 : ''
+             }`
+          : ''
+      }
+      ${voucher.roundOffPaise !== 0 ? `<div class="kv"><span>Round Off</span><span class="num">${escapeHtml(formatRsPlain(voucher.roundOffPaise))}</span></div>` : ''}
+
+      <div class="sep-dbl"></div>
+      <div class="kv grand">
+        <span>GRAND TOTAL</span>
+        <span class="num">${escapeHtml(formatRsPlain(voucher.totalPaise))}</span>
+      </div>
+      <div class="sep-dbl"></div>
+    </div>
+
+    <div class="kv">
+      <span>Mode: ${cleanHtmlText(voucher.paymentMode || 'CASH')}</span>
+      <span>Items: ${voucher.items.length}</span>
+    </div>
+    ${voucher.cashTenderedPaise && voucher.cashTenderedPaise > 0 ? `<div class="kv"><span>Paid / Tendered</span><span class="num">${escapeHtml(formatRsPlain(voucher.cashTenderedPaise))}</span></div>` : ''}
+    ${voucher.changeReturnedPaise && voucher.changeReturnedPaise > 0 ? `<div class="kv"><span>Change</span><span class="num">${escapeHtml(formatRsPlain(voucher.changeReturnedPaise))}</span></div>` : ''}
+    ${voucher.balanceDuePaise && voucher.balanceDuePaise > 0 ? `<div class="kv bold"><span>BALANCE DUE</span><span class="num">${escapeHtml(formatRsPlain(voucher.balanceDuePaise))}</span></div>` : ''}
+
+    <div class="sep-thin"></div>
+    <div class="center bold" style="padding:4px 0 8px 0;">Thank you for your business!</div>
+  </div>
+</body>
+</html>`;
+}
+
+/**
+ * Generates an alignment test slip & printer calibration check for A4, A5, 80mm, or 58mm.
+ */
+export function buildTestPrintHtml(
+  store: PrintStoreMetaInput = {},
+  pageSize: PrintPageSize | PrintPaperFormat = '80mm'
+): string {
+  const normalized = normalizePrintPageSize(pageSize);
+  const storeInfo = normalizeStoreMeta(store);
+  const nowStr = new Date().toISOString().split('T')[0];
+
+  const sampleVoucher: BillPrintData = {
+    invoiceNumber: `TEST-SLIP-${normalized}`,
+    invoiceType: 'KACCHA_ESTIMATE',
+    invoiceDate: nowStr,
+    storeName: storeInfo.name,
+    storeAddress: storeInfo.address || 'Workstation Printer Test',
+    storePhone: storeInfo.phone || undefined,
+    customerName: `Alignment Ruler (${normalized})`,
+    items: [
+      {
+        name:
+          normalized === '58mm'
+            ? '12345678901234567890123456789012'
+            : '123456789012345678901234567890123456789012345678',
+        uom: 'PCS',
+        qty: 2,
+        unitRatePaise: 12500,
+        taxablePaise: 25000,
+        gstRate: 0,
+        totalPaise: 25000,
+      },
+      {
+        name: '3/4" Bolt & Alignment Check <Sample>',
+        uom: 'BOX',
+        qty: 1,
+        unitRatePaise: 50000,
+        taxablePaise: 50000,
+        gstRate: 0,
+        totalPaise: 50000,
+      },
+    ],
+    subtotalPaise: 75000,
+    discountPaise: 0,
+    taxablePaise: 0,
+    cgstPaise: 0,
+    sgstPaise: 0,
+    igstPaise: 0,
+    roundOffPaise: 0,
+    totalPaise: 75000,
+    paymentMode: 'TEST',
+  };
+
+  if (normalized === 'A4' || normalized === 'A5') {
+    return buildA4InvoiceHtml(sampleVoucher, store, normalized);
+  }
+  return buildThermalReceiptHtml(sampleVoucher, store, normalized);
+}
+
+/**
+ * Generates an isolated A4 / A5 English Account Ledger Statement HTML document.
+ */
+export function buildLedgerStatementHtml(
+  input: LedgerPrintInput,
+  format: 'A4' | 'A5' = 'A4'
+): string {
+  const isA5 = format === 'A5';
+  const storeInfo = normalizeStoreMeta(input.store);
+  const rowsHtml = (input.entries || [])
+    .map(
+      (e) => `
+      <tr>
+        <td class="mono">${cleanHtmlText(e.transaction_date)}</td>
+        <td class="mono bold">${cleanHtmlText(e.document_number)}</td>
+        <td>${cleanHtmlText(e.document_type)}</td>
+        <td>${cleanHtmlText(e.description)}</td>
+        <td class="r num">${e.debit_paise > 0 ? formatInrHtml(e.debit_paise, false) : '&mdash;'}</td>
+        <td class="r num">${e.credit_paise > 0 ? formatInrHtml(e.credit_paise, false) : '&mdash;'}</td>
+        <td class="r num bold">${formatInrHtml(Math.abs(e.running_balance_paise), false)} ${e.running_balance_paise >= 0 ? 'Dr' : 'Cr'}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${cleanHtmlText(`Ledger_${input.partyName}`)}</title>
+<style>
+  :root { color-scheme: light only; }
+  @page { size: ${format} portrait; margin: ${isA5 ? '8mm' : '10mm'}; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-size: ${isA5 ? '8.5px' : '10px'};
+    line-height: 1.35;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .bold { font-weight: 700; }
+  .r { text-align: right; }
+  .header { border: 1px solid #475569; background: #F8FAFC; padding: 8px 10px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: flex-start; }
+  .title { font-size: ${isA5 ? '13px' : '16px'}; font-weight: 800; margin: 0; color: #000000; }
+  .meta { border: 1px solid #475569; padding: 7px 10px; margin-bottom: 6px; display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 8px; }
+  .summary-strip { border: 1px solid #475569; display: grid; grid-template-columns: repeat(4, 1fr); margin-bottom: 6px; }
+  .sum-cell { padding: 5px 8px; border-right: 1px solid #CBD5E1; }
+  .sum-cell:last-child { border-right: 0; }
+  .sum-lbl { font-size: 8px; text-transform: uppercase; color: #475569; font-weight: 700; }
+  .sum-val { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
+  thead { display: table-header-group; }
+  th, td { border: 1px solid #94A3B8; padding: ${isA5 ? '3px 4px' : '4px 6px'}; color: #000000; }
+  th { background: #F1F5F9; border-color: #475569; font-weight: 700; text-align: left; }
+  tr, .signature-block { break-inside: avoid; page-break-inside: avoid; }
+  .signature-block { display: flex; justify-content: space-between; border: 1px solid #475569; padding: 8px 10px; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1 class="title">ACCOUNT LEDGER STATEMENT</h1>
+      <div class="bold">${escapeHtml(storeInfo.name)}</div>
+      ${storeInfo.address ? `<div>${escapeHtml(storeInfo.address)}</div>` : ''}
+      ${storeInfo.phone ? `<div>Ph: ${escapeHtml(storeInfo.phone)}</div>` : ''}
+    </div>
+    <div class="r">
+      <div class="bold">${cleanHtmlText(input.scopeLabel)}</div>
+      <div class="mono">Period: ${cleanHtmlText(input.fromDate)} to ${cleanHtmlText(input.toDate)}</div>
+    </div>
+  </div>
+  <div class="meta">
+    <div>
+      <div style="font-size:8px;text-transform:uppercase;color:#475569;font-weight:700;">Account Holder</div>
+      <div class="bold" style="font-size:12px;">${cleanHtmlText(input.partyLegalName || input.partyName)}</div>
+      ${input.partyAcCode ? `<div class="mono">A/C Code: ${cleanHtmlText(input.partyAcCode)}</div>` : ''}
+      ${input.partyAddress ? `<div>${cleanHtmlText(input.partyAddress)}</div>` : ''}
+    </div>
+    <div class="r">
+      ${input.partyPhone ? `<div>Contact: ${cleanHtmlText(input.partyPhone)}</div>` : ''}
+      ${input.partyGstin ? `<div class="mono bold">GSTIN: ${cleanHtmlText(input.partyGstin)}</div>` : ''}
+    </div>
+  </div>
+  <div class="summary-strip">
+    <div class="sum-cell"><div class="sum-lbl">Opening Bal</div><div class="sum-val">${formatInrHtml(Math.abs(input.openingBalancePaise))} ${input.openingBalancePaise >= 0 ? 'Dr' : 'Cr'}</div></div>
+    <div class="sum-cell"><div class="sum-lbl">Total Debits</div><div class="sum-val">${formatInrHtml(input.totalDebitsPaise)}</div></div>
+    <div class="sum-cell"><div class="sum-lbl">Total Credits</div><div class="sum-val">${formatInrHtml(input.totalCreditsPaise)}</div></div>
+    <div class="sum-cell"><div class="sum-lbl">Closing Bal</div><div class="sum-val">${formatInrHtml(Math.abs(input.closingBalancePaise))} ${input.closingBalancePaise >= 0 ? 'Dr' : 'Cr'}</div></div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:74px;">Date</th>
+        <th style="width:92px;">Voucher No</th>
+        <th style="width:82px;">Type</th>
+        <th>Particulars</th>
+        <th class="r" style="width:74px;">Debit</th>
+        <th class="r" style="width:74px;">Credit</th>
+        <th class="r" style="width:88px;">Balance</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml || '<tr><td colspan="7" style="text-align:center;">No transactions in selected period.</td></tr>'}
+    </tbody>
+  </table>
+  <div class="signature-block">
+    <div>Statement generated strictly in English commercial format.</div>
+    <div class="bold">For ${escapeHtml(storeInfo.name)}</div>
+  </div>
+</body>
+</html>`;
+}
+
+/** Builds clean light-mode HTML for Warehouse Packing Slip (No Prices). */
+export function buildPackingSlipHtml(slip: {
+  packing_slip_number: string;
+  created_at: string;
+  party_name: string;
+  destination_city?: string | null;
+  party_phone?: string | null;
+  sales_order_number?: string | null;
+  transporter_name?: string | null;
+  lr_number?: string | null;
+  vehicle_number?: string | null;
+  dispatch_mode?: string | null;
+  total_boxes?: number | null;
+  total_weight_kg?: number | null;
+  packed_by?: string | null;
+  checker_name?: string | null;
+  items: Array<{
+    product_name: string;
+    sku: string;
+    bin_location?: string | null;
+    uom_code: string;
+    packed_qty: number;
+  }>;
+}): string {
+  const rows = (slip.items || [])
+    .map(
+      (it, idx) => `
+      <tr>
+        <td style="text-align:center;" class="mono">${idx + 1}</td>
+        <td style="font-weight:600;">${cleanHtmlText(it.product_name)}</td>
+        <td class="mono">${cleanHtmlText(it.sku)}</td>
+        <td style="text-align:center;" class="mono">${cleanHtmlText(it.bin_location || '-')}</td>
+        <td style="text-align:center;" class="mono">${cleanHtmlText(it.uom_code)}</td>
+        <td class="num bold">${it.packed_qty}</td>
+        <td style="text-align:center;">[  ]</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<div style="font-family:Arial,sans-serif;font-size:11px;color:#000000;">
+    <div style="border:1px solid #334155;background:#F8FAFC;padding:10px;display:flex;justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <div style="font-size:16px;font-weight:800;">WAREHOUSE PACKING SLIP / DELIVERY CHALLAN</div>
+        <div style="font-size:10px;color:#334155;">Internal Dispatch &amp; Loading Document (No Prices)</div>
+      </div>
+      <div style="text-align:right;" class="mono">
+        <div style="font-size:14px;font-weight:800;">${cleanHtmlText(slip.packing_slip_number)}</div>
+        <div>Date: ${cleanHtmlText((slip.created_at || '').split('T')[0])}</div>
+      </div>
+    </div>
+    <div style="border:1px solid #475569;display:grid;grid-template-columns:1fr 1fr;margin-bottom:8px;">
+      <div style="padding:8px;border-right:1px solid #475569;">
+        <div style="font-size:9px;font-weight:700;text-transform:uppercase;color:#475569;">Ship To</div>
+        <div style="font-size:13px;font-weight:700;">${cleanHtmlText(slip.party_name)}</div>
+        ${slip.destination_city ? `<div>Destination: ${cleanHtmlText(slip.destination_city)}</div>` : ''}
+        ${slip.party_phone ? `<div>Phone: ${cleanHtmlText(slip.party_phone)}</div>` : ''}
+        ${slip.sales_order_number ? `<div class="mono bold">Ref Order: ${cleanHtmlText(slip.sales_order_number)}</div>` : ''}
+      </div>
+      <div style="padding:8px;background:#F8FAFC;">
+        <div style="font-size:9px;font-weight:700;text-transform:uppercase;color:#475569;">Logistics &amp; Cargo</div>
+        <div>Transporter: <strong>${cleanHtmlText(slip.transporter_name || 'Self-Pickup')}</strong></div>
+        <div>LR / Bilty No: <strong>${cleanHtmlText(slip.lr_number || 'N/A')}</strong></div>
+        <div>Vehicle No: <strong>${cleanHtmlText(slip.vehicle_number || 'N/A')}</strong></div>
+        <div>Mode: <strong>${cleanHtmlText(slip.dispatch_mode || 'LOCAL')}</strong></div>
+        <div>Total Packages: <strong>${Number(slip.total_boxes || 0)} Box(es)</strong>${slip.total_weight_kg ? ` &bull; Weight: <strong>${slip.total_weight_kg} kg</strong>` : ''}</div>
+      </div>
+    </div>
+    <table style="width:100%;border-collapse:collapse;margin-bottom:10px;">
+      <thead>
+        <tr style="background:#F1F5F9;">
+          <th style="border:1px solid #475569;padding:5px;width:28px;">#</th>
+          <th style="border:1px solid #475569;padding:5px;text-align:left;">Item Description</th>
+          <th style="border:1px solid #475569;padding:5px;width:90px;">SKU / Code</th>
+          <th style="border:1px solid #475569;padding:5px;width:65px;">Bin Loc</th>
+          <th style="border:1px solid #475569;padding:5px;width:52px;">UOM</th>
+          <th style="border:1px solid #475569;padding:5px;width:68px;" class="num">Packed Qty</th>
+          <th style="border:1px solid #475569;padding:5px;width:48px;">Picked</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <div class="signature-block" style="border:1px solid #475569;display:grid;grid-template-columns:1fr 1fr 1fr;">
+      <div style="padding:8px;border-right:1px solid #475569;height:60px;display:flex;flex-direction:column;justify-content:space-between;">
+        <span>Packed By:</span><strong>${cleanHtmlText(slip.packed_by || 'Warehouse Staff')}</strong>
+      </div>
+      <div style="padding:8px;border-right:1px solid #475569;height:60px;display:flex;flex-direction:column;justify-content:space-between;">
+        <span>Checked By:</span><strong>${cleanHtmlText(slip.checker_name || 'Quality Checker')}</strong>
+      </div>
+      <div style="padding:8px;height:60px;display:flex;flex-direction:column;justify-content:space-between;text-align:right;">
+        <span>Driver / Receiver:</span><span>Signature &amp; Stamp</span>
+      </div>
+    </div>
+  </div>`;
+}
+
+/** Builds clean light-mode HTML for Godown Material Transfer Note. */
+export function buildGodownChallanHtml(challan: {
+  transfer_number: string;
+  transfer_date: string;
+  status: string;
+  from_warehouse_name: string;
+  to_warehouse_name: string;
+  notes?: string | null;
+  items?: Array<{ product_name: string; sku: string; uom: string; quantity: number }>;
+}): string {
+  const rows = (challan.items || [])
+    .map(
+      (it, idx) => `
+      <tr>
+        <td style="border:1px solid #94A3B8;padding:5px;text-align:center;" class="mono">${idx + 1}</td>
+        <td style="border:1px solid #94A3B8;padding:5px;font-weight:600;">${cleanHtmlText(it.product_name)}</td>
+        <td style="border:1px solid #94A3B8;padding:5px;" class="mono">${cleanHtmlText(it.sku)}</td>
+        <td style="border:1px solid #94A3B8;padding:5px;text-align:center;" class="mono">${cleanHtmlText(it.uom)}</td>
+        <td style="border:1px solid #94A3B8;padding:5px;" class="num bold">${it.quantity}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<div style="font-family:Arial,sans-serif;font-size:11px;color:#000000;">
+    <div style="border:1px solid #334155;background:#F8FAFC;padding:10px;text-align:center;margin-bottom:8px;">
+      <div style="font-size:16px;font-weight:800;">MATERIAL TRANSFER NOTE (GODOWN CHALLAN)</div>
+      <div style="font-size:10px;color:#334155;">Internal Stock Movement &bull; Non-Commercial Challan</div>
+    </div>
+    <div style="border:1px solid #475569;display:grid;grid-template-columns:1fr 1fr;margin-bottom:8px;">
+      <div style="padding:8px;border-right:1px solid #475569;">
+        <div style="font-size:9px;text-transform:uppercase;color:#475569;font-weight:700;">Dispatching From</div>
+        <div style="font-size:13px;font-weight:700;">${cleanHtmlText(challan.from_warehouse_name)}</div>
+      </div>
+      <div style="padding:8px;">
+        <div style="font-size:9px;text-transform:uppercase;color:#475569;font-weight:700;">Receiving At</div>
+        <div style="font-size:13px;font-weight:700;">${cleanHtmlText(challan.to_warehouse_name)}</div>
+      </div>
+    </div>
+    <div style="border:1px solid #475569;background:#F8FAFC;padding:6px 8px;display:flex;justify-content:space-between;margin-bottom:8px;" class="mono">
+      <span>Challan No: <strong>${cleanHtmlText(challan.transfer_number)}</strong></span>
+      <span>Date: <strong>${cleanHtmlText(challan.transfer_date)}</strong></span>
+      <span>Status: <strong>${cleanHtmlText(challan.status)}</strong></span>
+    </div>
+    ${challan.notes ? `<div style="border:1px solid #CBD5E1;padding:6px 8px;margin-bottom:8px;">Notes / Vehicle: ${cleanHtmlText(challan.notes)}</div>` : ''}
+    <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
+      <thead>
+        <tr style="background:#F1F5F9;">
+          <th style="border:1px solid #475569;padding:5px;width:28px;">#</th>
+          <th style="border:1px solid #475569;padding:5px;text-align:left;">Item Description</th>
+          <th style="border:1px solid #475569;padding:5px;width:96px;">SKU</th>
+          <th style="border:1px solid #475569;padding:5px;width:64px;">UOM</th>
+          <th style="border:1px solid #475569;padding:5px;width:78px;" class="num">Quantity</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <div class="signature-block" style="display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:20px;text-align:center;">
+      <div style="border-top:1px solid #475569;padding-top:6px;"><strong>Dispatch Godown Manager</strong><div style="font-size:9px;">Signature &amp; Stamp</div></div>
+      <div style="border-top:1px solid #475569;padding-top:6px;"><strong>Receiving Godown In-Charge</strong><div style="font-size:9px;">Signature &amp; Verification</div></div>
+    </div>
+  </div>`;
+}
+
+/** Builds clean light-mode HTML for Receivables Aging & Follow-Up Report. */
+export function buildAgingReportHtml(params: {
+  storeName?: string;
+  generatedDate?: string;
+  totalMarketOutstandingPaise: number;
+  bucket030Paise: number;
+  bucket3160Paise: number;
+  bucket6190PlusPaise: number;
+  rows: Array<{
+    partyName: string;
+    phone?: string;
+    totalDuePaise: number;
+    bucket030Paise?: number;
+    bucket3160Paise?: number;
+    bucket6190Paise?: number;
+    bucket90PlusPaise?: number;
+    maxOverdueDays?: number;
+  }>;
+}): string {
+  const rowsHtml = params.rows
+    .map(
+      (r, idx) => `
+      <tr>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;text-align:center;" class="mono">${idx + 1}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;font-weight:600;">${cleanHtmlText(r.partyName)}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;" class="mono">${cleanHtmlText(r.phone || '-')}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;" class="num">${formatInrHtml(r.bucket030Paise || 0)}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;" class="num">${formatInrHtml(r.bucket3160Paise || 0)}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;" class="num">${formatInrHtml((r.bucket6190Paise || 0) + (r.bucket90PlusPaise || 0))}</td>
+        <td style="border:1px solid #94A3B8;padding:4px 6px;" class="num bold">${formatInrHtml(r.totalDuePaise)}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<div style="font-family:Arial,sans-serif;font-size:10px;color:#000000;">
+    <div style="border:1px solid #334155;background:#F8FAFC;padding:8px 10px;display:flex;justify-content:space-between;margin-bottom:8px;">
+      <div>
+        <div style="font-size:15px;font-weight:800;">RECEIVABLES AGING &amp; RECOVERY REPORT</div>
+        <div>${cleanHtmlText(params.storeName || 'MAS ENTERPRISE')}</div>
+      </div>
+      <div class="mono" style="text-align:right;">Date: ${cleanHtmlText(params.generatedDate || new Date().toISOString().split('T')[0])}</div>
+    </div>
+    <div style="border:1px solid #475569;display:grid;grid-template-columns:repeat(4,1fr);margin-bottom:8px;">
+      <div style="padding:6px 8px;border-right:1px solid #CBD5E1;"><div style="font-size:8px;text-transform:uppercase;color:#475569;">Total Market Due</div><div class="num bold">${formatInrHtml(params.totalMarketOutstandingPaise)}</div></div>
+      <div style="padding:6px 8px;border-right:1px solid #CBD5E1;"><div style="font-size:8px;text-transform:uppercase;color:#475569;">0-30 Days</div><div class="num bold">${formatInrHtml(params.bucket030Paise)}</div></div>
+      <div style="padding:6px 8px;border-right:1px solid #CBD5E1;"><div style="font-size:8px;text-transform:uppercase;color:#475569;">31-60 Days</div><div class="num bold">${formatInrHtml(params.bucket3160Paise)}</div></div>
+      <div style="padding:6px 8px;"><div style="font-size:8px;text-transform:uppercase;color:#475569;">60+ / 90+ Days</div><div class="num bold">${formatInrHtml(params.bucket6190PlusPaise)}</div></div>
+    </div>
+    <table style="width:100%;border-collapse:collapse;">
+      <thead>
+        <tr style="background:#F1F5F9;">
+          <th style="border:1px solid #475569;padding:5px;width:26px;">#</th>
+          <th style="border:1px solid #475569;padding:5px;text-align:left;">Party Name</th>
+          <th style="border:1px solid #475569;padding:5px;width:90px;">Contact</th>
+          <th style="border:1px solid #475569;padding:5px;width:82px;" class="num">0-30 Days</th>
+          <th style="border:1px solid #475569;padding:5px;width:82px;" class="num">31-60 Days</th>
+          <th style="border:1px solid #475569;padding:5px;width:82px;" class="num">60+ Days</th>
+          <th style="border:1px solid #475569;padding:5px;width:90px;" class="num">Total Due</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml || '<tr><td colspan="7" style="border:1px solid #94A3B8;padding:8px;text-align:center;">No outstanding receivables.</td></tr>'}</tbody>
+    </table>
+  </div>`;
+}
+
+/** Builds clean light-mode HTML for Postal Envelope Address Label (strictly English, no Marathi). */
+export function buildPartyEnvelopeHtml(fields: {
+  name?: string;
+  displayName?: string;
+  addressParts: Array<string | undefined | null>;
+  pincode?: string;
+  contact?: string;
+  bookingStation?: string;
+}): string {
+  const addr = fields.addressParts.filter((v): v is string => Boolean(v && v.trim())).join(', ');
+  return `<div style="font-family:Arial,sans-serif;color:#000000;border:2px solid #0F172A;padding:18px;max-width:130mm;">
+    <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#475569;margin-bottom:6px;">To,</div>
+    <div style="font-size:16px;font-weight:800;margin-bottom:6px;">${cleanHtmlText(fields.name || fields.displayName || 'Party Name')}</div>
+    <div style="font-size:12px;line-height:1.5;margin-bottom:8px;">${cleanHtmlText(addr)}${fields.pincode ? ` - ${cleanHtmlText(fields.pincode)}` : ''}</div>
+    ${fields.contact ? `<div class="mono" style="font-size:11px;font-weight:700;">Contact: ${cleanHtmlText(fields.contact)}</div>` : ''}
+    ${fields.bookingStation ? `<div style="font-size:10px;margin-top:4px;">Booking Station: ${cleanHtmlText(fields.bookingStation)}</div>` : ''}
+  </div>`;
+}
+
+/** Builds clean light-mode HTML for Party Account Profile Sheet (strictly English, no Marathi). */
+export function buildPartyProfileHtml(fields: {
+  name: string;
+  acCode: string;
+  groupName: string;
+  accountType: string;
+  gstin?: string;
+  panNo?: string;
+  addressParts: Array<string | undefined | null>;
+  pincode?: string;
+  whatsappNo?: string;
+  creditDays: number;
+  creditLimitPaise: number;
+}): string {
+  const addr = fields.addressParts.filter((v): v is string => Boolean(v && v.trim())).join(', ');
+  return `<div style="font-family:Arial,sans-serif;font-size:11px;color:#000000;">
+    <div style="border-bottom:2px solid #0F172A;padding-bottom:10px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:flex-start;">
+      <div>
+        <div style="font-size:17px;font-weight:800;">${cleanHtmlText(fields.name)}</div>
+        <div style="color:#334155;">A/C Code: <strong class="mono">${cleanHtmlText(fields.acCode)}</strong> &bull; ${cleanHtmlText(fields.groupName)} (${cleanHtmlText(fields.accountType)})</div>
+      </div>
+      <div style="text-align:right;" class="mono">
+        <div>GSTIN: <strong>${cleanHtmlText(fields.gstin || 'Unregistered')}</strong></div>
+        <div>PAN: <strong>${cleanHtmlText(fields.panNo || '-')}</strong></div>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;border:1px solid #475569;padding:12px;">
+      <div>
+        <div style="font-weight:700;margin-bottom:4px;text-transform:uppercase;font-size:9px;color:#475569;">Address &amp; Route</div>
+        <div>${cleanHtmlText(addr)}${fields.pincode ? ` - ${cleanHtmlText(fields.pincode)}` : ''}</div>
+      </div>
+      <div>
+        <div style="font-weight:700;margin-bottom:4px;text-transform:uppercase;font-size:9px;color:#475569;">Contacts &amp; Credit</div>
+        <div>WhatsApp: ${cleanHtmlText(fields.whatsappNo || '-')}</div>
+        <div>Credit Days: ${Number(fields.creditDays || 0)}d &bull; Limit: ${formatInrHtml(fields.creditLimitPaise)}</div>
+      </div>
+    </div>
+  </div>`;
+}

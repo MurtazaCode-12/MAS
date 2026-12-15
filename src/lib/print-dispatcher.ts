@@ -1,9 +1,9 @@
 /**
  * Unified Print Dispatcher
  * Routes every voucher (Save & Print, F9 Estimate, F10 Tax Invoice, All Bills) and Ledger Statement:
- * - A4 / A5 -> Pure PDF Blob via hidden iframe (printPdfBlob)
+ * - A4 / A5 -> Standalone light-mode HTML via Isolated Iframe Print Engine (`printHtmlDocumentSafely`)
  * - 80mm / 58mm inside Tauri (Spooler / LAN TCP) -> Silent ESC/POS native invoke
- * - 80mm / 58mm in Browser (or Browser Dialog mode) -> Isolated thermal iframe HTML
+ * - 80mm / 58mm in Browser (or fallback) -> Isolated thermal iframe HTML via `printHtmlDocumentSafely`
  *
  * Gracefully guards all @tauri-apps/api calls behind isTauriRuntime() so Cloudflare Pages static export never throws.
  */
@@ -18,13 +18,18 @@ import {
   formatThermalPlainText,
 } from './escpos-builder';
 import {
+  buildA4InvoiceHtml,
+  buildLedgerStatementHtml,
+  buildTestPrintHtml,
+} from './invoice-templates';
+import {
+  printHtmlDocumentSafely,
+} from './print-engine';
+import {
   LedgerPdfInput,
-  buildVoucherPrintHtml,
   downloadPdfBlob,
   generateLedgerPdfBlob,
   generateVoucherPdfBlob,
-  printHtmlInIsolatedIframe,
-  printPdfBlob,
 } from './print-pdf';
 import { dispatchThermalWithBridge } from './thermal-print-bridge';
 
@@ -67,25 +72,37 @@ export async function printVoucher(
     stateCode: options?.storeMeta?.stateCode || voucher.customerStateCode,
   };
 
-  if (format === 'A4' || format === 'A5') {
-    const html = buildVoucherPrintHtml(voucher, format, storeMeta);
-    const res = await printHtmlInIsolatedIframe(html);
-    return {
-      ok: res.ok,
+  try {
+    if (format === 'A4' || format === 'A5') {
+      const html = buildA4InvoiceHtml(voucher, storeMeta, format);
+      const res = await printHtmlDocumentSafely(html, format, voucher.invoiceNumber);
+      return {
+        ok: res.ok,
+        format,
+        channel: 'HTML_IFRAME',
+        message: res.ok
+          ? `Sent ${isTax ? 'Tax Invoice' : 'Estimate Memo'} (${format}) to isolated print dialog.`
+          : `Print failed: ${res.error || 'Unknown error'}`,
+        error: res.error,
+        fallbackSuggested: !res.ok,
+      };
+    }
+
+    return await dispatchThermalWithBridge(voucher, cfg, storeMeta, {
       format,
-      channel: 'HTML_IFRAME',
-      message: res.ok
-        ? `Sent ${isTax ? 'Tax Invoice' : 'Estimate Memo'} (${format}) to isolated print dialog.`
-        : `Print failed: ${res.error || 'Unknown error'}`,
-      error: res.error,
-      fallbackSuggested: !res.ok,
+      forceBrowserFallback: options?.forceBrowserFallback,
+    });
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      format,
+      channel: format === 'A4' || format === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
+      message: `Print failed: ${errMsg}`,
+      error: errMsg,
+      fallbackSuggested: true,
     };
   }
-
-  return dispatchThermalWithBridge(voucher, cfg, storeMeta, {
-    format,
-    forceBrowserFallback: options?.forceBrowserFallback,
-  });
 }
 
 export function downloadVoucherPdf(
@@ -108,13 +125,22 @@ export async function printCustomerLedgerStatement(
   opts?: { format?: 'A4' | 'A5'; downloadOnly?: boolean }
 ): Promise<{ ok: boolean; error?: string }> {
   const fmt = opts?.format || 'A4';
-  const blob = generateLedgerPdfBlob(input, fmt);
-  if (opts?.downloadOnly) {
-    const safeName = (input.partyName || 'Ledger').replace(/[^A-Za-z0-9_-]+/g, '_');
-    downloadPdfBlob(blob, `Statement_${safeName}_${fmt}.pdf`);
-    return { ok: true };
+  try {
+    if (opts?.downloadOnly) {
+      const blob = generateLedgerPdfBlob(input, fmt);
+      const safeName = (input.partyName || 'Ledger').replace(/[^A-Za-z0-9_-]+/g, '_');
+      downloadPdfBlob(blob, `Statement_${safeName}_${fmt}.pdf`);
+      return { ok: true };
+    }
+    const html = buildLedgerStatementHtml(input, fmt);
+    const safeTitle = `Statement_${input.partyName || 'Ledger'}_${fmt}`;
+    return await printHtmlDocumentSafely(html, fmt, safeTitle);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
-  return printPdfBlob(blob);
 }
 
 export async function printWorkstationTestSlip(
@@ -158,22 +184,34 @@ export async function printWorkstationTestSlip(
     paymentMode: 'TEST',
   };
 
-  if (fmt === 'A4' || fmt === 'A5') {
-    const html = buildVoucherPrintHtml(sampleVoucher, fmt, storeMeta);
-    const r = await printHtmlInIsolatedIframe(html);
-    return {
-      ok: r.ok,
+  try {
+    if (fmt === 'A4' || fmt === 'A5') {
+      const html = buildTestPrintHtml(storeMeta, fmt);
+      const r = await printHtmlDocumentSafely(html, fmt, `TestSlip-${fmt}`);
+      return {
+        ok: r.ok,
+        format: fmt,
+        channel: 'HTML_IFRAME',
+        message: r.ok ? `Printed ${fmt} alignment test slip.` : `Test print failed: ${r.error}`,
+        error: r.error,
+      };
+    }
+
+    return await dispatchThermalWithBridge(sampleVoucher, cfg, storeMeta, {
       format: fmt,
-      channel: 'HTML_IFRAME',
-      message: r.ok ? `Printed ${fmt} alignment test slip.` : `Test print failed: ${r.error}`,
-      error: r.error,
+      isTestSlip: true,
+    });
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      format: fmt,
+      channel: fmt === 'A4' || fmt === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
+      message: `Test print failed: ${errMsg}`,
+      error: errMsg,
+      fallbackSuggested: true,
     };
   }
-
-  return dispatchThermalWithBridge(sampleVoucher, cfg, storeMeta, {
-    format: fmt,
-    isTestSlip: true,
-  });
 }
 
 export { formatThermalPlainText };

@@ -1,5 +1,6 @@
 // Supabase Edge Function: admin-manage-staff
-// Company Admin / Owner Only: Seat-cap safe employee creation, permission updates, and status toggling.
+// Company Admin / Owner Only: Seat-cap safe STAFF_SIMPLE provisioning (Username + PIN/Basic Password),
+// PIN resets, permission updates, and status toggling.
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.6';
@@ -28,14 +29,36 @@ function sanitizePermissions(raw: Record<string, unknown> | undefined | null): R
   return out;
 }
 
-function validateStrongPassword(password: string): string | null {
-  if (!password || password.length < 10) {
-    return 'Password must be at least 10 characters long.';
+// Mirrored cleanly from src/lib/staff-auth.ts for STAFF_SIMPLE accounts only
+function normalizeUsername(raw: string): string {
+  const cleaned = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!/^[a-z0-9._-]{3,32}$/.test(cleaned)) {
+    throw new Error('Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.');
   }
-  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
-    return 'Password must include uppercase, lowercase, number, and special character.';
+  return cleaned;
+}
+
+function validateStaffPinOrPassword(raw: string): { valid: boolean; reason?: string; trimmed: string } {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length < 4) {
+    return {
+      valid: false,
+      reason: 'PIN or Password must be at least 4 characters long.',
+      trimmed,
+    };
   }
-  return null;
+  if (trimmed.length > 64) {
+    return {
+      valid: false,
+      reason: 'PIN or Password cannot exceed 64 characters.',
+      trimmed,
+    };
+  }
+  return { valid: true, trimmed };
+}
+
+function toSupabaseStaffPassword(raw: string): string {
+  return `MasStaff1!#${String(raw ?? '').trim()}`;
 }
 
 function jsonResponse(body: Record<string, unknown>, status = 200): Response {
@@ -78,14 +101,14 @@ serve(async (req: Request) => {
     const caller = callerRes.user;
 
     const body = await req.json();
-    const storeId = String(body.store_id ?? '').trim();
-    const action = String(body.action ?? 'INVITE').toUpperCase();
+    const storeId = String(body.storeId ?? body.store_id ?? '').trim();
+    const action = String(body.action ?? 'CREATE').trim().toUpperCase();
 
     if (!storeId) {
-      return jsonResponse({ error: 'store_id is required.' }, 400);
+      return jsonResponse({ error: 'storeId is required.' }, 400);
     }
 
-    // Verify caller is an ACTIVE OWNER or COMPANY_ADMIN of store_id
+    // Verify caller is an ACTIVE OWNER or COMPANY_ADMIN of storeId
     const { data: callerMembership, error: memErr } = await supabaseAdmin
       .from('user_stores')
       .select('id, role, is_active, member_status')
@@ -104,28 +127,58 @@ serve(async (req: Request) => {
     }
 
     // =========================================================================
-    // ACTION 1: INVITE EMPLOYEE (WITH ATOMIC SEAT-CAP CHECK & ROLE PRESET)
+    // ACTION 1: CREATE / INVITE STAFF (Username + 4+ char PIN/Password)
     // =========================================================================
-    if (action === 'INVITE') {
-      const email = String(body.email ?? '').trim().toLowerCase();
-      const fullName = String(body.full_name ?? body.name ?? '').trim();
-      const password = String(body.password ?? '');
+    if (action === 'CREATE' || action === 'INVITE') {
+      const fullName = String(body.fullName ?? body.full_name ?? body.name ?? '').trim();
+      const rawUsername = String(body.username ?? '').trim();
+      const rawSecret = String(body.pinOrPassword ?? body.pin_or_password ?? body.password ?? '');
+      const rawEmail = String(body.email ?? '').trim().toLowerCase();
       const phone = String(body.phone ?? '').trim() || null;
-      const requestedRole = String(body.role ?? 'EMPLOYEE').trim().toUpperCase();
+      const requestedRole = String(body.role ?? body.membership_role ?? 'EMPLOYEE').trim().toUpperCase();
       const assignedRole = ['COMPANY_ADMIN', 'ACCOUNTANT', 'CASHIER', 'EMPLOYEE', 'MANAGER'].includes(requestedRole)
         ? requestedRole
         : 'EMPLOYEE';
-      const permissionsJson = sanitizePermissions(body.permissions_json);
+      const permissionsJson = sanitizePermissions(
+        (body.permissionsJson ?? body.permissions_json) as Record<string, unknown> | null | undefined
+      );
 
-      if (!email || !email.includes('@')) {
-        return jsonResponse({ error: 'Valid employee email is required.' }, 400);
-      }
       if (!fullName) {
-        return jsonResponse({ error: 'Employee full name is required.' }, 400);
+        return jsonResponse({ error: 'Staff full name is required.' }, 400);
       }
-      const pwErr = validateStrongPassword(password);
-      if (pwErr) {
-        return jsonResponse({ error: pwErr }, 400);
+
+      let username: string;
+      try {
+        username = normalizeUsername(rawUsername);
+      } catch (uErr) {
+        return jsonResponse({ error: (uErr as Error).message }, 400);
+      }
+
+      const secretCheck = validateStaffPinOrPassword(rawSecret);
+      if (!secretCheck.valid) {
+        return jsonResponse({ error: secretCheck.reason || 'Invalid PIN or password.' }, 400);
+      }
+
+      if (rawEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+        return jsonResponse(
+          { error: 'Enter a valid email address or leave Email blank for Username-only login.' },
+          400
+        );
+      }
+
+      // Check case-insensitive username uniqueness in public.profiles (escape ILIKE wildcards)
+      const escapedUsername = username.replace(/[\\%_]/g, '\\$&');
+      const { data: existingUsernameRow } = await supabaseAdmin
+        .from('profiles')
+        .select('id')
+        .ilike('username', escapedUsername)
+        .maybeSingle();
+
+      if (existingUsernameRow) {
+        return jsonResponse(
+          { error: `Username '${username}' is already taken. Try adding a number or shop code.` },
+          409
+        );
       }
 
       // Check atomic seat availability & store lifecycle state
@@ -138,51 +191,69 @@ serve(async (req: Request) => {
         return jsonResponse({ error: msg }, status);
       }
 
-      // Create or attach employee auth user
-      let employeeUserId: string | null = null;
+      const email = rawEmail || `${username}@users.mas.local`;
+
+      // Create dedicated Auth user for this STAFF_SIMPLE login
       const { data: createdUserRes, error: createUserErr } = await supabaseAdmin.auth.admin.createUser({
         email,
-        password: password || crypto.randomUUID(),
+        password: toSupabaseStaffPassword(secretCheck.trimmed),
         email_confirm: true,
-        user_metadata: { full_name: fullName, onboarding_completed: true },
+        user_metadata: {
+          full_name: fullName,
+          username,
+          auth_mode: 'STAFF_SIMPLE',
+          onboarding_completed: true,
+        },
       });
 
-      if (createdUserRes?.user) {
-        employeeUserId = createdUserRes.user.id;
-      } else if (createUserErr) {
-        const msg = String(createUserErr.message || '').toLowerCase();
-        if (msg.includes('already') || msg.includes('exists') || msg.includes('registered')) {
-          const { data: listRes } = await supabaseAdmin.auth.admin.listUsers({ page: 1, perPage: 1000 });
-          const match = (listRes?.users || []).find((u) => (u.email || '').toLowerCase() === email);
-          if (!match) {
-            return jsonResponse({ error: `Account for ${email} exists but could not be resolved.` }, 409);
-          }
-          employeeUserId = match.id;
-        } else {
-          return jsonResponse({ error: `Failed to create employee login: ${createUserErr.message}` }, 400);
+      if (createUserErr || !createdUserRes?.user) {
+        const errMsg = String(createUserErr?.message || 'Failed to create staff login.');
+        const isConflict = /already|exists|registered/i.test(errMsg);
+        return jsonResponse(
+          {
+            error: isConflict
+              ? `An account with email '${email}' already exists. Leave Email blank for Username-only login or use a different email.`
+              : errMsg,
+          },
+          isConflict ? 409 : 400
+        );
+      }
+
+      const employeeUserId = createdUserRes.user.id;
+      const rollbackUser = async () => {
+        try {
+          await supabaseAdmin.auth.admin.deleteUser(employeeUserId);
+        } catch {
+          // Best-effort cleanup on failed downstream writes
         }
-      }
+      };
 
-      if (!employeeUserId) {
-        return jsonResponse({ error: 'Could not resolve employee user ID.' }, 500);
-      }
-
-      // Prevent duplicate membership in same store
-      const { data: existingMember } = await supabaseAdmin
-        .from('user_stores')
-        .select('id, member_status')
-        .eq('store_id', storeId)
-        .eq('user_id', employeeUserId)
-        .maybeSingle();
-
-      if (existingMember) {
-        return jsonResponse({ error: 'This user is already a member of this store.' }, 409);
-      }
-
-      await supabaseAdmin.from('profiles').upsert(
-        { id: employeeUserId, email, full_name: fullName, phone, onboarding_completed: true },
+      const { error: profErr } = await supabaseAdmin.from('profiles').upsert(
+        {
+          id: employeeUserId,
+          email,
+          full_name: fullName,
+          phone,
+          username,
+          auth_mode: 'STAFF_SIMPLE',
+          onboarding_completed: true,
+        },
         { onConflict: 'id' }
       );
+
+      if (profErr) {
+        await rollbackUser();
+        const isDupUsername =
+          profErr.code === '23505' || /idx_profiles_username_lower/i.test(profErr.message || '');
+        return jsonResponse(
+          {
+            error: isDupUsername
+              ? `Username '${username}' is already taken. Try adding a number or shop code.`
+              : profErr.message || 'Failed to create staff profile.',
+          },
+          isDupUsername ? 409 : 400
+        );
+      }
 
       const { data: insertedMembership, error: insErr } = await supabaseAdmin
         .from('user_stores')
@@ -199,22 +270,33 @@ serve(async (req: Request) => {
         .single();
 
       if (insErr) {
+        await rollbackUser();
         const msg = insErr.message || 'Seat cap or DB constraint rejected invitation.';
         return jsonResponse({ error: msg }, msg.includes('SEAT_CAP_REACHED') ? 409 : 400);
       }
 
-      // Sync optional POS staff_members record for cashier switcher
-      const usernameBase = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16) || 'staff';
-      await supabaseAdmin.from('staff_members').insert({
-        store_id: storeId,
-        user_id: employeeUserId,
-        name: fullName,
-        username: `${usernameBase}_${Math.floor(100 + Math.random() * 900)}`,
-        email,
-        phone,
-        role: String(body.staff_role ?? (assignedRole === 'COMPANY_ADMIN' ? 'OWNER' : assignedRole === 'ACCOUNTANT' ? 'ACCOUNTANT' : 'COUNTER_STAFF')),
-        is_active: true,
-      });
+      // Best-effort sync to legacy staff_members table for POS cashier switcher
+      try {
+        await supabaseAdmin.from('staff_members').insert({
+          store_id: storeId,
+          user_id: employeeUserId,
+          name: fullName,
+          username,
+          email,
+          phone,
+          role: String(
+            body.staff_role ??
+              (assignedRole === 'COMPANY_ADMIN'
+                ? 'OWNER'
+                : assignedRole === 'ACCOUNTANT'
+                  ? 'ACCOUNTANT'
+                  : 'COUNTER_STAFF')
+          ),
+          is_active: true,
+        });
+      } catch {
+        // Non-fatal: canonical staff record lives in profiles + user_stores
+      }
 
       await supabaseAdmin.from('audit_logs').insert({
         store_id: storeId,
@@ -222,28 +304,132 @@ serve(async (req: Request) => {
         user_role: callerMembership.role,
         entity_name: 'user_stores',
         entity_id: insertedMembership.id,
-        action: 'MEMBER_INVITED',
+        action: 'STAFF_CREATED',
         new_state: {
           actor_user_id: caller.id,
           member_user_id: employeeUserId,
+          username,
           email,
           full_name: fullName,
+          auth_mode: 'STAFF_SIMPLE',
           role: assignedRole,
           permissions_json: permissionsJson,
         },
       });
 
-      return jsonResponse({ success: true, membership: insertedMembership }, 200);
+      return jsonResponse(
+        {
+          success: true,
+          membership: insertedMembership,
+          profile: {
+            id: employeeUserId,
+            username,
+            full_name: fullName,
+            email,
+            auth_mode: 'STAFF_SIMPLE',
+          },
+        },
+        200
+      );
     }
 
     // =========================================================================
-    // ACTION 2: UPDATE_PERMISSIONS (OR ROLE PRESET ASSIGNMENT)
+    // ACTION 2: RESET STAFF PIN / BASIC PASSWORD (Admin Reset)
+    // =========================================================================
+    if (action === 'RESET_PASSWORD') {
+      const targetUserId = String(body.targetUserId ?? body.target_user_id ?? '').trim();
+      const newSecret = String(body.newPinOrPassword ?? body.new_pin_or_password ?? body.password ?? '');
+
+      if (!targetUserId) {
+        return jsonResponse({ error: 'targetUserId is required.' }, 400);
+      }
+
+      const secretCheck = validateStaffPinOrPassword(newSecret);
+      if (!secretCheck.valid) {
+        return jsonResponse({ error: secretCheck.reason || 'Invalid PIN or password.' }, 400);
+      }
+
+      const { data: targetMembership, error: targetErr } = await supabaseAdmin
+        .from('user_stores')
+        .select('id, user_id, store_id, role, member_status')
+        .eq('store_id', storeId)
+        .eq('user_id', targetUserId)
+        .maybeSingle();
+
+      if (targetErr || !targetMembership) {
+        return jsonResponse({ error: 'Target staff member does not belong to this store.' }, 404);
+      }
+
+      if (targetMembership.role === 'OWNER') {
+        return jsonResponse({ error: 'Primary Store Owner credentials cannot be reset from team management.' }, 403);
+      }
+
+      const { data: targetAuthRes, error: targetAuthErr } = await supabaseAdmin.auth.admin.getUserById(targetUserId);
+      if (targetAuthErr || !targetAuthRes?.user) {
+        return jsonResponse({ error: 'Target authentication user not found.' }, 404);
+      }
+
+      if (targetAuthRes.user.app_metadata?.is_super_admin === true) {
+        return jsonResponse({ error: 'Forbidden: Super Admin accounts cannot be modified here.' }, 403);
+      }
+
+      const { data: targetProfile } = await supabaseAdmin
+        .from('profiles')
+        .select('id, username, auth_mode')
+        .eq('id', targetUserId)
+        .maybeSingle();
+
+      const isSimpleOrNonAdminStaff =
+        targetProfile?.auth_mode === 'STAFF_SIMPLE' ||
+        ['EMPLOYEE', 'CASHIER', 'ACCOUNTANT', 'MANAGER'].includes(String(targetMembership.role || '').toUpperCase());
+
+      if (!isSimpleOrNonAdminStaff) {
+        return jsonResponse(
+          { error: 'Standard Company Admin passwords must be changed from their own Profile settings.' },
+          403
+        );
+      }
+
+      const { error: updPwErr } = await supabaseAdmin.auth.admin.updateUserById(targetUserId, {
+        password: toSupabaseStaffPassword(secretCheck.trimmed),
+      });
+      if (updPwErr) {
+        return jsonResponse({ error: updPwErr.message || 'Failed to update staff PIN / password.' }, 400);
+      }
+
+      if (targetProfile?.auth_mode !== 'STAFF_SIMPLE') {
+        await supabaseAdmin
+          .from('profiles')
+          .update({ auth_mode: 'STAFF_SIMPLE', updated_at: new Date().toISOString() })
+          .eq('id', targetUserId);
+      }
+
+      await supabaseAdmin.from('audit_logs').insert({
+        store_id: storeId,
+        user_id: caller.id,
+        user_role: callerMembership.role,
+        entity_name: 'profiles',
+        entity_id: targetUserId,
+        action: 'STAFF_PIN_RESET',
+        new_state: {
+          actor_user_id: caller.id,
+          target_user_id: targetUserId,
+          username: targetProfile?.username || null,
+          target_role: targetMembership.role,
+        },
+      });
+
+      return jsonResponse({ success: true, target_user_id: targetUserId }, 200);
+    }
+
+    // =========================================================================
+    // ACTION 3: UPDATE_PERMISSIONS (OR ROLE PRESET ASSIGNMENT)
     // =========================================================================
     if (action === 'UPDATE_PERMISSIONS' || action === 'UPDATE_ROLE') {
-      const targetUserId = String(body.target_user_id ?? '').trim();
-      const targetMembershipId = String(body.membership_id ?? '').trim();
+      const targetUserId = String(body.targetUserId ?? body.target_user_id ?? '').trim();
+      const targetMembershipId = String(body.membershipId ?? body.membership_id ?? '').trim();
       if (!targetUserId && !targetMembershipId) {
-        return jsonResponse({ error: 'target_user_id or membership_id is required.' }, 400);
+        return jsonResponse({ error: 'targetUserId or membership_id is required.' }, 400);
       }
 
       let q = supabaseAdmin.from('user_stores').select('*').eq('store_id', storeId);
@@ -254,7 +440,9 @@ serve(async (req: Request) => {
         return jsonResponse({ error: 'Target store member not found.' }, 404);
       }
 
-      const nextPermissions = sanitizePermissions(body.permissions_json);
+      const nextPermissions = sanitizePermissions(
+        (body.permissionsJson ?? body.permissions_json) as Record<string, unknown> | null | undefined
+      );
       const reqRole = body.role ? String(body.role).trim().toUpperCase() : null;
       let nextRole = targetRow.role;
       if (reqRole && ['COMPANY_ADMIN', 'ACCOUNTANT', 'CASHIER', 'EMPLOYEE', 'MANAGER'].includes(reqRole)) {
@@ -311,11 +499,11 @@ serve(async (req: Request) => {
     }
 
     // =========================================================================
-    // ACTION 3: TOGGLE_STATUS (ACTIVE <-> SUSPENDED WITH SEAT-CAP CHECK ON REACTIVATE)
+    // ACTION 4: TOGGLE_STATUS (ACTIVE <-> SUSPENDED WITH SEAT-CAP CHECK ON REACTIVATE)
     // =========================================================================
     if (action === 'TOGGLE_STATUS') {
-      const targetUserId = String(body.target_user_id ?? '').trim();
-      const targetMembershipId = String(body.membership_id ?? '').trim();
+      const targetUserId = String(body.targetUserId ?? body.target_user_id ?? '').trim();
+      const targetMembershipId = String(body.membershipId ?? body.membership_id ?? '').trim();
       const nextStatus = String(body.member_status ?? '').toUpperCase();
 
       if (!['ACTIVE', 'SUSPENDED'].includes(nextStatus)) {
@@ -364,7 +552,6 @@ serve(async (req: Request) => {
         return jsonResponse({ error: msg }, msg.includes('SEAT_CAP_REACHED') ? 409 : 400);
       }
 
-      // Sync linked staff_members record if any
       await supabaseAdmin
         .from('staff_members')
         .update({ is_active: nextStatus === 'ACTIVE', updated_at: new Date().toISOString() })
@@ -391,13 +578,13 @@ serve(async (req: Request) => {
     }
 
     // =========================================================================
-    // ACTION 4: REMOVE_ACCESS (Removes store membership without deleting auth.users)
+    // ACTION 5: REMOVE_ACCESS (Removes store membership without deleting auth.users)
     // =========================================================================
     if (action === 'REMOVE_ACCESS') {
-      const targetUserId = String(body.target_user_id ?? '').trim();
-      const targetMembershipId = String(body.membership_id ?? '').trim();
+      const targetUserId = String(body.targetUserId ?? body.target_user_id ?? '').trim();
+      const targetMembershipId = String(body.membershipId ?? body.membership_id ?? '').trim();
       if (!targetUserId && !targetMembershipId) {
-        return jsonResponse({ error: 'target_user_id or membership_id is required.' }, 400);
+        return jsonResponse({ error: 'targetUserId or membership_id is required.' }, 400);
       }
 
       let q = supabaseAdmin.from('user_stores').select('*').eq('store_id', storeId);

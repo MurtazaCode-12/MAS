@@ -129,8 +129,8 @@ function LoginForm() {
       return;
     }
 
-    if (!identifier.trim() || !password) {
-      setErrorMessage('Please enter your Email / Username and Password.');
+    if (!identifier.trim() || password.trim().length < 4) {
+      setErrorMessage('Please enter your Username or Email and a 4+ character PIN / Password.');
       return;
     }
 
@@ -253,10 +253,10 @@ function LoginForm() {
             </div>
           ) : !isMfaStep ? (
             <>
-              {/* User ID / Email */}
+              {/* Username or Email */}
               <div className="space-y-1">
                 <label className="block text-xs font-semibold text-slate-300">
-                  User ID / Email Address
+                  Username or Email
                 </label>
                 <div className="relative">
                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
@@ -266,7 +266,10 @@ function LoginForm() {
                     type="text"
                     value={identifier}
                     onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="admin@mcodes.tech or username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="username"
+                    placeholder="e.g. rahul or owner@company.com"
                     disabled={isSubmitting}
                     required
                     autoFocus
@@ -275,10 +278,10 @@ function LoginForm() {
                 </div>
               </div>
 
-              {/* Password */}
+              {/* Password or PIN */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
-                  <label className="block text-xs font-semibold text-slate-300">Password</label>
+                  <label className="block text-xs font-semibold text-slate-300">Password or PIN</label>
                   <button
                     type="button"
                     onClick={() => {
@@ -298,7 +301,9 @@ function LoginForm() {
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••••••"
+                    minLength={4}
+                    autoComplete="current-password"
+                    placeholder="Password or 4-digit PIN"
                     disabled={isSubmitting}
                     required
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-9 pr-10 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent transition-all font-mono"

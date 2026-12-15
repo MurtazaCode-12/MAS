@@ -37,8 +37,6 @@ import {
   TrendingUp,
   Zap,
   CornerDownLeft,
-  ArrowDown,
-  ArrowUp,
   SlidersHorizontal,
   FileText,
   UploadCloud,
@@ -59,11 +57,13 @@ import {
 } from 'lucide-react';
 import { 
   CachedProduct, 
+  CachedProductCategory,
   CachedProductVariant,
   getCachedProducts, 
   cacheProducts, 
   deleteProductAtomic,
   deleteProductsBulkAtomic,
+  syncMasterDataFromSupabase,
   generateUUID,
   isValidUUID,
   generateNextItemCode,
@@ -74,6 +74,7 @@ import {
 } from '@/lib/offline-store';
 import { MOCK_WAREHOUSES } from '@/lib/mock-data';
 import { formatINR, toRupees, toPaise, computePercentagePaise, paiseToDecimalString } from '@/lib/money';
+import { calculateMrpSalePricePaise, clampMrpDiscountPercent } from '@/lib/mrp-pricing';
 import {
   parseDocumentText,
   parseSpreadsheetBuffer,
@@ -113,8 +114,6 @@ export interface ExtractedItem {
   validationError?: string;
 }
 
-const CATEGORIES = ['All', 'Lighting', 'Switches & Sockets', 'Wires & Cables', 'Distribution & MCB', 'General Hardware'];
-
 const SELLING_UNITS = ITEM_UOM_OPTIONS.map((code) => ({
   code,
   name: code,
@@ -122,7 +121,7 @@ const SELLING_UNITS = ITEM_UOM_OPTIONS.map((code) => ({
 
 function StockPageContent() {
   const queryClient = useQueryClient();
-  const { products, setProductsState: setProducts } = useMasterData();
+  const { products, categories, setProductsState: setProducts } = useMasterData();
   const { isStockTrackingEnabled, activeStore, isReadOnlyLicense } = useTenantConfig();
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
@@ -132,6 +131,16 @@ function StockPageContent() {
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [flashNotice, setFlashNotice] = useState<string | null>(null);
   const tableContainerRef = useRef<HTMLDivElement>(null);
+
+  // Category Master & Bulk MRP Discount State
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
+  const [catNameInput, setCatNameInput] = useState('');
+  const [catDescInput, setCatDescInput] = useState('');
+  const [catDiscountInput, setCatDiscountInput] = useState('0');
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
+  const [catError, setCatError] = useState<string | null>(null);
+  const [catResultBanner, setCatResultBanner] = useState<string | null>(null);
 
   // RBAC & Manager Approval Gateway
   const { hasPermission, hasModularPermission } = useStaffRole();
@@ -144,20 +153,7 @@ function StockPageContent() {
   } | null>(null);
 
   // =========================================================================
-  // 1. FAST KEYBOARD INLINE ITEM ADDER (Top Row of Table - Chained Enter Flow)
-  // =========================================================================
-  const [fastName, setFastName] = useState('');
-  const [fastPrice, setFastPrice] = useState('');
-  const [fastQty, setFastQty] = useState('100');
-  const [fastUnit, setFastUnit] = useState('PCS');
-
-  const refFastName = useRef<HTMLInputElement>(null);
-  const refFastPrice = useRef<HTMLInputElement>(null);
-  const refFastQty = useRef<HTMLInputElement>(null);
-  const refFastUnit = useRef<HTMLSelectElement>(null);
-
-  // =========================================================================
-  // 2. EXCEL-LIKE SPREADSHEET GRID EDITING & BULK PRICE EDIT MODE
+  // EXCEL-LIKE SPREADSHEET GRID EDITING & BULK PRICE EDIT MODE
   // =========================================================================
   const [editingCell, setEditingCell] = useState<{ rowIdx: number; field: 'qty' | 'price' } | null>(null);
   const [editValue, setEditValue] = useState<string>('');
@@ -230,18 +226,6 @@ function StockPageContent() {
   const [showLogsDrawer, setShowLogsDrawer] = useState(false);
 
   // Hotkeys
-  useHotkeys('f2', (e) => {
-    e.preventDefault();
-    refFastName.current?.focus();
-    refFastName.current?.select();
-  });
-
-  useHotkeys('insert', (e) => {
-    e.preventDefault();
-    refFastName.current?.focus();
-    refFastName.current?.select();
-  });
-
   useHotkeys('alt+a', (e) => {
     e.preventDefault();
     setShowAddModal(true);
@@ -252,8 +236,201 @@ function StockPageContent() {
     setBulkPriceMode((prev) => !prev);
   });
 
+  const categoryOptions = useMemo(() => {
+    const names = new Set<string>();
+    categories.forEach((c) => {
+      if (c.name) names.add(c.name);
+    });
+    products.forEach((p) => {
+      if (p.category_name && p.category_name.trim()) {
+        names.add(p.category_name.trim());
+      }
+    });
+    return Array.from(names).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  }, [categories, products]);
+
+  const handleOpenNewCategory = () => {
+    setEditingCategoryId(null);
+    setCatNameInput('');
+    setCatDescInput('');
+    setCatDiscountInput('0');
+    setCatError(null);
+    setCatResultBanner(null);
+    setShowCategoryModal(true);
+  };
+
+  const handleSelectEditCategory = (cat: CachedProductCategory) => {
+    setEditingCategoryId(cat.id);
+    setCatNameInput(cat.name || '');
+    setCatDescInput(cat.description || '');
+    setCatDiscountInput(String(clampMrpDiscountPercent(cat.default_mrp_discount_percent ?? 0)));
+    setCatError(null);
+    setCatResultBanner(null);
+  };
+
+  const handleSaveCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isReadOnlyLicense) {
+      setCatError('Read-Only Support / Restricted Mode: Category updates are disabled.');
+      return;
+    }
+    const cleanName = catNameInput.trim();
+    if (!cleanName) {
+      setCatError('Category Name is required.');
+      return;
+    }
+    const rawDisc = sanitizeNumber(catDiscountInput || '0', 0);
+    if (rawDisc < 0 || rawDisc > 100) {
+      setCatError('Discount on MRP (%) must be between 0 and 100.');
+      return;
+    }
+    const clampedDisc = clampMrpDiscountPercent(rawDisc);
+    const storeId = activeStore?.id;
+    if (!storeId) {
+      setCatError('Active store context missing.');
+      return;
+    }
+
+    setIsSavingCategory(true);
+    setCatError(null);
+    setCatResultBanner(null);
+
+    try {
+      let updatedProductsCount = 0;
+      let updatedVariantsCount = 0;
+
+      if (isSupabaseConfigured() && supabase) {
+        const { data, error } = await supabase.rpc('update_category_discount_and_reprice_atomic', {
+          p_store_id: storeId,
+          p_category_id: editingCategoryId || null,
+          p_name: cleanName,
+          p_description: catDescInput.trim() || null,
+          p_default_mrp_discount_percent: clampedDisc,
+        });
+        if (error) {
+          throw error;
+        }
+        const rpcRes = (data || {}) as {
+          category_id?: string;
+          updated_products?: number;
+          updated_variants?: number;
+          name?: string;
+          default_mrp_discount_percent?: number;
+        };
+        updatedProductsCount = Number(rpcRes.updated_products || 0);
+        updatedVariantsCount = Number(rpcRes.updated_variants || 0);
+
+        await syncMasterDataFromSupabase(storeId, { scopes: ['products'] });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['categories', storeId] }),
+          queryClient.invalidateQueries({ queryKey: ['products', storeId] }),
+          syncAccountingState(queryClient, storeId, { scope: 'CATEGORY_DISCOUNT_REPRICE' }),
+        ]);
+      } else {
+        // Offline / non-Supabase mock fallback using exact Decimal.js calculation
+        const targetId = editingCategoryId || generateUUID();
+        const existingCat = categories.find((c) => c.id === targetId);
+        const oldNameLower = (existingCat?.name || cleanName).trim().toLowerCase();
+        const newNameLower = cleanName.toLowerCase();
+
+        const nextCats = existingCat
+          ? categories.map((c) =>
+              c.id === targetId
+                ? {
+                    ...c,
+                    name: cleanName,
+                    description: catDescInput.trim() || undefined,
+                    default_mrp_discount_percent: clampedDisc,
+                  }
+                : c
+            )
+          : [
+              ...categories,
+              {
+                id: targetId,
+                store_id: storeId,
+                code: `CAT-${cleanName.toUpperCase().slice(0, 12)}`,
+                name: cleanName,
+                description: catDescInput.trim() || undefined,
+                default_mrp_discount_percent: clampedDisc,
+                is_active: true,
+              },
+            ];
+        queryClient.setQueryData(['categories', storeId], nextCats);
+
+        const nextProducts = products.map((p) => {
+          const matches =
+            p.category_id === targetId ||
+            (p.category_name || '').trim().toLowerCase() === oldNameLower ||
+            (p.category_name || '').trim().toLowerCase() === newNameLower;
+          if (!matches) return p;
+
+          let prodTouched = false;
+          const nextVariants = (p.variants || []).map((v) => {
+            if ((v.mrp_paise || 0) > 0) {
+              updatedVariantsCount++;
+              prodTouched = true;
+              const newPaise = calculateMrpSalePricePaise(v.mrp_paise, clampedDisc);
+              return {
+                ...v,
+                mrp_discount_percent: clampedDisc,
+                taxable_rate_paise: newPaise,
+                memo_rate_paise: newPaise,
+              };
+            }
+            return v;
+          });
+
+          let nextProdTax = p.taxable_rate_paise ?? 0;
+          let nextProdMemo = p.memo_rate_paise ?? nextProdTax;
+          let nextProdDisc = p.mrp_discount_percent ?? 0;
+          if ((p.mrp_paise || 0) > 0) {
+            updatedProductsCount++;
+            prodTouched = true;
+            nextProdTax = calculateMrpSalePricePaise(p.mrp_paise, clampedDisc);
+            nextProdMemo = nextProdTax;
+            nextProdDisc = clampedDisc;
+          } else if (prodTouched && nextVariants[0]) {
+            updatedProductsCount++;
+            nextProdTax = nextVariants[0].taxable_rate_paise;
+            nextProdMemo = nextVariants[0].memo_rate_paise;
+            nextProdDisc = clampedDisc;
+          }
+
+          return {
+            ...p,
+            category_id: targetId,
+            category_name: cleanName,
+            mrp_discount_percent: nextProdDisc,
+            taxable_rate_paise: nextProdTax,
+            memo_rate_paise: nextProdMemo,
+            variants: nextVariants,
+          };
+        });
+        await setProducts(nextProducts);
+      }
+
+      const summary = `Updated ${updatedProductsCount} product${updatedProductsCount === 1 ? '' : 's'} and ${updatedVariantsCount} variant${updatedVariantsCount === 1 ? '' : 's'} (${cleanName}: ${clampedDisc}% off MRP).`;
+      setCatResultBanner(summary);
+      setFlashNotice(`✓ ${summary}`);
+      setTimeout(() => setFlashNotice(null), 5000);
+      setEditingCategoryId(null);
+      setCatNameInput('');
+      setCatDescInput('');
+      setCatDiscountInput('0');
+    } catch (err: any) {
+      setCatError(formatUserError(err).message);
+    } finally {
+      setIsSavingCategory(false);
+    }
+  };
+
   const filtered = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
+    const matchedCatObj =
+      selectedCategory !== 'All'
+        ? categories.find((c) => c.name.trim().toLowerCase() === selectedCategory.trim().toLowerCase())
+        : undefined;
     return products.filter((p) => {
       const code = p.item_code || p.sku || '';
       const matchesSearch =
@@ -269,14 +446,18 @@ function StockPageContent() {
               (v.variant_code && v.variant_code.toLowerCase().includes(q)) ||
               (v.hsn_code && v.hsn_code.includes(q))
           ));
-      const matchesCategory = selectedCategory === 'All' ? true : p.category_name === selectedCategory;
+      const matchesCategory =
+        selectedCategory === 'All'
+          ? true
+          : (matchedCatObj && p.category_id === matchedCatObj.id) ||
+            (p.category_name || '').trim().toLowerCase() === selectedCategory.trim().toLowerCase();
       const matchesLowStock = isStockTrackingEnabled && filterLowStock ? p.current_stock_base_qty < 50 : true;
       const allVariants = (p.variants && p.variants.length > 0 ? p.variants : p.sizes) || [];
       const hasOnlyHiddenVariants = allVariants.length > 0 && allVariants.every((v) => v.is_hidden);
       const matchesHiddenFilter = showHiddenTypes ? true : !hasOnlyHiddenVariants;
       return matchesSearch && matchesCategory && matchesLowStock && matchesHiddenFilter;
     });
-  }, [products, deferredSearch, selectedCategory, filterLowStock, showHiddenTypes, isStockTrackingEnabled]);
+  }, [products, categories, deferredSearch, selectedCategory, filterLowStock, showHiddenTypes, isStockTrackingEnabled]);
 
   const hiddenVariantProductCount = useMemo(
     () =>
@@ -303,118 +484,7 @@ function StockPageContent() {
   });
 
   // =========================================================================
-  // 1. FAST KEYBOARD ITEM ADD (Enter Chained)
-  // =========================================================================
-  const handleFastAddItem = async () => {
-    const priceRupees = Math.max(0, sanitizeNumber(fastPrice, 0));
-    const qty = isStockTrackingEnabled ? Math.max(0, sanitizeNumber(fastQty, 0)) : 0;
-    const sellingPricePaise = Math.max(0, sanitizePaise(toPaise(priceRupees)));
-
-    const parsedFast = itemSchema.safeParse({
-      name: fastName,
-      taxable_rate_paise: sellingPricePaise,
-      memo_rate_paise: sellingPricePaise,
-      gst_rate: 18,
-    });
-    if (!parsedFast.success) {
-      setFlashNotice(`⚠ ${formatZodError(parsedFast.error)}`);
-      setTimeout(() => setFlashNotice(null), 3500);
-      refFastName.current?.focus();
-      return;
-    }
-
-    const newProdId = generateUUID();
-    const itemCode = generateNextItemCode(products);
-    const variantCode = generateVariantCode(itemCode, 0);
-
-    const newProd: CachedProduct = {
-      id: newProdId,
-      item_code: itemCode,
-      sku: itemCode,
-      name: fastName.trim(),
-      hsn_code: '8536',
-      gst_rate: 18.0,
-      base_uom_id: getUomIdByCode(fastUnit),
-      base_uom_code: fastUnit,
-      current_stock_base_qty: qty,
-      taxable_rate_paise: sellingPricePaise,
-      memo_rate_paise: sellingPricePaise,
-      variants: [
-        {
-          id: generateUUID(),
-          product_id: newProdId,
-          variant_code: variantCode,
-          variant_type: 'Standard',
-          size: 'Standard',
-          uom: fastUnit,
-          sku: variantCode,
-          hsn_code: '8536',
-          gst_rate: 18.0,
-          purchase_rate_paise: 0,
-          taxable_rate_paise: sellingPricePaise,
-          memo_rate_paise: sellingPricePaise,
-          current_stock_base_qty: qty,
-        },
-      ],
-      tiers: [
-        {
-          uom_id: getUomIdByCode(fastUnit),
-          uom_code: fastUnit,
-          uom_name: SELLING_UNITS.find((u) => u.code === fastUnit)?.name || fastUnit,
-          tier_level: 1,
-          conversion_multiplier: 1,
-          wholesale_price_paise: computePercentagePaise(sellingPricePaise, 90),
-          retail_price_paise: sellingPricePaise,
-          mrp_paise: computePercentagePaise(sellingPricePaise, 115),
-          is_default_sales_uom: true,
-        },
-      ],
-    };
-
-    try {
-      await cacheProducts([newProd], { storeId: activeStore?.id });
-      const updated = [newProd, ...products];
-      await setProducts(updated);
-
-      if (isStockTrackingEnabled && qty > 0) {
-        setAdjustmentLogs((prev) => [
-          {
-            id: `ADJ-${Math.floor(1000 + Math.random() * 9000)}`,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            sku: newProd.item_code || newProd.sku,
-            productName: newProd.name,
-            oldQty: 0,
-            newQty: qty,
-            delta: qty,
-            uom: newProd.base_uom_code,
-            reason: 'Fast Keyboard Entry',
-          },
-          ...prev,
-        ]);
-      }
-
-      setFlashNotice(
-        isStockTrackingEnabled
-          ? `✓ Added ${itemCode} "${newProd.name}" (₹${priceRupees} | ${qty} ${fastUnit})`
-          : `✓ Added ${itemCode} "${newProd.name}" (₹${priceRupees})`
-      );
-      setTimeout(() => setFlashNotice(null), 3000);
-
-      setFastName('');
-      setFastPrice('');
-      setFastQty('100');
-      setTimeout(() => {
-        refFastName.current?.focus();
-        refFastName.current?.select();
-      }, 30);
-    } catch (err: any) {
-      setFlashNotice(`⚠ Failed to save item "${newProd.name}": ${formatUserError(err).message}`);
-      setTimeout(() => setFlashNotice(null), 6000);
-    }
-  };
-
-  // =========================================================================
-  // 2. EXCEL SPREADSHEET CELL EDITING
+  // EXCEL SPREADSHEET CELL EDITING
   // =========================================================================
   const handleStartCellEdit = (rowIdx: number, field: 'qty' | 'price') => {
     const prod = filtered[rowIdx];
@@ -1249,8 +1319,17 @@ function StockPageContent() {
       0,
       sanitizePaise(savedProd.memo_rate_paise ?? primaryVariant?.memo_rate_paise ?? safeTaxPaise)
     );
+    const safeMrpPaise = Math.max(
+      0,
+      sanitizePaise(savedProd.mrp_paise ?? primaryVariant?.mrp_paise)
+    );
+    const safeMrpDisc = clampMrpDiscountPercent(
+      savedProd.mrp_discount_percent ?? primaryVariant?.mrp_discount_percent ?? 0
+    );
     const canonicalProd: CachedProduct = {
       ...savedProd,
+      mrp_paise: safeMrpPaise,
+      mrp_discount_percent: safeMrpDisc,
       taxable_rate_paise: safeTaxPaise,
       memo_rate_paise: safeMemoPaise,
       purchase_rate_paise: Math.max(
@@ -1393,6 +1472,15 @@ function StockPageContent() {
           </button>
 
           <button
+            onClick={handleOpenNewCategory}
+            className="min-h-[44px] lg:h-10 flex items-center space-x-1.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] px-3 rounded-[6px] font-semibold text-xs transition-colors cursor-pointer"
+            title="Manage Categories & Default Discount on MRP (%)"
+          >
+            <Tag className="w-4 h-4 text-[#2563EB]" />
+            <span>Categories ({categories.length})</span>
+          </button>
+
+          <button
             onClick={() => universalFileInputRef.current?.click()}
             className="min-h-[44px] lg:h-10 flex items-center space-x-1.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] px-3 rounded-[6px] font-semibold text-xs transition-colors cursor-pointer"
             title="Upload Excel (.xlsx/.xls), CSV, or PDF only"
@@ -1512,133 +1600,6 @@ function StockPageContent() {
         </div>
       )}
 
-      {/* ========================================================================= */}
-      {/* ⚡ FAST KEYBOARD ITEM ENTRY BAR (PRESS F2 OR INSERT TO JUMP HERE) */}
-      {/* ========================================================================= */}
-      <div className="bg-[#F8FAFC] text-[#0F172A] rounded-[6px] p-3 mb-3 border border-[#E2E8F0]">
-        <div className="flex flex-wrap justify-between items-center gap-2 mb-2">
-          <div className="flex items-center space-x-2">
-            <Zap className="w-4 h-4 text-[#2563EB]" />
-            <span className="font-semibold text-xs tracking-wide text-[#0F172A]">
-              Fast Keyboard Item Entry
-            </span>
-            <span className="bg-white text-[#475569] border border-[#E2E8F0] text-[10px] px-1.5 py-0.5 rounded font-mono">
-              F2 / Insert to focus
-            </span>
-          </div>
-          <div className="flex items-center space-x-3 text-[11px] text-[#475569]">
-            <span className="hidden sm:inline">
-              Flow: <strong>Name &rarr; Enter &rarr; Price &rarr; Enter &rarr; {isStockTrackingEnabled ? 'Qty → Enter → ' : ''}Unit &rarr; Enter</strong>
-            </span>
-            <button
-              onClick={() => {
-                handleProcessPdfFile(new File([''], 'Havells_Commercial_PriceList_2026.pdf'));
-              }}
-              className="text-[#2563EB] hover:underline font-semibold cursor-pointer"
-            >
-              Sample PDF Import
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-12 gap-2 items-center">
-          <div className="col-span-12 sm:col-span-5">
-            <input
-              ref={refFastName}
-              type="text"
-              value={fastName}
-              onChange={(e) => setFastName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  if (fastName.trim()) {
-                    refFastPrice.current?.focus();
-                    refFastPrice.current?.select();
-                  }
-                }
-              }}
-              placeholder="1. Type Item Name... (Enter to Price)"
-              className="w-full h-[44px] lg:h-10 px-3 bg-white text-[#0F172A] rounded-[6px] font-medium text-[16px] border border-[#E2E8F0] mas-focus-ring placeholder:text-[#94A3B8]"
-            />
-          </div>
-
-          <div className="col-span-6 sm:col-span-2">
-            <input
-              ref={refFastPrice}
-              type="number"
-              step="any"
-              value={fastPrice}
-              onChange={(e) => setFastPrice(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  if (isStockTrackingEnabled && refFastQty.current) {
-                    refFastQty.current.focus();
-                    refFastQty.current.select();
-                  } else {
-                    refFastUnit.current?.focus();
-                  }
-                }
-              }}
-              placeholder="2. Price ₹"
-              className="w-full h-[44px] lg:h-10 px-3 bg-white text-[#0F172A] rounded-[6px] font-mono font-semibold text-[16px] text-right border border-[#E2E8F0] mas-focus-ring placeholder:text-[#94A3B8]"
-            />
-          </div>
-
-          {isStockTrackingEnabled && (
-            <div className="col-span-6 sm:col-span-2">
-              <input
-                ref={refFastQty}
-                type="number"
-                step="any"
-                value={fastQty}
-                onChange={(e) => setFastQty(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    refFastUnit.current?.focus();
-                  }
-                }}
-                placeholder="3. Qty"
-                className="w-full h-[44px] lg:h-10 px-3 bg-white text-[#0F172A] rounded-[6px] font-mono font-semibold text-[16px] text-right border border-[#E2E8F0] mas-focus-ring placeholder:text-[#94A3B8]"
-              />
-            </div>
-          )}
-
-          <div className={isStockTrackingEnabled ? 'col-span-8 sm:col-span-2' : 'col-span-8 sm:col-span-4'}>
-            <select
-              ref={refFastUnit}
-              value={fastUnit}
-              onChange={(e) => setFastUnit(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  handleFastAddItem();
-                }
-              }}
-              className="w-full h-[44px] lg:h-10 px-2.5 bg-white text-[#0F172A] rounded-[6px] font-semibold text-[16px] border border-[#E2E8F0] mas-focus-ring cursor-pointer"
-            >
-              {SELLING_UNITS.map((u) => (
-                <option key={u.code} value={u.code}>
-                  {u.code} ({u.name.split(' ')[0]})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="col-span-4 sm:col-span-1">
-            <button
-              onClick={handleFastAddItem}
-              className="w-full h-[44px] lg:h-10 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] font-semibold text-xs transition-colors flex items-center justify-center space-x-1 cursor-pointer"
-              title="Add Item (Enter)"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Add</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
       {/* Filter & Search Bar */}
       <div className="flex flex-wrap items-center justify-between mb-2.5 gap-3">
         <div className="relative flex-1 max-w-sm">
@@ -1653,6 +1614,24 @@ function StockPageContent() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <select
+            value={selectedCategory}
+            onChange={(e) => setSelectedCategory(e.target.value)}
+            className="h-[44px] lg:h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
+            title="Filter items by Category"
+          >
+            <option value="All">All Categories</option>
+            {categoryOptions.map((c) => {
+              const rec = categories.find((cat) => cat.name === c);
+              const disc = Number(rec?.default_mrp_discount_percent || 0);
+              return (
+                <option key={c} value={c}>
+                  {disc > 0 ? `${c} (${disc}% MRP Disc)` : c}
+                </option>
+              );
+            })}
+          </select>
+
           <button
             type="button"
             onClick={() => setShowHiddenTypes((prev) => !prev)}
@@ -1683,15 +1662,21 @@ function StockPageContent() {
         </div>
       </div>
 
-      {/* Active Search Chip */}
+      {/* Active Search & Category Filter Chips */}
       <ActiveFilterChips
         className="mb-2.5"
-        chips={
-          search.trim()
+        chips={[
+          ...(search.trim()
             ? [{ key: 'search', label: 'Item Filter', value: search.trim(), onRemove: () => setSearch('') }]
-            : []
-        }
-        onClearAll={() => setSearch('')}
+            : []),
+          ...(selectedCategory !== 'All'
+            ? [{ key: 'category', label: 'Category', value: selectedCategory, onRemove: () => setSelectedCategory('All') }]
+            : []),
+        ]}
+        onClearAll={() => {
+          setSearch('');
+          setSelectedCategory('All');
+        }}
         summaryText={`${filtered.length} of ${products.length} items`}
       />
 
@@ -1710,7 +1695,10 @@ function StockPageContent() {
             }
             onClearFilters={() => setSearch('')}
             actionLabel="+ Add First Item"
-            onAction={() => refFastName.current?.focus()}
+            onAction={() => {
+              setEditingProduct(null);
+              setShowAddModal(true);
+            }}
           />
         ) : (
           filtered.slice(0, 60).map((prod) => {
@@ -1861,7 +1849,10 @@ function StockPageContent() {
                       title={search.trim() ? `No items match "${search}"` : 'No stock items created yet'}
                       onClearFilters={() => setSearch('')}
                       actionLabel="+ Add First Item"
-                      onAction={() => refFastName.current?.focus()}
+                      onAction={() => {
+                        setEditingProduct(null);
+                        setShowAddModal(true);
+                      }}
                     />
                   </td>
                 </tr>
@@ -1954,8 +1945,16 @@ function StockPageContent() {
                             );
                           })()}
                         </div>
-                        <div className="text-[10px] text-slate-500 space-x-2">
+                        <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-2">
                           <span>HSN: <strong className="font-mono text-slate-700">{prod.hsn_code || '—'}</strong></span>
+                          {prod.category_name && (
+                            <span>&bull; {prod.category_name}</span>
+                          )}
+                          {(prod.mrp_paise || 0) > 0 && (
+                            <span className="font-mono text-[#2563EB] font-semibold">
+                              &bull; MRP {formatINR(prod.mrp_paise || 0)} ({clampMrpDiscountPercent(prod.mrp_discount_percent ?? 0)}% off)
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -3244,7 +3243,7 @@ function StockPageContent() {
       )}
 
       {/* ========================================================================= */}
-      {/* FULL-SCREEN ITEM CREATE / EDIT WORKSPACE (100% ENTER-KEY DRIVEN) */}
+      {/* ITEM CREATE / EDIT WORKSPACE */}
       {/* ========================================================================= */}
       {(showAddModal || editingProduct) && (
         <ItemEditorWorkspace
@@ -3262,6 +3261,214 @@ function StockPageContent() {
             setShowAddModal(false);
           }}
         />
+      )}
+
+      {/* ========================================================================= */}
+      {/* CATEGORY MASTER & BULK MRP DISCOUNT MODAL */}
+      {/* ========================================================================= */}
+      {showCategoryModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4 select-none"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setShowCategoryModal(false);
+            }
+          }}
+        >
+          <div className="bg-white border border-[#E2E8F0] rounded-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="bg-[#0F172A] text-white px-5 py-3.5 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Tag className="w-4 h-4 text-[#60A5FA]" />
+                <div>
+                  <h2 className="text-sm font-semibold">Category Master &amp; Default Discount on MRP</h2>
+                  <p className="text-[11px] text-slate-300">
+                    Updating a category&apos;s Discount on MRP (%) recalculates Sales Prices for all items in that category where MRP &gt; 0.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCategoryModal(false)}
+                className="text-slate-300 hover:text-white p-1 rounded cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {catError && (
+              <div className="bg-[#FEF2F2] border-b border-red-200 text-[#B91C1C] px-5 py-2.5 text-xs font-semibold flex items-center gap-2 shrink-0">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{catError}</span>
+              </div>
+            )}
+
+            {catResultBanner && (
+              <div className="bg-[#ECFDF5] border-b border-emerald-200 text-[#047857] px-5 py-2.5 text-xs font-semibold flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{catResultBanner}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCatResultBanner(null)}
+                  className="opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="p-5 overflow-y-auto grid grid-cols-1 md:grid-cols-12 gap-5">
+              {/* Left Form: Create / Edit Category */}
+              <form onSubmit={handleSaveCategory} className="md:col-span-5 space-y-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-4">
+                <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#0F172A]">
+                    {editingCategoryId ? 'Edit Category' : 'New Category'}
+                  </h3>
+                  {editingCategoryId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCategoryId(null);
+                        setCatNameInput('');
+                        setCatDescInput('');
+                        setCatDiscountInput('0');
+                        setCatError(null);
+                      }}
+                      className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                    >
+                      + Create New
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+                    Category Name <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={catNameInput}
+                    onChange={(e) => setCatNameInput(e.target.value)}
+                    placeholder="e.g. Modular Switches / Cables"
+                    className="w-full h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[14px] text-[#0F172A] mas-focus-ring"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+                    Discount on MRP (%)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      max="100"
+                      value={catDiscountInput}
+                      onChange={(e) => setCatDiscountInput(e.target.value)}
+                      placeholder="0"
+                      className="w-full h-10 px-3 pr-8 bg-white border border-[#E2E8F0] rounded-[6px] font-mono font-bold text-right tabular-nums text-[15px] text-[#2563EB] mas-focus-ring"
+                    />
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#64748B]">%</span>
+                  </div>
+                  <p className="text-[11px] text-[#64748B] mt-1">
+                    Auto-fills new items in this category and updates all existing items &amp; variants with MRP &gt; 0.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+                    Description (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={catDescInput}
+                    onChange={(e) => setCatDescInput(e.target.value)}
+                    placeholder="Optional notes"
+                    className="w-full h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-xs text-[#0F172A] mas-focus-ring"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={isSavingCategory || isReadOnlyLicense}
+                    className="h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>
+                      {isSavingCategory
+                        ? 'Updating...'
+                        : editingCategoryId
+                        ? 'Save & Reprice Items'
+                        : 'Save Category'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Right List: Categories Table */}
+              <div className="md:col-span-7 border border-[#E2E8F0] rounded-[6px] overflow-hidden flex flex-col">
+                <div className="bg-[#F8FAFC] px-3.5 py-2.5 border-b border-[#E2E8F0] flex items-center justify-between text-[11px] font-semibold uppercase text-[#475569]">
+                  <span>Store Categories ({categories.length})</span>
+                  <span>Click Edit to update Discount %</span>
+                </div>
+                <div className="flex-1 overflow-y-auto max-h-[380px] divide-y divide-[#E2E8F0]">
+                  {categories.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-[#64748B]">
+                      No categories found yet. Create your first category on the left.
+                    </div>
+                  ) : (
+                    categories.map((cat) => {
+                      const catProds = products.filter(
+                        (p) =>
+                          p.category_id === cat.id ||
+                          (p.category_name || '').trim().toLowerCase() === cat.name.trim().toLowerCase()
+                      );
+                      const mrpItemsCount = catProds.filter(
+                        (p) =>
+                          (p.mrp_paise || 0) > 0 ||
+                          (p.variants || []).some((v) => (v.mrp_paise || 0) > 0)
+                      ).length;
+                      const isEditingThis = editingCategoryId === cat.id;
+
+                      return (
+                        <div
+                          key={cat.id}
+                          className={`px-3.5 py-2.5 flex items-center justify-between gap-3 ${
+                            isEditingThis ? 'bg-[#EFF6FF]/60' : 'hover:bg-[#F8FAFC]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#0F172A] text-xs flex items-center gap-2">
+                              <span className="truncate">{cat.name}</span>
+                              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] font-bold">
+                                {clampMrpDiscountPercent(cat.default_mrp_discount_percent ?? 0)}% off MRP
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-[#64748B] mt-0.5">
+                              {catProds.length} item{catProds.length === 1 ? '' : 's'} ({mrpItemsCount} with MRP)
+                              {cat.description ? ` • ${cat.description}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectEditCategory(cat)}
+                            className="h-8 px-2.5 bg-white hover:bg-[#EFF6FF] border border-[#E2E8F0] rounded-[6px] text-[#2563EB] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Slide-out Stock Adjustment Audit Log Drawer */}

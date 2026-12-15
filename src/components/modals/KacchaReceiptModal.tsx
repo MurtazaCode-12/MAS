@@ -8,6 +8,7 @@ import { formatINR } from '@/lib/money';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
+import { formatUserError } from '@/lib/format-user-error';
 import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
@@ -59,6 +60,8 @@ export default function KacchaReceiptModal({
         return;
       }
       onClose();
+    } catch (err: unknown) {
+      setPrintError(formatUserError(err).message);
     } finally {
       setIsPrinting(false);
     }

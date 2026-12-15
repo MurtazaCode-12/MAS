@@ -26,6 +26,8 @@ import {
 } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob, type FlexibleInvoicePdfInput } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
+import { printHtmlDocument } from '@/lib/print-engine';
+import { buildAgingReportHtml } from '@/lib/invoice-templates';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
 
 export interface AgingRecord {
@@ -395,7 +397,27 @@ function AgingAnalysisPageContent() {
 
         <div className="flex items-center space-x-2">
           <button
-            onClick={() => window.print()}
+            onClick={() => {
+              const html = buildAgingReportHtml({
+                storeName: activeStoreName,
+                totalMarketOutstandingPaise: totalMarketOutstanding,
+                bucket030Paise: totalBucket030,
+                bucket3160Paise: totalBucket3160,
+                bucket6190PlusPaise: totalBucket6190 + totalBucket90Plus,
+                rows: filteredAging.map((r) => ({
+                  partyName: r.party_name,
+                  phone: r.phone,
+                  totalDuePaise: r.total_outstanding_paise,
+                  bucket030Paise: r.bucket_0_30_paise,
+                  bucket3160Paise: r.bucket_31_60_paise,
+                  bucket6190Paise: r.bucket_61_90_paise,
+                  bucket90PlusPaise: r.bucket_90_plus_paise,
+                })),
+              });
+              void printHtmlDocument(html, 'A4', 'Receivables-Aging-Report').catch((err) => {
+                showFlash(err instanceof Error ? err.message : 'Unable to open print preview.');
+              });
+            }}
             className="bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold px-3 py-1.5 rounded flex items-center space-x-1 cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />

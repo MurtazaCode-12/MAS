@@ -4,12 +4,15 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { User, Session } from '@supabase/supabase-js';
 import { useRouter, usePathname } from 'next/navigation';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { toSupabaseStaffPassword, type ProfileAuthMode } from '@/lib/staff-auth';
 
 export interface UserProfile {
   id: string;
   email: string;
   full_name?: string;
   phone?: string;
+  username?: string;
+  auth_mode?: ProfileAuthMode;
   role?: string;
   store_id?: string;
   is_super_admin?: boolean;
@@ -94,7 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const { data, error } = await supabase
             .from('profiles')
-            .select('id, email, full_name, phone, is_super_admin, onboarding_completed')
+            .select('id, email, full_name, phone, username, auth_mode, is_super_admin, onboarding_completed')
             .eq('id', currentUser.id)
             .maybeSingle();
           if (error) {
@@ -157,10 +160,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           null;
 
         const storeId = staffData?.store_id || primaryUserStore?.store_id || storeOwnerData?.id;
+        const authMode: ProfileAuthMode =
+          profileRow?.auth_mode === 'STAFF_SIMPLE' ||
+          currentUser.user_metadata?.auth_mode === 'STAFF_SIMPLE'
+            ? 'STAFF_SIMPLE'
+            : 'STANDARD';
+        const resolvedUsername =
+          typeof profileRow?.username === 'string' && profileRow.username.trim()
+            ? profileRow.username.trim()
+            : typeof currentUser.user_metadata?.username === 'string'
+            ? currentUser.user_metadata.username.trim()
+            : undefined;
+
         const completedOnboarding = isSuper
           ? true
           : typeof profileRow?.onboarding_completed === 'boolean'
           ? profileRow.onboarding_completed
+          : authMode === 'STAFF_SIMPLE'
+          ? true
           : Boolean(
               storeId &&
                 storeOwnerData?.license_status !== 'PENDING_ONBOARDING' &&
@@ -172,6 +189,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           email: profileRow?.email || currentUser.email || '',
           full_name: profileRow?.full_name || currentUser.user_metadata?.full_name || staffData?.name || 'Authorized User',
           phone: profileRow?.phone || currentUser.user_metadata?.phone || staffData?.phone || '',
+          username: resolvedUsername,
+          auth_mode: authMode,
           role: isSuper ? 'SUPER_ADMIN' : (staffData?.role || primaryUserStore?.role || 'OWNER'),
           store_id: storeId,
           is_super_admin: isSuper,
@@ -374,30 +393,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      let email = emailOrUsername.trim();
-
-      // If user typed a username, resolve their email from staff_members
-      if (!email.includes('@')) {
-        const { data: staffMember } = await supabase
-          .from('staff_members')
-          .select('email')
-          .eq('username', email)
-          .maybeSingle();
-
-        if (staffMember?.email) {
-          email = staffMember.email;
-        } else {
-          return { success: false, error: `Username "${emailOrUsername}" not found. Please enter your registered email.` };
-        }
+      const trimmedIdent = emailOrUsername.trim();
+      if (!trimmedIdent) {
+        return { success: false, error: 'Invalid username or password.' };
       }
 
+      const superAdminShortcutEmail =
+        trimmedIdent.toLowerCase() === 'mcodes'
+          ? process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAIL || 'superadmin@mcodes.tech'
+          : null;
+
+      let resolvedEmail = superAdminShortcutEmail || '';
+      let resolvedAuthMode: ProfileAuthMode = 'STANDARD';
+
+      if (!superAdminShortcutEmail) {
+        const { data: resolvedRows, error: resolveErr } = await supabase.rpc(
+          'resolve_login_identity',
+          { p_identifier: trimmedIdent }
+        );
+        const resolved = Array.isArray(resolvedRows) ? resolvedRows[0] : resolvedRows;
+        if (resolveErr || !resolved?.email) {
+          return { success: false, error: 'Invalid username or password.' };
+        }
+        resolvedEmail = String(resolved.email).trim().toLowerCase();
+        resolvedAuthMode = resolved.auth_mode === 'STAFF_SIMPLE' ? 'STAFF_SIMPLE' : 'STANDARD';
+      }
+
+      const authPassword =
+        resolvedAuthMode === 'STAFF_SIMPLE' ? toSupabaseStaffPassword(password) : password;
+
       const { data, error } = await supabase.auth.signInWithPassword({
-        email,
-        password,
+        email: resolvedEmail,
+        password: authPassword,
       });
 
       if (error) {
-        return { success: false, error: error.message };
+        const errMsg = String(error.message || '');
+        if (/invalid login credentials/i.test(errMsg)) {
+          return { success: false, error: 'Invalid username or password.' };
+        }
+        return { success: false, error: errMsg || 'Invalid username or password.' };
       }
 
       if (data.user) {

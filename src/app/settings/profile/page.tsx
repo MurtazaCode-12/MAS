@@ -8,6 +8,11 @@ import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { supabase, isSupabaseConfigured, verifyCurrentPasswordIsolated } from '@/lib/supabase';
 import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import {
+  STAFF_PIN_POLICY_HINT,
+  toSupabaseStaffPassword,
+  validateStaffPinOrPassword,
+} from '@/lib/staff-auth';
 import { 
   User, 
   Mail, 
@@ -33,6 +38,10 @@ function MyProfilePageContent() {
   const { activeStore } = useTenantConfig();
   const isStrictSuperAdmin = Boolean(
     isSuperAdmin === true && user?.app_metadata?.is_super_admin === true
+  );
+  const isStaffSimple = Boolean(
+    !isStrictSuperAdmin &&
+      (profile?.auth_mode === 'STAFF_SIMPLE' || user?.user_metadata?.auth_mode === 'STAFF_SIMPLE')
   );
 
   // Personal Profile
@@ -152,17 +161,38 @@ function MyProfilePageContent() {
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentPassword) {
-      showFlash('Please enter your current password.', 'error');
+      showFlash(
+        isStaffSimple ? 'Please enter your current PIN or password.' : 'Please enter your current password.',
+        'error'
+      );
       return;
     }
-    const pwCheck = validateStrongPassword(newPassword);
-    if (!pwCheck.valid) {
-      showFlash(pwCheck.reason || PASSWORD_POLICY_HINT, 'error');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      showFlash('New password and confirm password do not match.', 'error');
-      return;
+
+    let nextSecret = newPassword;
+    let currentSecret = currentPassword;
+
+    if (isStaffSimple) {
+      const pinCheck = validateStaffPinOrPassword(newPassword);
+      if (!pinCheck.valid) {
+        showFlash(pinCheck.reason || STAFF_PIN_POLICY_HINT, 'error');
+        return;
+      }
+      if (newPassword.trim() !== confirmPassword.trim()) {
+        showFlash('New PIN / password and confirmation do not match.', 'error');
+        return;
+      }
+      currentSecret = toSupabaseStaffPassword(currentPassword);
+      nextSecret = toSupabaseStaffPassword(pinCheck.trimmed);
+    } else {
+      const pwCheck = validateStrongPassword(newPassword);
+      if (!pwCheck.valid) {
+        showFlash(pwCheck.reason || PASSWORD_POLICY_HINT, 'error');
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        showFlash('New password and confirm password do not match.', 'error');
+        return;
+      }
     }
 
     setIsUpdatingPassword(true);
@@ -170,15 +200,19 @@ function MyProfilePageContent() {
       if (isSupabaseConfigured() && supabase) {
         const loginEmail = user?.email || profile?.email || '';
         // Isolated client verification preserves active sessionStorage & aal2 MFA assurance
-        await verifyCurrentPasswordIsolated(loginEmail, currentPassword);
+        await verifyCurrentPasswordIsolated(loginEmail, currentSecret);
 
-        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        const { error } = await supabase.auth.updateUser({ password: nextSecret });
         if (error) throw error;
       }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      showFlash('✓ Password verified and updated successfully.');
+      showFlash(
+        isStaffSimple
+          ? '✓ PIN / Password verified and updated successfully.'
+          : '✓ Password verified and updated successfully.'
+      );
     } catch (err: any) {
       showFlash(err?.message || 'Failed to update password.', 'error');
     } finally {
@@ -366,22 +400,24 @@ function MyProfilePageContent() {
           </form>
         </div>
 
-        {/* Change Password Card */}
+        {/* Change Password / Staff PIN Card */}
         <div className="bg-white rounded-lg border border-slate-300 shadow-xs overflow-hidden">
           <div className="bg-slate-100 px-4 py-3 border-b border-slate-200 font-bold text-slate-800 text-xs flex items-center space-x-2">
             <Lock className="w-4 h-4 text-amber-600" />
-            <span>Update Password</span>
+            <span>{isStaffSimple ? 'Change PIN / Password' : 'Update Password'}</span>
           </div>
 
           <form onSubmit={handleUpdatePassword} className="p-5 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="space-y-1">
-                <label className="block text-xs font-semibold text-[#475569]">Current Password</label>
+                <label className="block text-xs font-semibold text-[#475569]">
+                  {isStaffSimple ? 'Current PIN or Password' : 'Current Password'}
+                </label>
                 <input
                   type="password"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="Enter current password"
+                  placeholder={isStaffSimple ? 'Enter current PIN / password' : 'Enter current password'}
                   autoComplete="current-password"
                   required
                   className="w-full h-10 bg-white border border-[#E2E8F0] rounded-[6px] px-3 text-[15px] text-[#0F172A] focus:outline-none focus:border-2 focus:border-[#2563EB] focus:ring-[3px] focus:ring-[#2563EB]/20 font-mono"
@@ -389,12 +425,15 @@ function MyProfilePageContent() {
               </div>
 
               <div className="space-y-1">
-                <label className="block text-xs font-semibold text-[#475569]">New Password</label>
+                <label className="block text-xs font-semibold text-[#475569]">
+                  {isStaffSimple ? 'New PIN or Basic Password' : 'New Password'}
+                </label>
                 <input
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Min. 10 chars (Aa1!)"
+                  placeholder={isStaffSimple ? 'Min. 4 chars (e.g. 1234)' : 'Min. 10 chars (Aa1!)'}
+                  minLength={isStaffSimple ? 4 : 10}
                   autoComplete="new-password"
                   required
                   className="w-full h-10 bg-white border border-[#E2E8F0] rounded-[6px] px-3 text-[15px] text-[#0F172A] focus:outline-none focus:border-2 focus:border-[#2563EB] focus:ring-[3px] focus:ring-[#2563EB]/20 font-mono"
@@ -402,12 +441,15 @@ function MyProfilePageContent() {
               </div>
 
               <div className="space-y-1">
-                <label className="block text-xs font-semibold text-[#475569]">Confirm New Password</label>
+                <label className="block text-xs font-semibold text-[#475569]">
+                  {isStaffSimple ? 'Confirm New PIN / Password' : 'Confirm New Password'}
+                </label>
                 <input
                   type="password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter new password"
+                  placeholder={isStaffSimple ? 'Re-enter PIN or password' : 'Re-enter new password'}
+                  minLength={isStaffSimple ? 4 : 10}
                   autoComplete="new-password"
                   required
                   className="w-full h-10 bg-white border border-[#E2E8F0] rounded-[6px] px-3 text-[15px] text-[#0F172A] focus:outline-none focus:border-2 focus:border-[#2563EB] focus:ring-[3px] focus:ring-[#2563EB]/20 font-mono"
@@ -415,43 +457,63 @@ function MyProfilePageContent() {
               </div>
             </div>
 
-            {/* Live Inline Password-Strength Checklist matching validateStrongPassword */}
-            <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-3">
-              <div className="text-[11px] font-semibold text-[#475569] mb-2">
-                Password Policy Requirements:
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
-                {passwordRules.map((rule) => (
-                  <div
-                    key={rule.label}
-                    className={`flex items-center gap-1.5 text-[12px] ${
-                      rule.met ? 'text-emerald-700 font-semibold' : 'text-[#475569]'
-                    }`}
-                  >
-                    <CheckCircle2
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        rule.met ? 'text-emerald-600' : 'text-slate-300'
-                      }`}
-                    />
-                    <span>{rule.label}</span>
-                  </div>
-                ))}
+            {isStaffSimple ? (
+              <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#475569]">
+                <span>{STAFF_PIN_POLICY_HINT}</span>
                 {confirmPassword.length > 0 && (
-                  <div
-                    className={`flex items-center gap-1.5 text-[12px] ${
-                      newPassword === confirmPassword ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'
+                  <span
+                    className={`inline-flex items-center gap-1 font-semibold ${
+                      newPassword.trim() === confirmPassword.trim() ? 'text-emerald-700' : 'text-rose-700'
                     }`}
                   >
-                    <CheckCircle2
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        newPassword === confirmPassword ? 'text-emerald-600' : 'text-rose-500'
-                      }`}
-                    />
-                    <span>{newPassword === confirmPassword ? 'Passwords match' : 'Passwords do not match'}</span>
-                  </div>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {newPassword.trim() === confirmPassword.trim()
+                        ? 'PIN / Password matches'
+                        : 'PIN / Password does not match'}
+                    </span>
+                  </span>
                 )}
               </div>
-            </div>
+            ) : (
+              /* Live Inline Password-Strength Checklist matching validateStrongPassword */
+              <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-3">
+                <div className="text-[11px] font-semibold text-[#475569] mb-2">
+                  Password Policy Requirements:
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                  {passwordRules.map((rule) => (
+                    <div
+                      key={rule.label}
+                      className={`flex items-center gap-1.5 text-[12px] ${
+                        rule.met ? 'text-emerald-700 font-semibold' : 'text-[#475569]'
+                      }`}
+                    >
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          rule.met ? 'text-emerald-600' : 'text-slate-300'
+                        }`}
+                      />
+                      <span>{rule.label}</span>
+                    </div>
+                  ))}
+                  {confirmPassword.length > 0 && (
+                    <div
+                      className={`flex items-center gap-1.5 text-[12px] ${
+                        newPassword === confirmPassword ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'
+                      }`}
+                    >
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          newPassword === confirmPassword ? 'text-emerald-600' : 'text-rose-500'
+                        }`}
+                      />
+                      <span>{newPassword === confirmPassword ? 'Passwords match' : 'Passwords do not match'}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="pt-1 flex justify-end">
               <button
@@ -460,7 +522,7 @@ function MyProfilePageContent() {
                 className="h-10 bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold px-4 rounded-[6px] text-xs flex items-center space-x-1.5 transition-colors disabled:opacity-50 cursor-pointer"
               >
                 {isUpdatingPassword ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Lock className="w-3.5 h-3.5" />}
-                <span>Update Password</span>
+                <span>{isStaffSimple ? 'Update PIN / Password' : 'Update Password'}</span>
               </button>
             </div>
           </form>
