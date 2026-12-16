@@ -12,6 +12,7 @@ export interface BillPrintData {
   invoiceNumber: string;
   invoiceType: 'KACCHA_ESTIMATE' | 'PAKKA_GST';
   invoiceDate: string;
+  invoiceTime?: string;
   storeName: string;
   storeAddress: string;
   storePhone?: string;
@@ -20,6 +21,8 @@ export interface BillPrintData {
   customerLegalName?: string;
   customerPhone?: string;
   customerWhatsapp?: string;
+  customerPhones?: string[];
+  customerArea?: string;
   customerEmail?: string;
   customerGstin?: string;
   customerAddress?: string;
@@ -61,10 +64,12 @@ export interface BillPrintData {
   roundOffPaise: number;
   totalPaise: number;
   paymentMode: string;
+  paidPaise?: number;
   cashTenderedPaise?: number;
   changeReturnedPaise?: number;
   balanceDuePaise?: number;
   transporterName?: string;
+  transportName?: string;
   lrNumber?: string;
   vehicleNumber?: string;
   dispatchMode?: string;

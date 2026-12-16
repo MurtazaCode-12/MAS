@@ -36,15 +36,6 @@ import { formatUserError } from '@/lib/format-user-error';
 export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'NOS', 'MTR', 'KG', 'PKT', 'ROLL', 'LTR'] as const;
 export const ITEM_GST_SLABS = [0, 5, 12, 18, 28] as const;
 
-const FALLBACK_CATEGORY_OPTIONS = [
-  'Lighting & Fixtures',
-  'Switches & Sockets',
-  'Wires & Cables',
-  'Fittings & Valves',
-  'Distribution & MCB',
-  'General Hardware',
-];
-
 interface EditableVariantRow {
   id: string;
   variant_code: string;
@@ -120,10 +111,9 @@ export default function ItemEditorWorkspace({
     'General Hardware';
 
   const [itemName, setItemName] = useState<string>(initialProduct?.name || '');
-  const [categoryName, setCategoryName] = useState<string>(initialCategoryName);
-  const [itemClass, setItemClass] = useState<'GOODS' | 'SERVICE' | 'BUNDLE'>(
-    ((initialProduct as any)?.item_class as 'GOODS' | 'SERVICE' | 'BUNDLE') || 'GOODS'
-  );
+  const categoryName = initialCategoryName;
+  const itemClass: 'GOODS' | 'SERVICE' | 'BUNDLE' =
+    ((initialProduct as any)?.item_class as 'GOODS' | 'SERVICE' | 'BUNDLE') || 'GOODS';
   const [marathiEnabled, setMarathiEnabled] = useState<boolean>(
     Boolean((initialProduct as any)?.marathi_enabled || (initialProduct as any)?.marathi_name)
   );
@@ -131,20 +121,6 @@ export default function ItemEditorWorkspace({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showHiddenTypes, setShowHiddenTypes] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState(false);
-
-  const categoryOptions = useMemo(() => {
-    const names = new Set<string>();
-    liveCategories.forEach((c) => {
-      if (c.name) names.add(c.name);
-    });
-    if (names.size === 0) {
-      FALLBACK_CATEGORY_OPTIONS.forEach((c) => names.add(c));
-    }
-    if (categoryName && !names.has(categoryName)) {
-      names.add(categoryName);
-    }
-    return Array.from(names).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
-  }, [liveCategories, categoryName]);
 
   const selectedCategoryRecord = useMemo(
     () =>
@@ -225,6 +201,82 @@ export default function ItemEditorWorkspace({
   });
 
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const marathiInputRef = useRef<HTMLInputElement>(null);
+  const matrixTableRef = useRef<HTMLTableElement>(null);
+  const mobileCardListRef = useRef<HTMLDivElement>(null);
+
+  const focusFirstMatrixCell = (container: HTMLElement | null) => {
+    if (!container) return;
+    const focusables = Array.from(
+      container.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        'input[data-enter-cell="true"]:not([disabled]), select[data-enter-cell="true"]:not([disabled])'
+      )
+    ).filter((el) => el.offsetParent !== null);
+    const first = focusables[0];
+    if (first) {
+      first.focus();
+      if (first instanceof HTMLInputElement) first.select();
+    }
+  };
+
+  const handleHeaderEnterKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    source: 'name' | 'marathi'
+  ) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (source === 'name' && marathiEnabled && marathiInputRef.current) {
+      marathiInputRef.current.focus();
+      marathiInputRef.current.select();
+      return;
+    }
+    if (matrixTableRef.current && matrixTableRef.current.offsetParent !== null) {
+      focusFirstMatrixCell(matrixTableRef.current);
+    } else {
+      focusFirstMatrixCell(mobileCardListRef.current);
+    }
+  };
+
+  const handleMatrixCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
+    scope: 'desktop' | 'mobile',
+    rIdx: number
+  ) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const container = scope === 'desktop' ? matrixTableRef.current : mobileCardListRef.current;
+    if (!container) return;
+    const focusables = Array.from(
+      container.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        'input[data-enter-cell="true"]:not([disabled]), select[data-enter-cell="true"]:not([disabled])'
+      )
+    ).filter((el) => el.offsetParent !== null);
+    const currentIdx = focusables.indexOf(e.currentTarget);
+    if (currentIdx >= 0 && currentIdx + 1 < focusables.length) {
+      const nextEl = focusables[currentIdx + 1];
+      nextEl.focus();
+      if (nextEl instanceof HTMLInputElement) nextEl.select();
+      return;
+    }
+    const prevRow = rows[rIdx];
+    appendNewRow(prevRow);
+    setTimeout(() => {
+      const updated = scope === 'desktop' ? matrixTableRef.current : mobileCardListRef.current;
+      if (!updated) return;
+      const allCells = Array.from(
+        updated.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+          'input[data-enter-cell="true"]:not([disabled]), select[data-enter-cell="true"]:not([disabled])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+      const newlyAddedFirst = allCells[focusables.length];
+      if (newlyAddedFirst) {
+        newlyAddedFirst.focus();
+        if (newlyAddedFirst instanceof HTMLInputElement) newlyAddedFirst.select();
+      }
+    }, 35);
+  };
 
   useEffect(() => {
     setTimeout(() => {
@@ -234,31 +286,6 @@ export default function ItemEditorWorkspace({
       }
     }, 40);
   }, [mode]);
-
-  const handleCategoryChange = (nextCatName: string) => {
-    setCategoryName(nextCatName);
-    const matchedCat = liveCategories.find(
-      (c) => c.name.trim().toLowerCase() === nextCatName.trim().toLowerCase()
-    );
-    const catDiscountPct = clampMrpDiscountPercent(matchedCat?.default_mrp_discount_percent ?? 0);
-    const catDiscountStr = String(catDiscountPct);
-
-    if (mode === 'CREATE') {
-      setRows((prev) =>
-        prev.map((row) => {
-          if (row.discount_overridden) return row;
-          const nextSaleStr = calculateMrpSalePriceRupeesString(row.mrp_str, catDiscountStr);
-          return {
-            ...row,
-            mrp_discount_str: catDiscountStr,
-            ...(nextSaleStr !== null
-              ? { taxable_rate_str: nextSaleStr, memo_rate_str: nextSaleStr }
-              : {}),
-          };
-        })
-      );
-    }
-  };
 
   const updateRowField = (rowIdx: number, field: keyof EditableVariantRow, value: string | number | boolean) => {
     setRows((prev) => {
@@ -552,7 +579,7 @@ export default function ItemEditorWorkspace({
               </div>
               <p className="hidden sm:flex text-xs text-slate-300 mt-0.5 items-center space-x-2">
                 <span>
-                  Item Master &amp; Type/Size Matrix &bull; Tab between fields &bull; Ctrl+S to Save
+                  Item Master &amp; Type/Size Matrix &bull; Enter / Tab advances smoothly &bull; Ctrl+S to Save
                 </span>
               </p>
             </div>
@@ -576,55 +603,16 @@ export default function ItemEditorWorkspace({
           </div>
         )}
 
-        {/* Top Card: Item Code, Item Class, Category (+ Default MRP Disc%), Product Name */}
+        {/* Top Card: Item Code & Product Name */}
         <div className="bg-[#F8FAFC] border-b border-[#E2E8F0] px-4 sm:px-6 py-4 grid grid-cols-12 gap-3 lg:gap-4 items-end shrink-0">
-          <div className="col-span-6 sm:col-span-4 lg:col-span-2">
+          <div className="col-span-12 sm:col-span-4 lg:col-span-3">
             <label className="block mas-label mb-1.5">Item Code</label>
             <div className="h-[44px] lg:h-10 px-3 bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] flex items-center font-mono font-semibold text-[16px] text-[#0F172A] select-text">
               {itemCode}
             </div>
           </div>
 
-          <div className="col-span-6 sm:col-span-4 lg:col-span-2">
-            <label className="block mas-label mb-1.5">Item Class</label>
-            <select
-              value={itemClass}
-              onChange={(e) => setItemClass(e.target.value as 'GOODS' | 'SERVICE' | 'BUNDLE')}
-              className="w-full h-[44px] lg:h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
-            >
-              <option value="GOODS">Goods</option>
-              <option value="SERVICE">Service</option>
-              <option value="BUNDLE">Bundle</option>
-            </select>
-          </div>
-
-          <div className="col-span-12 sm:col-span-4 lg:col-span-3">
-            <div className="flex items-center justify-between mb-1.5 gap-2">
-              <label className="mas-label">Category</label>
-              {Number(selectedCategoryDiscountStr) > 0 && (
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] font-mono">
-                  {selectedCategoryDiscountStr}% MRP Disc
-                </span>
-              )}
-            </div>
-            <select
-              value={categoryName}
-              onChange={(e) => handleCategoryChange(e.target.value)}
-              className="w-full h-[44px] lg:h-10 px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
-            >
-              {categoryOptions.map((c) => {
-                const rec = liveCategories.find((cat) => cat.name === c);
-                const disc = Number(rec?.default_mrp_discount_percent || 0);
-                return (
-                  <option key={c} value={c}>
-                    {disc > 0 ? `${c} (${disc}% MRP Disc)` : c}
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-
-          <div className="col-span-12 lg:col-span-5">
+          <div className="col-span-12 sm:col-span-8 lg:col-span-9">
             <div className="flex items-center justify-between mb-1.5">
               <label className="mas-label">Product Name *</label>
               <label className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#2563EB] cursor-pointer">
@@ -642,6 +630,7 @@ export default function ItemEditorWorkspace({
               type="text"
               value={itemName}
               onChange={(e) => setItemName(e.target.value)}
+              onKeyDown={(e) => handleHeaderEnterKeyDown(e, 'name')}
               placeholder="e.g. Polycab FR PVC Cable or LED Panel"
               className="w-full h-[44px] lg:h-10 px-3.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-semibold text-[#0F172A] mas-focus-ring"
             />
@@ -651,9 +640,11 @@ export default function ItemEditorWorkspace({
             <div className="col-span-12">
               <label className="block mas-label mb-1">Marathi Display Name (मराठी नाव)</label>
               <input
+                ref={marathiInputRef}
                 type="text"
                 value={marathiName}
                 onChange={(e) => setMarathiName(e.target.value)}
+                onKeyDown={(e) => handleHeaderEnterKeyDown(e, 'marathi')}
                 placeholder="e.g. पॉलिकॅब वायर १.५ मिमी"
                 className="w-full h-[48px] px-3.5 bg-white border border-slate-300 rounded-lg text-[16px] lg:text-[17px] font-medium text-[#0F172A] mas-focus-ring"
               />
@@ -700,7 +691,7 @@ export default function ItemEditorWorkspace({
           </div>
 
           {/* MOBILE (<768px): Stacked Editable Variant Cards */}
-          <div className="md:hidden flex-1 overflow-y-auto space-y-3 pr-0.5">
+          <div ref={mobileCardListRef} className="md:hidden flex-1 overflow-y-auto space-y-3 pr-0.5">
             {rows
               .map((row, rIdx) => ({ row, rIdx }))
               .filter(({ row }) => showHiddenTypes || !row.is_hidden)
@@ -753,9 +744,11 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">1. Type</label>
                     <input
+                      data-enter-cell="true"
                       type="text"
                       value={row.variant_type}
                       onChange={(e) => updateRowField(rIdx, 'variant_type', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="Heavy Duty"
                       className="w-full h-[48px] px-3 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -763,9 +756,11 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">2. Size</label>
                     <input
+                      data-enter-cell="true"
                       type="text"
                       value={row.size}
                       onChange={(e) => updateRowField(rIdx, 'size', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="15 Inch"
                       className="w-full h-[48px] px-3 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -773,8 +768,10 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">3. Unit</label>
                     <select
+                      data-enter-cell="true"
                       value={row.uom}
                       onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       className="w-full h-[48px] px-2.5 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     >
                       {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
@@ -788,11 +785,13 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">4. HSN / SAC</label>
                     <input
+                      data-enter-cell="true"
                       type="text"
                       inputMode="numeric"
                       maxLength={8}
                       value={row.hsn_code}
                       onChange={(e) => updateRowField(rIdx, 'hsn_code', e.target.value.replace(/\D/g, ''))}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="8536"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -800,8 +799,10 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">5. GST %</label>
                     <select
+                      data-enter-cell="true"
                       value={row.gst_rate}
                       onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       className="w-full h-[48px] px-2.5 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     >
                       {ITEM_GST_SLABS.map((slab) => (
@@ -812,11 +813,13 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">6. MRP (₹)</label>
                     <input
+                      data-enter-cell="true"
                       type="number"
                       step="any"
                       min="0"
                       value={row.mrp_str}
                       onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="0.00"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -824,12 +827,14 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">7. Disc on MRP %</label>
                     <input
+                      data-enter-cell="true"
                       type="number"
                       step="any"
                       min="0"
                       max="100"
                       value={row.mrp_discount_str}
                       onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="0"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -837,11 +842,13 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">8. Tax Invoice Rate ₹</label>
                     <input
+                      data-enter-cell="true"
                       type="number"
                       step="any"
                       min="0"
                       value={row.taxable_rate_str}
                       onChange={(e) => updateRowField(rIdx, 'taxable_rate_str', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="0.00"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#047857] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -849,11 +856,13 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">9. Estimate Memo Rate ₹</label>
                     <input
+                      data-enter-cell="true"
                       type="number"
                       step="any"
                       min="0"
                       value={row.memo_rate_str}
                       onChange={(e) => updateRowField(rIdx, 'memo_rate_str', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="0.00"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#1E40AF] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -861,11 +870,13 @@ export default function ItemEditorWorkspace({
                   <div>
                     <label className="block mas-label mb-1">10. Cost Rate ₹</label>
                     <input
+                      data-enter-cell="true"
                       type="number"
                       step="any"
                       min="0"
                       value={row.purchase_rate_str}
                       onChange={(e) => updateRowField(rIdx, 'purchase_rate_str', e.target.value)}
+                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                       placeholder="0.00"
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
@@ -874,11 +885,13 @@ export default function ItemEditorWorkspace({
                     <div className="col-span-2">
                       <label className="block mas-label mb-1">11. Stock Qty</label>
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         value={row.stock_str}
                         onChange={(e) => updateRowField(rIdx, 'stock_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
                         placeholder="0"
                         className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                       />
@@ -891,7 +904,7 @@ export default function ItemEditorWorkspace({
 
           {/* DESKTOP (>=1024px) & TABLET (768-1023px Sticky Type+Size Columns) MATRIX */}
           <div className="hidden md:block flex-1 overflow-auto border border-[#E2E8F0] rounded-[6px]">
-            <table className="w-full text-left border-collapse min-w-[1340px]">
+            <table ref={matrixTableRef} className="w-full text-left border-collapse min-w-[1340px]">
               <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] sticky top-0 z-30 text-[12px] font-semibold text-[#475569]">
                 <tr>
                   <th className="py-3 px-2.5 w-[150px] min-w-[150px] border-r border-[#E2E8F0] md:sticky md:left-0 lg:static md:z-30 bg-slate-50">
@@ -945,9 +958,11 @@ export default function ItemEditorWorkspace({
                     <td className="p-1.5 border-r border-[#E2E8F0] md:sticky md:left-0 lg:static md:z-20 bg-white">
                       <div className="flex items-center gap-1.5">
                         <input
+                          data-enter-cell="true"
                           type="text"
                           value={row.variant_type}
                           onChange={(e) => updateRowField(rIdx, 'variant_type', e.target.value)}
+                          onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                           placeholder="Heavy Duty MS"
                           className="w-full h-10 px-2.5 text-[15px] font-semibold text-[#0F172A] bg-white border border-[#E2E8F0] rounded-[6px] mas-focus-ring"
                         />
@@ -962,9 +977,11 @@ export default function ItemEditorWorkspace({
                     {/* 2. Size */}
                     <td className="p-1.5 border-r border-[#E2E8F0] md:sticky md:left-[150px] lg:static md:z-20 bg-white md:shadow-[4px_0_8px_-4px_rgba(15,23,42,0.14)] lg:shadow-none">
                       <input
+                        data-enter-cell="true"
                         type="text"
                         value={row.size}
                         onChange={(e) => updateRowField(rIdx, 'size', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="15 Inch"
                         className="w-full h-10 px-2.5 text-[15px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -978,8 +995,10 @@ export default function ItemEditorWorkspace({
                     {/* 3. Unit (UOM) */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <select
+                        data-enter-cell="true"
                         value={row.uom}
                         onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         className="w-full h-10 px-2 text-[15px] font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
                       >
                         {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
@@ -996,11 +1015,13 @@ export default function ItemEditorWorkspace({
                     {/* 4. HSN / SAC Code */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <input
+                        data-enter-cell="true"
                         type="text"
                         inputMode="numeric"
                         maxLength={8}
                         value={row.hsn_code}
                         onChange={(e) => updateRowField(rIdx, 'hsn_code', e.target.value.replace(/\D/g, ''))}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="8536"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1009,8 +1030,10 @@ export default function ItemEditorWorkspace({
                     {/* 5. GST % */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <select
+                        data-enter-cell="true"
                         value={row.gst_rate}
                         onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         className="w-full h-10 px-1.5 text-[15px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
                       >
                         {ITEM_GST_SLABS.map((slab) => (
@@ -1024,11 +1047,13 @@ export default function ItemEditorWorkspace({
                     {/* MRP (₹) */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         value={row.mrp_str}
                         onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="0.00"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1037,12 +1062,14 @@ export default function ItemEditorWorkspace({
                     {/* Discount on MRP (%) */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         max="100"
                         value={row.mrp_discount_str}
                         onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="0"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1051,11 +1078,13 @@ export default function ItemEditorWorkspace({
                     {/* Tax Invoice Rate */}
                     <td className="p-1.5 border-r border-[#E2E8F0] bg-[#ECFDF5]/30">
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         value={row.taxable_rate_str}
                         onChange={(e) => updateRowField(rIdx, 'taxable_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="0.00"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#047857] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1064,11 +1093,13 @@ export default function ItemEditorWorkspace({
                     {/* Estimate Memo Rate */}
                     <td className="p-1.5 border-r border-[#E2E8F0] bg-[#EFF6FF]/30">
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         value={row.memo_rate_str}
                         onChange={(e) => updateRowField(rIdx, 'memo_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="0.00"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#1E40AF] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1077,11 +1108,13 @@ export default function ItemEditorWorkspace({
                     {/* Cost Rate */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
                       <input
+                        data-enter-cell="true"
                         type="number"
                         step="any"
                         min="0"
                         value={row.purchase_rate_str}
                         onChange={(e) => updateRowField(rIdx, 'purchase_rate_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                         placeholder="0.00"
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
@@ -1091,11 +1124,13 @@ export default function ItemEditorWorkspace({
                     {trackStock && (
                       <td className="p-1.5 border-r border-[#E2E8F0] bg-[#FFFBEB]/30">
                         <input
+                          data-enter-cell="true"
                           type="number"
                           step="any"
                           min="0"
                           value={row.stock_str}
                           onChange={(e) => updateRowField(rIdx, 'stock_str', e.target.value)}
+                          onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
                           placeholder="0"
                           className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
                         />

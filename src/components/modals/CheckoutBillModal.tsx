@@ -251,7 +251,7 @@ export default function CheckoutBillModal({
               )}
               {data.invoiceDiscountPaise && data.invoiceDiscountPaise > 0 ? (
                 <div className="flex justify-between text-amber-700 font-bold">
-                  <span>Bill Discount:</span>
+                  <span>Discount:</span>
                   <span>-{formatINR(data.invoiceDiscountPaise)}</span>
                 </div>
               ) : null}
@@ -281,12 +281,6 @@ export default function CheckoutBillModal({
                 <span>Taxes (CGST+SGST):</span>
                 <span>{formatINR((data.cgstPaise || 0) + (data.sgstPaise || 0) + (data.igstPaise || 0))}</span>
               </div>
-              {data.roundOffPaise !== 0 && (
-                <div className="flex justify-between text-slate-500 text-[11px]">
-                  <span>Round Off:</span>
-                  <span>{formatINR(data.roundOffPaise)}</span>
-                </div>
-              )}
             </div>
           </div>
 
@@ -407,7 +401,9 @@ export default function CheckoutBillModal({
                   >
                     <FileText className="w-4 h-4 text-blue-600" />
                     <div className="text-left">
-                      <div className="font-bold">A4 Full Page</div>
+                      <div className="font-bold">
+                        A4 Full Page {invoiceType === 'PAKKA_GST' ? '(Default)' : ''}
+                      </div>
                       <div className="text-[10px] text-slate-500">210×297mm PDF</div>
                     </div>
                   </button>
@@ -423,8 +419,10 @@ export default function CheckoutBillModal({
                   >
                     <FileText className="w-4 h-4 text-indigo-600" />
                     <div className="text-left">
-                      <div className="font-bold">A5 Half-Page</div>
-                      <div className="text-[10px] text-slate-500">148×210mm PDF</div>
+                      <div className="font-bold">
+                        A5 Half-Page {invoiceType === 'KACCHA_ESTIMATE' ? '(Default)' : ''}
+                      </div>
+                      <div className="text-[10px] text-slate-500">148×210mm Memo PDF</div>
                     </div>
                   </button>
 

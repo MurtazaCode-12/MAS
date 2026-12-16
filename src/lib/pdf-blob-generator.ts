@@ -42,15 +42,21 @@ export interface FlexibleInvoicePdfInput {
   invoice_type?: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'TAX' | 'MEMO';
   invoiceDate?: string;
   invoice_date?: string;
+  invoiceTime?: string;
+  invoice_time?: string;
   customerName?: string;
   party_name?: string;
   customerLegalName?: string;
   customerPhone?: string;
+  customerPhones?: string[];
+  customer_phones?: string[];
   party_phone?: string;
   customerWhatsapp?: string;
   party_whatsapp?: string;
   customerEmail?: string;
   party_email?: string;
+  customerArea?: string;
+  customer_area?: string;
   customerGstin?: string;
   customerAddress?: string;
   customerShippingAddress?: string;
@@ -101,6 +107,9 @@ export interface FlexibleInvoicePdfInput {
   grand_total_paise?: number;
   paymentMode?: string;
   payment_status?: string;
+  paidPaise?: number;
+  paid_amount_paise?: number;
+  amount_received_paise?: number;
   cashTenderedPaise?: number;
   changeReturnedPaise?: number;
   balanceDuePaise?: number;
@@ -108,6 +117,8 @@ export interface FlexibleInvoicePdfInput {
   balance_due_paise?: number;
   transporterName?: string;
   transporter_name?: string;
+  transportName?: string;
+  transport_name?: string;
   lrNumber?: string;
   lr_number?: string;
   vehicleNumber?: string;
@@ -241,6 +252,7 @@ export function normalizeBillPrintData(
     invoiceNumber: docNumber,
     invoiceType: docType,
     invoiceDate: docDate,
+    invoiceTime: raw.invoiceTime || raw.invoice_time,
     storeName,
     storeAddress,
     storePhone,
@@ -248,8 +260,14 @@ export function normalizeBillPrintData(
     customerName: partyName,
     customerLegalName: isTax ? (raw.customerLegalName || party?.legal_name || undefined) : undefined,
     customerPhone,
+    customerPhones:
+      Array.isArray(raw.customerPhones) && raw.customerPhones.length > 0
+        ? raw.customerPhones
+        : undefined,
     customerWhatsapp: customerPhone,
     customerEmail: (raw.customerEmail || raw.party_email || party?.email || '').trim() || undefined,
+    customerArea:
+      raw.customerArea || raw.customer_area || party?.area_name || party?.district_name || undefined,
     customerGstin,
     customerAddress: customerAddress || undefined,
     customerShippingAddress:
@@ -282,10 +300,19 @@ export function normalizeBillPrintData(
     paymentMode:
       raw.paymentMode ||
       (raw.payment_status === 'PAID' || balanceDuePaise === 0 ? 'PAID' : 'CREDIT'),
+    paidPaise:
+      raw.paidPaise !== undefined
+        ? Number(raw.paidPaise || 0)
+        : raw.paid_amount_paise !== undefined
+          ? Number(raw.paid_amount_paise || 0)
+          : raw.amount_received_paise !== undefined
+            ? Number(raw.amount_received_paise || 0)
+            : raw.cashTenderedPaise,
     cashTenderedPaise: raw.cashTenderedPaise,
     changeReturnedPaise: raw.changeReturnedPaise,
     balanceDuePaise,
-    transporterName: raw.transporterName || raw.transporter_name,
+    transporterName: raw.transporterName || raw.transporter_name || raw.transportName || raw.transport_name,
+    transportName: raw.transportName || raw.transport_name || raw.transporterName || raw.transporter_name,
     lrNumber: raw.lrNumber || raw.lr_number,
     vehicleNumber: raw.vehicleNumber || raw.vehicle_number,
     dispatchMode: raw.dispatchMode,
@@ -308,16 +335,19 @@ export function normalizeBillPrintData(
 }
 
 /**
- * Generates an A4 commercial PDF Blob (`application/pdf`) for a Tax Invoice or Estimate Memo.
+ * Generates an A4/A5 commercial PDF Blob (`application/pdf`) for a Tax Invoice or Estimate Memo.
  * Strictly English commercial fields only (never includes `marname` or `mar_address`).
  */
 export function generateInvoicePdfBlob(
   invoice: FlexibleInvoicePdfInput | BillPrintData,
   store?: StorePdfProfile | null,
-  party?: Partial<CachedParty> | null
+  party?: Partial<CachedParty> | null,
+  formatOverride?: 'A4' | 'A5'
 ): Blob {
   const { bill, storeMeta } = normalizeInvoicePdfInputData(invoice, store, party);
-  return generateVoucherPdfBlob(bill, 'A4', storeMeta);
+  const resolvedFormat: 'A4' | 'A5' =
+    formatOverride || (bill.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5');
+  return generateVoucherPdfBlob(bill, resolvedFormat, storeMeta);
 }
 
 // Keep internal alias clean for readability while exporting normalizeBillPrintData

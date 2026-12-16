@@ -50,6 +50,22 @@ export interface PrintDispatchResult {
   fallbackSuggested?: boolean;
 }
 
+export function buildVoucherDocumentTitle(
+  voucher: Pick<BillPrintData, 'invoiceType' | 'invoiceNumber' | 'invoiceDate'>
+): string {
+  const isTax = voucher.invoiceType === 'PAKKA_GST';
+  const safeNum =
+    String(voucher.invoiceNumber || (isTax ? 'Document' : '1'))
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || (isTax ? 'Document' : '1');
+  if (!isTax) {
+    const ymMatch = String(voucher.invoiceDate || '').trim().match(/^(\d{4}-\d{2})/);
+    const ym = ymMatch ? ymMatch[1] : new Date().toISOString().slice(0, 7);
+    return `Memo-${ym}-${safeNum}`;
+  }
+  return voucher.invoiceNumber || 'TaxInvoice';
+}
+
 export async function printVoucher(
   voucher: BillPrintData,
   options?: {
@@ -75,7 +91,8 @@ export async function printVoucher(
   try {
     if (format === 'A4' || format === 'A5') {
       const html = buildA4InvoiceHtml(voucher, storeMeta, format);
-      const res = await printHtmlDocumentSafely(html, format, voucher.invoiceNumber);
+      const docTitle = buildVoucherDocumentTitle(voucher);
+      const res = await printHtmlDocumentSafely(html, format, docTitle);
       return {
         ok: res.ok,
         format,
@@ -114,10 +131,13 @@ export function downloadVoucherPdf(
   const isTax = voucher.invoiceType === 'PAKKA_GST';
   const configured = isTax ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
   const pdfFormat: 'A4' | 'A5' =
-    formatOverride || (configured === 'A5' ? 'A5' : 'A4');
+    formatOverride || (configured === 'A5' ? 'A5' : isTax ? 'A4' : 'A5');
   const blob = generateVoucherPdfBlob(voucher, pdfFormat, storeMeta);
   const safeNum = (voucher.invoiceNumber || 'Document').replace(/[^A-Za-z0-9_-]+/g, '_');
-  downloadPdfBlob(blob, `${isTax ? 'TaxInvoice' : 'EstimateMemo'}_${safeNum}_${pdfFormat}.pdf`);
+  const filename = isTax
+    ? `TaxInvoice_${safeNum}_${pdfFormat}.pdf`
+    : `${buildVoucherDocumentTitle(voucher)}.pdf`;
+  downloadPdfBlob(blob, filename);
 }
 
 export async function printCustomerLedgerStatement(

@@ -21,14 +21,17 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData, invalidateFinancialState } from '@/context/MasterDataContext';
 import {
   resolvePartyDispatchContacts,
+  extractPartyPhoneNumbers,
   formatBillDispatchMessage,
   dispatchViaEmail,
+  type PartyPhoneCandidate,
 } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob, type FlexibleInvoicePdfInput } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { printHtmlDocument } from '@/lib/print-engine';
 import { buildAgingReportHtml } from '@/lib/invoice-templates';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 
 export interface AgingRecord {
   party_id: string;
@@ -57,6 +60,7 @@ export interface FollowupBillQueueItem {
   partyId: string;
   partyName: string;
   whatsappNo: string;
+  phoneCandidates?: PartyPhoneCandidate[];
   accountsEmail: string;
   totalPaise: number;
   paidPaise: number;
@@ -169,6 +173,7 @@ function AgingAnalysisPageContent() {
               partyId: inv.party_id,
               partyName: p?.name || 'Party',
               whatsappNo: contacts.whatsappNo,
+              phoneCandidates: extractPartyPhoneNumbers(p, contacts.whatsappNo),
               accountsEmail: contacts.accountsEmail,
               totalPaise: total,
               paidPaise: paid,
@@ -230,6 +235,7 @@ function AgingAnalysisPageContent() {
               partyId: ob.party_id,
               partyName: p?.name || 'Party',
               whatsappNo: contacts.whatsappNo,
+              phoneCandidates: extractPartyPhoneNumbers(p, contacts.whatsappNo),
               accountsEmail: contacts.accountsEmail,
               totalPaise: total,
               paidPaise: paid,
@@ -274,8 +280,17 @@ function AgingAnalysisPageContent() {
     setTimeout(() => setFlashMessage(null), 3500);
   };
 
-  const handleDispatchFollowupWhatsApp = async (row: FollowupBillQueueItem) => {
-    showFlash('Generating & uploading PDF...');
+  const [waMultiState, setWaMultiState] = useState<{
+    row: FollowupBillQueueItem;
+    candidates: PartyPhoneCandidate[];
+  } | null>(null);
+
+  const sendFollowupRowToPhone = async (
+    row: FollowupBillQueueItem,
+    phoneNormalized: string,
+    existingSignedUrl?: string | null
+  ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
+    showFlash(existingSignedUrl ? 'Opening WhatsApp...' : 'Generating & uploading PDF...');
     const pdfBlob = generateInvoicePdfBlob(
       row.invoicePayload || {
         id: row.id,
@@ -283,7 +298,7 @@ function AgingAnalysisPageContent() {
         invoiceDate: row.billDate,
         invoiceType: row.docType,
         customerName: row.partyName,
-        customerWhatsapp: row.whatsappNo || undefined,
+        customerWhatsapp: phoneNormalized || row.whatsappNo || undefined,
         totalPaise: row.totalPaise,
         balanceDuePaise: row.balanceDuePaise,
         is_opening_bill: row.source === 'OPENING_BILL',
@@ -303,7 +318,7 @@ function AgingAnalysisPageContent() {
     const res = await sendDocumentOnWhatsApp({
       storeId: activeStoreId,
       storeName: activeStoreName,
-      phone: row.whatsappNo,
+      phone: phoneNormalized,
       partyId: row.partyId,
       partyName: row.partyName,
       docId: row.id,
@@ -313,18 +328,36 @@ function AgingAnalysisPageContent() {
       invoiceIds: row.source === 'LIVE_INVOICE' && isValidUUID(row.id) ? [row.id] : [],
       summaryLines,
       pdfBlob,
+      existingSignedUrl,
       onProgress: (m) => showFlash(m),
     });
 
     if (!res.ok) {
       showFlash(res.error || 'Could not dispatch WhatsApp follow-up.');
-      return;
+      return { ok: false, error: res.error };
     }
     showFlash(
       res.popupBlocked
         ? `PDF uploaded for ${row.partyName} — click Open WhatsApp or Copy PDF Link in the popup banner.`
         : `✓ Uploaded PDF & opened WhatsApp reminder for ${row.partyName} with 30-day link.`
     );
+    return {
+      ok: true,
+      signedUrl: res.signedUrl,
+      popupBlocked: res.popupBlocked,
+    };
+  };
+
+  const handleDispatchFollowupWhatsApp = async (row: FollowupBillQueueItem) => {
+    const candidates =
+      row.phoneCandidates && row.phoneCandidates.length > 0
+        ? row.phoneCandidates
+        : extractPartyPhoneNumbers({ whatsapp_no: row.whatsappNo });
+    if (candidates.length > 1) {
+      setWaMultiState({ row, candidates });
+      return;
+    }
+    await sendFollowupRowToPhone(row, candidates[0]?.normalized || row.whatsappNo);
   };
 
   const handleDispatchFollowupEmail = (row: FollowupBillQueueItem) => {
@@ -715,6 +748,22 @@ function AgingAnalysisPageContent() {
           }}
         />
       )}
+      <WhatsAppMultiNumberModal
+        isOpen={Boolean(waMultiState)}
+        partyName={waMultiState?.row.partyName || 'Customer'}
+        docLabel={
+          waMultiState
+            ? `${waMultiState.row.docType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${waMultiState.row.docNumber}`
+            : 'Document'
+        }
+        candidates={waMultiState?.candidates || []}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          waMultiState
+            ? sendFollowupRowToPhone(waMultiState.row, phone, existingSignedUrl)
+            : Promise.resolve({ ok: false, error: 'Missing row' })
+        }
+        onClose={() => setWaMultiState(null)}
+      />
     </div>
   );
 }

@@ -50,6 +50,34 @@ export default function QuickCreateProductModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const nameRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  const handleQuickFormKeyDown = (e: React.KeyboardEvent<HTMLFormElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      void handleSubmit();
+      return;
+    }
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    const target = e.target as HTMLElement;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+    e.preventDefault();
+    const formEl = formRef.current;
+    if (!formEl) return;
+    const focusables = Array.from(
+      formEl.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        'input:not([disabled]):not([type="hidden"]), select:not([disabled])'
+      )
+    ).filter((el) => el.offsetParent !== null);
+    const idx = focusables.indexOf(target);
+    if (idx >= 0 && idx + 1 < focusables.length) {
+      const next = focusables[idx + 1];
+      next.focus();
+      if (next instanceof HTMLInputElement) next.select();
+    } else {
+      void handleSubmit();
+    }
+  };
 
   useEffect(() => {
     setTimeout(() => {
@@ -187,7 +215,7 @@ export default function QuickCreateProductModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-4 space-y-3 text-xs">
+        <form ref={formRef} onSubmit={handleSubmit} onKeyDown={handleQuickFormKeyDown} className="p-4 space-y-3 text-xs">
           {errorMsg && (
             <div className="bg-red-50 border border-red-200 text-red-800 px-3 py-2 rounded font-semibold text-xs">
               {errorMsg}

@@ -216,6 +216,7 @@ export interface PartyContactPerson {
 }
 
 export interface PartyContactsJson {
+  phones?: string[];
   owner?: PartyContactPerson;
   contact_person?: PartyContactPerson;
   accounts_person?: PartyContactPerson;
@@ -336,6 +337,7 @@ export interface CachedParty {
   area_id?: string;
   area_name?: string;
   booking_station?: string;
+  transport_name?: string;
   billing_address?: string;
   shipping_same_as_billing?: boolean;
   shipping_address?: string;
@@ -990,9 +992,19 @@ export function sanitizePartyPayload(
   const followupDays = Math.max(0, Math.trunc(sanitizeNumber(party?.followup_days, 0)));
 
   const partyName = String(party?.name || '').trim() || 'Unnamed Party';
+  const rawDisplayName = String(party?.display_name || '').trim();
+  const resolvedDisplayName =
+    rawDisplayName && rawDisplayName !== partyName
+      ? rawDisplayName
+      : party?.trade_name && String(party.trade_name).trim() !== partyName
+      ? String(party.trade_name).trim()
+      : null;
   const partyCode = String(party?.code || party?.ac_code || '').trim() || `CUST-${Date.now().toString().slice(-4)}`;
   const partyType = party?.party_type || party?.account_type || 'CUSTOMER';
   const accountType = party?.account_type || party?.party_type || 'CUSTOMER';
+
+  const resolvedTransportName =
+    String(party?.transport_name || party?.logistics_details?.transporter_name || '').trim() || null;
 
   return sanitizeSupabaseUpsertPayload({
     id: isValidUUID(party?.id) ? party.id : generateUUID(),
@@ -1001,9 +1013,9 @@ export function sanitizePartyPayload(
     ac_code: party?.ac_code || null,
     short_code: party?.short_code || null,
     name: partyName,
-    display_name: party?.display_name || party?.trade_name || partyName,
+    display_name: resolvedDisplayName,
     legal_name: party?.legal_name || partyName,
-    trade_name: party?.trade_name || party?.display_name || partyName,
+    trade_name: resolvedDisplayName || partyName,
     party_type: partyType,
     account_type: accountType,
     group_name:
@@ -1049,6 +1061,7 @@ export function sanitizePartyPayload(
     area_name: party?.area_name || null,
     booking_station:
       party?.booking_station || party?.logistics_details?.booking_station || null,
+    transport_name: resolvedTransportName,
     opening_balance_paise: signedOpeningPaise,
     opening_balance_type: party?.opening_balance_type || 'DR',
     credit_limit_paise: creditLimitPaise,
@@ -1068,7 +1081,10 @@ export function sanitizePartyPayload(
     pricing_tier: party?.pricing_tier || 'RETAILER',
     contacts_json: party?.contacts_json || {},
     bank_details: party?.bank_details || {},
-    logistics_details: party?.logistics_details || {},
+    logistics_details: {
+      ...(party?.logistics_details || {}),
+      transporter_name: resolvedTransportName || undefined,
+    },
     site_details: Array.isArray(party?.site_details) ? party.site_details : [],
     other_details: party?.other_details || {},
     documents_meta: Array.isArray(party?.documents_meta) ? party.documents_meta : [],
@@ -2332,7 +2348,10 @@ export async function syncMasterDataFromSupabase(
           ac_code: row.ac_code || undefined,
           short_code: row.short_code || undefined,
           name: row.name,
-          display_name: row.display_name || row.trade_name || row.name,
+          display_name:
+            row.display_name && String(row.display_name).trim() !== String(row.name).trim()
+              ? String(row.display_name).trim()
+              : undefined,
           legal_name: row.legal_name || row.name,
           trade_name: row.trade_name || row.display_name || row.name,
           gst_status: row.gst_status || 'ACTIVE',
@@ -2376,6 +2395,8 @@ export async function syncMasterDataFromSupabase(
           area_id: row.area_id || undefined,
           area_name: row.area_name || undefined,
           booking_station: row.booking_station || undefined,
+          transport_name:
+            row.transport_name || row.logistics_details?.transporter_name || undefined,
           opening_balance_paise: rawOpening,
           opening_balance_type: row.opening_balance_type === 'CR' || rawOpening < 0 ? 'CR' : 'DR',
           credit_limit_paise: Number(row.credit_limit_paise || 0),
@@ -3353,4 +3374,133 @@ export async function clearDuplicateBillingDraft(): Promise<void> {
   } catch (e) {
     // Ignore
   }
+}
+
+export async function upsertAreaAutoSave(
+  storeId: string,
+  rawName: string,
+  options?: {
+    city?: string | null;
+    districtName?: string | null;
+    existingAreas?: CachedArea[];
+  }
+): Promise<{ area: CachedArea | null; created: boolean }> {
+  const cleanName = String(rawName || '').trim();
+  if (!cleanName || !storeId) return { area: null, created: false };
+
+  const localMatch = (options?.existingAreas || []).find(
+    (a) => a.name.trim().toLowerCase() === cleanName.toLowerCase()
+  );
+  if (localMatch) {
+    return { area: localMatch, created: false };
+  }
+
+  if (
+    !isSupabaseConfigured() ||
+    !supabase ||
+    (typeof navigator !== 'undefined' && !navigator.onLine)
+  ) {
+    return { area: null, created: false };
+  }
+
+  // Escape wildcard chars cleanly for case-insensitive exact match
+  const escaped = cleanName.replace(/[%_]/g, (m) => `\\${m}`);
+  const { data: existingRows, error: findErr } = await supabase
+    .from('areas')
+    .select('id, store_id, district_id, code, name, city, assigned_salesman, route_sequence, is_active')
+    .eq('store_id', storeId)
+    .is('deleted_at', null)
+    .ilike('name', escaped)
+    .limit(1);
+
+  if (!findErr && existingRows && existingRows.length > 0) {
+    const row: any = existingRows[0];
+    return {
+      area: {
+        id: row.id,
+        store_id: row.store_id,
+        district_id: row.district_id || undefined,
+        code: row.code || '',
+        name: row.name,
+        city: row.city || undefined,
+        assigned_salesman: row.assigned_salesman || undefined,
+        route_sequence: row.route_sequence ?? 1,
+        is_active: row.is_active !== false,
+      },
+      created: false,
+    };
+  }
+
+  const slug =
+    cleanName
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 10) || 'AREA';
+  const suffix = Math.random().toString(36).slice(2, 6).toUpperCase();
+  const candidateId = generateUUID();
+  const candidateCode = `AREA-${slug}-${suffix}`;
+
+  const { data: inserted, error: insertErr } = await supabase
+    .from('areas')
+    .insert({
+      id: candidateId,
+      store_id: storeId,
+      code: candidateCode,
+      name: cleanName,
+      city: options?.city || options?.districtName || null,
+      is_active: true,
+    })
+    .select('id, store_id, district_id, code, name, city, assigned_salesman, route_sequence, is_active')
+    .maybeSingle();
+
+  if (insertErr) {
+    if (insertErr.code === '23505') {
+      const { data: retryRows } = await supabase
+        .from('areas')
+        .select('id, store_id, district_id, code, name, city, assigned_salesman, route_sequence, is_active')
+        .eq('store_id', storeId)
+        .is('deleted_at', null)
+        .ilike('name', escaped)
+        .limit(1);
+      if (retryRows && retryRows.length > 0) {
+        const r: any = retryRows[0];
+        return {
+          area: {
+            id: r.id,
+            store_id: r.store_id,
+            district_id: r.district_id || undefined,
+            code: r.code || '',
+            name: r.name,
+            city: r.city || undefined,
+            assigned_salesman: r.assigned_salesman || undefined,
+            route_sequence: r.route_sequence ?? 1,
+            is_active: r.is_active !== false,
+          },
+          created: false,
+        };
+      }
+    }
+    throw new Error(formatUserError(insertErr).message);
+  }
+
+  if (inserted) {
+    const r: any = inserted;
+    return {
+      area: {
+        id: r.id,
+        store_id: r.store_id,
+        district_id: r.district_id || undefined,
+        district_name: options?.districtName || undefined,
+        code: r.code || candidateCode,
+        name: r.name,
+        city: r.city || undefined,
+        assigned_salesman: r.assigned_salesman || undefined,
+        route_sequence: r.route_sequence ?? 1,
+        is_active: r.is_active !== false,
+      },
+      created: true,
+    };
+  }
+
+  return { area: null, created: false };
 }

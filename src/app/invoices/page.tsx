@@ -42,7 +42,10 @@ import { paymentPayloadSchema, formatZodError } from '@/lib/validators';
 import { BillPrintData } from '@/lib/printer';
 import {
   dispatchViaEmail,
+  extractPartyPhoneNumbers,
+  formatPartyPhoneList,
   resolvePartyDispatchContacts,
+  type PartyPhoneCandidate,
 } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
@@ -54,6 +57,7 @@ import {
 } from '@/lib/followup-message';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
 import ScanBillModal from '@/components/ScanBillModal';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 import {
   isValidUUID,
   getAllOfflineInvoices,
@@ -111,9 +115,12 @@ export interface MasterInvoiceRecord {
   due_date?: string;
   party_id: string;
   party_name: string;
+  party_display_name?: string;
   party_code?: string;
   party_phone?: string;
   party_whatsapp?: string;
+  party_phones?: string[];
+  party_phone_candidates?: PartyPhoneCandidate[];
   party_email?: string;
   party_followup_days?: number;
   party_credit_days?: number;
@@ -125,6 +132,7 @@ export interface MasterInvoiceRecord {
   last_followup_note?: string | null;
   party_district?: string;
   party_area?: string;
+  party_transport_name?: string;
   party_balance_paise?: number;
   subtotal_paise: number;
   discount_paise: number;
@@ -145,6 +153,8 @@ export interface MasterInvoiceRecord {
   last_printed_at?: string;
   status: 'ACTIVE' | 'VOIDED' | 'CANCELLED';
   transporter_name?: string;
+  transport_name?: string;
+  packed_by?: string;
   lr_number?: string;
   vehicle_number?: string;
   freight_charges_paise?: number;
@@ -184,6 +194,9 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
   const balPaise = Number(row.balance_amount_paise ?? row.balance_due_paise) || 0;
   const todayStr = getLocalISODate();
 
+  const phoneList = formatPartyPhoneList(party);
+  const phoneCandidates = extractPartyPhoneNumbers(party);
+
   return {
     id: row.id,
     store_id: row.store_id,
@@ -193,9 +206,12 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     due_date: row.due_date,
     party_id: row.party_id,
     party_name: party?.name || (row.party_id ? 'Party' : 'Counter Cash'),
+    party_display_name: party?.display_name || undefined,
     party_code: party?.ac_code || party?.code,
     party_phone: contacts.whatsappNo || party?.phone,
     party_whatsapp: contacts.whatsappNo || undefined,
+    party_phones: phoneList,
+    party_phone_candidates: phoneCandidates,
     party_email: contacts.accountsEmail || undefined,
     party_followup_days: followupDays,
     party_credit_days: Number(party?.credit_limit_days ?? party?.credit_days ?? 30),
@@ -206,6 +222,7 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     last_followup_note: row.last_followup_note || null,
     party_district: party?.main_area || party?.district_name,
     party_area: party?.area_name,
+    party_transport_name: party?.transport_name || party?.logistics_details?.transporter_name || undefined,
     party_balance_paise: party?.current_balance_paise || 0,
     subtotal_paise: Number(row.subtotal_paise) || Number(row.total_paise) || 0,
     discount_paise: Number(row.discount_paise) || 0,
@@ -225,7 +242,9 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     print_count: Number(row.print_count) || 0,
     last_printed_at: row.last_printed_at,
     status: row.status || 'ACTIVE',
-    transporter_name: row.transporter_name,
+    transporter_name: row.transport_name || row.transporter_name || party?.transport_name || undefined,
+    transport_name: row.transport_name || row.transporter_name || party?.transport_name || undefined,
+    packed_by: row.packed_by || undefined,
     lr_number: row.lr_number,
     vehicle_number: row.vehicle_number,
     freight_charges_paise: Number(row.freight_charges_paise) || 0,
@@ -383,7 +402,7 @@ function InvoicesPageContent() {
             .from('invoices')
             .select(`
               *,
-              party:parties(id, name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
+              party:parties(id, name, display_name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, transport_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
               invoice_items(*),
               bill_payments(*)
             `)
@@ -448,9 +467,12 @@ function InvoicesPageContent() {
                   due_date: ob.due_date || ob.bill_date,
                   party_id: ob.party_id,
                   party_name: p?.name || 'Party',
+                  party_display_name: p?.display_name || undefined,
                   party_code: p?.ac_code || p?.code,
                   party_phone: contacts.whatsappNo || p?.phone,
                   party_whatsapp: contacts.whatsappNo || undefined,
+                  party_phones: formatPartyPhoneList(p),
+                  party_phone_candidates: extractPartyPhoneNumbers(p),
                   party_email: contacts.accountsEmail || undefined,
                   party_followup_days: fDays,
                   party_credit_days: Number(p?.credit_limit_days ?? p?.credit_days ?? 30),
@@ -909,10 +931,21 @@ function InvoicesPageContent() {
               },
             ];
 
+      const resolvedTransport =
+        inv.transport_name || inv.transporter_name || inv.party_transport_name || undefined;
+      const invoiceTimeStr = inv.created_at
+        ? new Date(inv.created_at).toLocaleTimeString('en-IN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true,
+          })
+        : undefined;
+
       return {
         invoiceNumber: inv.invoice_number,
         invoiceType: inv.invoice_type,
         invoiceDate: inv.invoice_date,
+        invoiceTime: invoiceTimeStr,
         storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
         storeAddress: activeStore?.full_address || fallbackAddress,
         storePhone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
@@ -920,6 +953,8 @@ function InvoicesPageContent() {
         customerName: inv.party_name,
         customerPhone: inv.party_phone,
         customerWhatsapp: inv.party_whatsapp || inv.party_phone,
+        customerPhones: inv.party_phones,
+        customerArea: inv.party_area || inv.party_district,
         customerEmail: inv.party_email,
         isDuplicate: opts?.isDuplicate ?? false,
         printCount: opts?.printCount ?? inv.print_count,
@@ -932,11 +967,14 @@ function InvoicesPageContent() {
         cgstPaise: isTax ? inv.cgst_paise : 0,
         sgstPaise: isTax ? inv.sgst_paise : 0,
         igstPaise: isTax ? inv.igst_paise : 0,
-        roundOffPaise: inv.round_off_paise,
+        roundOffPaise: 0,
         totalPaise: inv.total_paise,
         paymentMode: inv.payment_status === 'PAID' ? 'PAID' : 'CREDIT',
+        paidPaise: inv.paid_amount_paise || 0,
         balanceDuePaise: inv.balance_amount_paise,
-        transporterName: inv.transporter_name,
+        transporterName: resolvedTransport,
+        transportName: resolvedTransport,
+        packedBy: inv.packed_by,
         lrNumber: inv.lr_number,
         vehicleNumber: inv.vehicle_number,
       };
@@ -1267,16 +1305,16 @@ function InvoicesPageContent() {
     []
   );
 
-  const handleSendWhatsAppReminder = async (inv: MasterInvoiceRecord, overridePhone?: string) => {
-    const rawPhone = overridePhone ?? inv.party_whatsapp ?? inv.party_phone;
-    const cleanPhone = sanitizeWhatsAppNumber(rawPhone);
-    if (!cleanPhone) {
-      setReminderWhatsappInput('');
-      setReminderModalInvoice(inv);
-      showFlash('No WhatsApp number on file — enter it inside the reminder dialog to send.', 'warning');
-      return;
-    }
+  const [waMultiModalState, setWaMultiModalState] = useState<{
+    inv: MasterInvoiceRecord;
+    candidates: PartyPhoneCandidate[];
+  } | null>(null);
 
+  const dispatchInvoicePdfToPhone = async (
+    inv: MasterInvoiceRecord,
+    cleanPhone: string,
+    existingSignedUrl?: string | null
+  ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
     const storeId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
     const storeName = activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name;
     const billPrintData = buildMasterInvoicePrintData(inv);
@@ -1295,7 +1333,7 @@ function InvoicesPageContent() {
       summaryLines.push(`Due Date: ${inv.due_date}`);
     }
 
-    showFlash('Generating & uploading PDF...');
+    showFlash(existingSignedUrl ? 'Opening WhatsApp...' : 'Generating & uploading PDF...');
     const res = await sendDocumentOnWhatsApp({
       storeId,
       storeName,
@@ -1309,13 +1347,14 @@ function InvoicesPageContent() {
       invoiceIds: followupPayload?.invoiceIds || (!inv.is_opening_bill && isValidUUID(inv.id) ? [inv.id] : []),
       summaryLines,
       pdfBlob,
+      existingSignedUrl,
       queryClient,
       onProgress: (m) => showFlash(m),
     });
 
     if (!res.ok) {
       showFlash(res.error || 'Could not upload PDF or open WhatsApp.', 'error');
-      return;
+      return { ok: false, error: res.error };
     }
 
     applyFollowupBadgeUpdate(inv.party_id, res.followupAt || new Date().toISOString(), 'WHATSAPP');
@@ -1325,6 +1364,44 @@ function InvoicesPageContent() {
     } else {
       showFlash(`✓ Uploaded PDF & opened WhatsApp for ${inv.party_name} with 30-day link.`);
     }
+    return {
+      ok: true,
+      signedUrl: res.signedUrl,
+      popupBlocked: res.popupBlocked,
+    };
+  };
+
+  const handleSendWhatsAppReminder = async (inv: MasterInvoiceRecord, overridePhone?: string) => {
+    if (!overridePhone) {
+      const candidates =
+        inv.party_phone_candidates && inv.party_phone_candidates.length > 0
+          ? inv.party_phone_candidates
+          : extractPartyPhoneNumbers({
+              whatsapp_no: inv.party_whatsapp,
+              phone: inv.party_phone,
+            });
+      if (candidates.length === 0) {
+        setReminderWhatsappInput('');
+        setReminderModalInvoice(inv);
+        showFlash('No WhatsApp number on file — enter it inside the reminder dialog to send.', 'warning');
+        return;
+      }
+      if (candidates.length > 1) {
+        setWaMultiModalState({ inv, candidates });
+        return;
+      }
+      await dispatchInvoicePdfToPhone(inv, candidates[0].normalized);
+      return;
+    }
+
+    const cleanPhone = sanitizeWhatsAppNumber(overridePhone);
+    if (!cleanPhone) {
+      setReminderWhatsappInput('');
+      setReminderModalInvoice(inv);
+      showFlash('No WhatsApp number on file — enter it inside the reminder dialog to send.', 'warning');
+      return;
+    }
+    await dispatchInvoicePdfToPhone(inv, cleanPhone);
   };
 
   const handleSaveReminderWhatsappAndSend = async (inv: MasterInvoiceRecord) => {
@@ -3248,6 +3325,23 @@ function InvoicesPageContent() {
           );
           void fetchInvoices();
         }}
+      />
+      {/* Multi-Number WhatsApp Picker Modal */}
+      <WhatsAppMultiNumberModal
+        isOpen={Boolean(waMultiModalState)}
+        partyName={waMultiModalState?.inv.party_name || 'Customer'}
+        docLabel={
+          waMultiModalState
+            ? `${waMultiModalState.inv.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${waMultiModalState.inv.invoice_number}`
+            : 'Document'
+        }
+        candidates={waMultiModalState?.candidates || []}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          waMultiModalState
+            ? dispatchInvoicePdfToPhone(waMultiModalState.inv, phone, existingSignedUrl)
+            : Promise.resolve({ ok: false, error: 'Missing invoice' })
+        }
+        onClose={() => setWaMultiModalState(null)}
       />
     </div>
   );

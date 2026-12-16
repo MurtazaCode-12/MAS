@@ -16,6 +16,108 @@ import {
   type SendDocumentOnWhatsAppResult,
 } from './whatsapp-share';
 
+export interface PartyPhoneCandidate {
+  raw: string;
+  normalized: string;
+  display: string;
+}
+
+function formatReadableIndianPhone(normalized: string, raw: string): string {
+  if (/^91\d{10}$/.test(normalized)) {
+    const local = normalized.slice(2);
+    return `+91 ${local.slice(0, 5)} ${local.slice(5)}`;
+  }
+  return raw.trim() || normalized;
+}
+
+export function extractPartyPhoneNumbers(
+  party?: Partial<CachedParty> | {
+    whatsapp_no?: string | null;
+    phone?: string | null;
+    customerWhatsapp?: string | null;
+    customerPhone?: string | null;
+    customerPhones?: string[] | null;
+    party_whatsapp?: string | null;
+    party_phone?: string | null;
+    contacts_json?: any;
+  } | null,
+  extraPhone?: string | null
+): PartyPhoneCandidate[] {
+  const rawPool: string[] = [];
+  if (extraPhone) rawPool.push(extraPhone);
+  if (!party) {
+    return buildUniquePhoneCandidates(rawPool);
+  }
+  const anyP = party as any;
+  if (anyP.whatsapp_no) rawPool.push(String(anyP.whatsapp_no));
+  if (anyP.phone) rawPool.push(String(anyP.phone));
+  if (anyP.party_whatsapp) rawPool.push(String(anyP.party_whatsapp));
+  if (anyP.party_phone) rawPool.push(String(anyP.party_phone));
+  if (anyP.customerWhatsapp) rawPool.push(String(anyP.customerWhatsapp));
+  if (anyP.customerPhone) rawPool.push(String(anyP.customerPhone));
+  if (Array.isArray(anyP.customerPhones)) {
+    for (const ph of anyP.customerPhones) {
+      if (ph) rawPool.push(String(ph));
+    }
+  }
+  const cj = anyP.contacts_json;
+  if (cj && typeof cj === 'object') {
+    if (Array.isArray(cj.phones)) {
+      for (const ph of cj.phones) {
+        if (ph) rawPool.push(String(ph));
+      }
+    }
+    if (cj.owner?.contact) rawPool.push(String(cj.owner.contact));
+    if (cj.contact_person?.contact) rawPool.push(String(cj.contact_person.contact));
+    if (cj.accounts_person?.contact) rawPool.push(String(cj.accounts_person.contact));
+  }
+  return buildUniquePhoneCandidates(rawPool);
+}
+
+function buildUniquePhoneCandidates(rawPool: string[]): PartyPhoneCandidate[] {
+  const seen = new Set<string>();
+  const out: PartyPhoneCandidate[] = [];
+  for (const item of rawPool) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const normalized = sanitizeWhatsAppPhone(trimmed);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push({
+      raw: trimmed,
+      normalized,
+      display: formatReadableIndianPhone(normalized, trimmed),
+    });
+  }
+  return out;
+}
+
+export function formatPartyPhoneList(
+  party?: Parameters<typeof extractPartyPhoneNumbers>[0],
+  extraPhone?: string | null
+): string[] {
+  return extractPartyPhoneNumbers(party, extraPhone).map((c) => {
+    const digits = c.normalized;
+    return digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : c.raw || digits;
+  });
+}
+
+export function extractEditableContactPhones(party?: Partial<CachedParty> | null): string[] {
+  if (!party) return [];
+  const cj = party.contacts_json || {};
+  const candidates = extractPartyPhoneNumbers(party);
+  const primaryNorm = sanitizeWhatsAppPhone(party.whatsapp_no || party.phone || '');
+  const list = candidates
+    .filter((c) => !primaryNorm || c.normalized !== primaryNorm || candidates.length === 1)
+    .map((c) => (c.normalized.length === 12 && c.normalized.startsWith('91') ? c.normalized.slice(2) : c.raw));
+
+  // Avoid repeating primary when user edits multi-contact array separately
+  if (Array.isArray(cj.phones) && cj.phones.length > 0 && primaryNorm) {
+    return list.filter((ph) => sanitizeWhatsAppPhone(ph) !== primaryNorm);
+  }
+  return list.filter((ph) => sanitizeWhatsAppPhone(ph) !== primaryNorm);
+}
+
 export function resolvePartyDispatchContacts(party?: Partial<CachedParty> | null): {
   whatsappNo: string;
   accountsEmail: string;
@@ -23,12 +125,11 @@ export function resolvePartyDispatchContacts(party?: Partial<CachedParty> | null
   if (!party) {
     return { whatsappNo: '', accountsEmail: '' };
   }
+  const allPhones = extractPartyPhoneNumbers(party);
   const whatsappNo = (
     party.whatsapp_no ||
     party.phone ||
-    party.contacts_json?.owner?.contact ||
-    party.contacts_json?.contact_person?.contact ||
-    party.contacts_json?.accounts_person?.contact ||
+    allPhones[0]?.raw ||
     ''
   ).trim();
 
@@ -159,15 +260,20 @@ export interface WhatsAppPdfDispatchResult {
 }
 
 export function buildBillPdfFilename(
-  bill: Pick<BillPrintData, 'invoiceType' | 'invoiceNumber'>,
+  bill: Pick<BillPrintData, 'invoiceType' | 'invoiceNumber' | 'invoiceDate'>,
   format: PdfPageFormat = 'A4'
 ): string {
   const isTax = bill.invoiceType === 'PAKKA_GST';
   const safeNum =
-    String(bill.invoiceNumber || 'Document')
+    String(bill.invoiceNumber || (isTax ? 'Document' : '1'))
       .replace(/[^A-Za-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'Document';
-  return `${isTax ? 'TaxInvoice' : 'EstimateMemo'}_${safeNum}_${format}.pdf`;
+      .replace(/^-+|-+$/g, '') || (isTax ? 'Document' : '1');
+  if (!isTax) {
+    const ymMatch = String(bill.invoiceDate || '').trim().match(/^(\d{4}-\d{2})/);
+    const ym = ymMatch ? ymMatch[1] : new Date().toISOString().slice(0, 7);
+    return `Memo-${ym}-${safeNum}.pdf`;
+  }
+  return `TaxInvoice_${safeNum}_${format}.pdf`;
 }
 
 export function resolveBillPdfFormat(
@@ -197,6 +303,7 @@ export async function dispatchBillWithPdfViaWhatsApp(opts: {
   formatOverride?: PdfPageFormat;
   storeMeta?: EscPosStoreInfo;
   store?: StorePdfProfile | null;
+  existingSignedUrl?: string | null;
   onProgress?: (msg: string) => void;
 }): Promise<WhatsAppPdfDispatchResult> {
   const isTax = opts.bill.invoiceType === 'PAKKA_GST';
@@ -215,7 +322,7 @@ export async function dispatchBillWithPdfViaWhatsApp(opts: {
     state_code: opts.storeMeta?.stateCode || safeBill.customerStateCode,
   };
 
-  const pdfBlob = generateInvoicePdfBlob(safeBill, storeProfile);
+  const pdfBlob = generateInvoicePdfBlob(safeBill, storeProfile, null, pdfFormat);
   const targetPhone = sanitizeWhatsAppPhone(
     opts.phone ?? safeBill.customerWhatsapp ?? safeBill.customerPhone
   );
@@ -243,6 +350,7 @@ export async function dispatchBillWithPdfViaWhatsApp(opts: {
     amountFormatted: formatINR(safeBill.totalPaise),
     summaryLines,
     pdfBlob,
+    existingSignedUrl: opts.existingSignedUrl,
     onProgress: opts.onProgress,
   });
 

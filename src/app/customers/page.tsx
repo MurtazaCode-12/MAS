@@ -35,10 +35,11 @@ import { CachedParty, PartyOpeningBill, addCachedParty, saveDuplicateBillingDraf
 import { formatUserError } from '@/lib/format-user-error';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR, toPaise, toRupees, paiseToDecimalString } from '@/lib/money';
-import { dispatchViaEmail } from '@/lib/dispatch-utils';
+import { dispatchViaEmail, extractPartyPhoneNumbers, formatPartyPhoneList, type PartyPhoneCandidate } from '@/lib/dispatch-utils';
 import { printCustomerLedgerStatement } from '@/lib/print-dispatcher';
 import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp, sanitizeStorageDocNumber } from '@/lib/whatsapp-share';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 import {
   buildFollowupMessage,
   formatFollowupTimestamp,
@@ -53,7 +54,6 @@ import { buildAreaLookupMap, normalizeRouteAreaIds, partyMatchesRoute } from '@/
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
 import PartyMasterEditor from '@/components/customers/PartyMasterEditor';
-import PartyLogoAvatar from '@/components/customers/PartyLogoAvatar';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import EmptyState from '@/components/ui/EmptyState';
 import ActiveFilterChips from '@/components/ui/ActiveFilterChips';
@@ -795,23 +795,18 @@ function CustomersPageContent() {
   );
 
   const [isSendingLedgerWhatsapp, setIsSendingLedgerWhatsapp] = useState(false);
+  const [waMultiCandidates, setWaMultiCandidates] = useState<PartyPhoneCandidate[]>([]);
+  const [showWaMultiModal, setShowWaMultiModal] = useState(false);
 
-  const handleDispatchLedgerWhatsApp = useCallback(
-    async (overridePhone?: string) => {
-      if (!selectedParty || isSendingLedgerWhatsapp) return;
-      if (!canDispatchWhatsApp) {
-        setFlashMessage('WhatsApp dispatch is disabled for this store by Platform Admin.');
-        setTimeout(() => setFlashMessage(null), 3500);
-        return;
-      }
-      const rawPhone = overridePhone ?? resolveFollowupWhatsAppTarget(selectedParty);
-      const cleanPhone = sanitizeWhatsAppNumber(rawPhone);
+  const sendLedgerPdfToSpecificPhone = useCallback(
+    async (
+      targetPhone: string,
+      existingSignedUrl?: string | null
+    ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
+      if (!selectedParty) return { ok: false, error: 'No party selected.' };
+      const cleanPhone = sanitizeWhatsAppNumber(targetPhone);
       if (!cleanPhone) {
-        setWhatsappPromptInput('');
-        setShowWhatsappPrompt(true);
-        setFlashMessage('No WhatsApp number on file. Add it below to send the statement PDF & follow-up.');
-        setTimeout(() => setFlashMessage(null), 4000);
-        return;
+        return { ok: false, error: 'Invalid 10-digit WhatsApp mobile number.' };
       }
 
       const scopeLabelText =
@@ -845,7 +840,7 @@ function CustomersPageContent() {
       }
 
       setIsSendingLedgerWhatsapp(true);
-      setFlashMessage('Generating & uploading Statement PDF...');
+      setFlashMessage(existingSignedUrl ? 'Opening WhatsApp...' : 'Generating & uploading Statement PDF...');
       try {
         const pdfBlob = generatePartyStatementPdfBlob(
           selectedParty,
@@ -886,6 +881,7 @@ function CustomersPageContent() {
           invoiceIds,
           summaryLines,
           pdfBlob,
+          existingSignedUrl,
           queryClient,
           onProgress: (m) => setFlashMessage(m),
         });
@@ -913,14 +909,18 @@ function CustomersPageContent() {
           );
         }
         setTimeout(() => setFlashMessage(null), 5000);
+        return {
+          ok: res.ok,
+          signedUrl: res.signedUrl,
+          error: res.error,
+          popupBlocked: res.popupBlocked,
+        };
       } finally {
         setIsSendingLedgerWhatsapp(false);
       }
     },
     [
       selectedParty,
-      isSendingLedgerWhatsapp,
-      canDispatchWhatsApp,
       ledgerScope,
       totalOutstandingDuePaise,
       closingBalance,
@@ -936,6 +936,50 @@ function CustomersPageContent() {
       activeStoreName,
       queryClient,
       setPartiesState,
+    ]
+  );
+
+  const handleDispatchLedgerWhatsApp = useCallback(
+    async (overridePhone?: string) => {
+      if (!selectedParty || isSendingLedgerWhatsapp) return;
+      if (!canDispatchWhatsApp) {
+        setFlashMessage('WhatsApp dispatch is disabled for this store by Platform Admin.');
+        setTimeout(() => setFlashMessage(null), 3500);
+        return;
+      }
+      if (!overridePhone) {
+        const candidates = extractPartyPhoneNumbers(selectedParty);
+        if (candidates.length === 0) {
+          setWhatsappPromptInput('');
+          setShowWhatsappPrompt(true);
+          setFlashMessage('No WhatsApp number on file. Add it below to send the statement PDF & follow-up.');
+          setTimeout(() => setFlashMessage(null), 4000);
+          return;
+        }
+        if (candidates.length > 1) {
+          setWaMultiCandidates(candidates);
+          setShowWaMultiModal(true);
+          return;
+        }
+        await sendLedgerPdfToSpecificPhone(candidates[0].normalized);
+        return;
+      }
+
+      const cleanPhone = sanitizeWhatsAppNumber(overridePhone);
+      if (!cleanPhone) {
+        setWhatsappPromptInput('');
+        setShowWhatsappPrompt(true);
+        setFlashMessage('No WhatsApp number on file. Add it below to send the statement PDF & follow-up.');
+        setTimeout(() => setFlashMessage(null), 4000);
+        return;
+      }
+      await sendLedgerPdfToSpecificPhone(cleanPhone);
+    },
+    [
+      selectedParty,
+      isSendingLedgerWhatsapp,
+      canDispatchWhatsApp,
+      sendLedgerPdfToSpecificPhone,
     ]
   );
 
@@ -1122,13 +1166,8 @@ function CustomersPageContent() {
               }`}
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <PartyLogoAvatar
-                  name={party.display_name || party.name}
-                  logoUrl={party.logo_url}
-                  sizePx={36}
-                />
                 <div className="min-w-0">
-                  <div className="font-semibold text-[#0F172A] flex items-center gap-1.5 text-[13px] lg:text-xs">
+                  <div className="font-semibold text-[#0F172A] flex items-center gap-1.5 text-[14px] lg:text-[13px]">
                     <span className="truncate">{party.name}</span>
                     {(party.is_blacklisted || party.account_status === 'BLACKLISTED') && (
                       <span className="bg-[#FEF2F2] text-[#B91C1C] border border-red-200 text-[10px] px-1.5 py-0.2 rounded font-semibold shrink-0">BL</span>
@@ -1138,7 +1177,12 @@ function CustomersPageContent() {
                     )}
                   </div>
                   <div className="text-[11px] text-[#475569] truncate mt-0.5">
-                    {partyArea || (party.ac_code || party.code ? `#${party.ac_code || party.code}` : 'General')}
+                    {[
+                      party.display_name && party.display_name !== party.name ? party.display_name : null,
+                      partyArea || 'General',
+                    ]
+                      .filter(Boolean)
+                      .join(' • ')}
                   </div>
                 </div>
               </div>
@@ -1272,24 +1316,16 @@ function CustomersPageContent() {
                   >
                     <ArrowLeftRight className="w-4 h-4 text-[#2563EB]" />
                   </button>
-                  <PartyLogoAvatar
-                    name={selectedParty.display_name || selectedParty.name}
-                    logoUrl={selectedParty.logo_url}
-                    sizePx={56}
-                  />
                   <div className="min-w-0">
                     <div className="flex items-center flex-wrap gap-2">
                       <h1 className="text-[16px] lg:text-[18px] font-semibold text-[#0F172A] truncate">
                         {selectedParty.name}
                       </h1>
                       {selectedParty.display_name && selectedParty.display_name !== selectedParty.name && (
-                        <span className="text-xs font-medium text-[#475569] truncate">
-                          ({selectedParty.display_name})
+                        <span className="text-xs font-medium text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] px-2 py-0.5 rounded truncate">
+                          {selectedParty.display_name}
                         </span>
                       )}
-                      <span className="bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A] font-mono text-[11px] px-2 py-0.5 rounded font-semibold">
-                        A/C {selectedParty.ac_code || selectedParty.code}
-                      </span>
                       {selectedParty.gstin ? (
                         <span
                           className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
@@ -1308,9 +1344,9 @@ function CustomersPageContent() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#475569] text-xs mt-1">
-                      {(selectedParty.whatsapp_no || selectedParty.phone) && (
+                      {formatPartyPhoneList(selectedParty).length > 0 && (
                         <span>
-                          Ph: <strong className="text-[#0F172A] font-mono">{selectedParty.whatsapp_no || selectedParty.phone}</strong>
+                          Ph: <strong className="text-[#0F172A] font-mono">{formatPartyPhoneList(selectedParty).join(', ')}</strong>
                         </span>
                       )}
                       {selectedParty.gstin && (
@@ -1325,6 +1361,14 @@ function CustomersPageContent() {
                             {[selectedParty.main_area || selectedParty.district_name, selectedParty.area_name]
                               .filter(Boolean)
                               .join(' — ')}
+                          </strong>
+                        </span>
+                      )}
+                      {(selectedParty.transport_name || selectedParty.logistics_details?.transporter_name) && (
+                        <span>
+                          Transport:{' '}
+                          <strong className="text-[#0F172A]">
+                            {selectedParty.transport_name || selectedParty.logistics_details?.transporter_name}
                           </strong>
                         </span>
                       )}
@@ -2397,7 +2441,7 @@ function CustomersPageContent() {
             <div className="p-4 space-y-3">
               <div className="bg-slate-50 p-2.5 rounded border border-slate-200 text-xs space-y-1">
                 <div>Party: <strong className="text-slate-900">{selectedParty.name}</strong></div>
-                <div>Contact: <strong className="font-mono text-slate-900">{selectedParty.whatsapp_no || selectedParty.phone || 'None on file'}</strong></div>
+                <div>Contact: <strong className="font-mono text-slate-900">{formatPartyPhoneList(selectedParty).join(', ') || 'None on file'}</strong></div>
                 <div>Closing Balance: <strong className="font-mono text-amber-700">{formatINR(Math.abs(closingBalance))} {closingBalance >= 0 ? 'Dr' : 'Cr'}</strong></div>
               </div>
 
@@ -2431,6 +2475,17 @@ function CustomersPageContent() {
           </div>
         </div>
       )}
+      {/* MODAL 5: Multi-Number WhatsApp Selector */}
+      <WhatsAppMultiNumberModal
+        isOpen={showWaMultiModal && Boolean(selectedParty)}
+        partyName={selectedParty?.name || 'Customer'}
+        docLabel="Account Statement PDF"
+        candidates={waMultiCandidates}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          sendLedgerPdfToSpecificPhone(phone, existingSignedUrl)
+        }
+        onClose={() => setShowWaMultiModal(false)}
+      />
     </div>
   );
 }

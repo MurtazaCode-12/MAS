@@ -32,6 +32,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  CachedArea,
   CachedParty,
   PartyBankDetails,
   PartyContactsJson,
@@ -47,12 +48,13 @@ import {
   generateUUID,
   sanitizePaise,
   sanitizeNumber,
+  upsertAreaAutoSave,
 } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
-import PartyLogoAvatar from '@/components/customers/PartyLogoAvatar';
 import PartyRegistrationForm, {
   PartyRegistrationFields,
+  buildPartyContactsPayload,
   createInitialPartyRegistrationFields,
 } from '@/components/customers/PartyRegistrationForm';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
@@ -61,6 +63,12 @@ import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { partySchema, formatZodError } from '@/lib/validators';
 import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp, sanitizeStorageDocNumber } from '@/lib/whatsapp-share';
+import {
+  extractPartyPhoneNumbers,
+  formatPartyPhoneList,
+  type PartyPhoneCandidate,
+} from '@/lib/dispatch-utils';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 
 type PartyTabKey =
   | 'INFO'
@@ -172,7 +180,8 @@ export default function PartyMasterEditor({
 
   // Tab 4: Logistics
   const [logisticsDetails, setLogisticsDetails] = useState<PartyLogisticsDetails>({
-    transporter_name: party?.logistics_details?.transporter_name || '',
+    transporter_name:
+      party?.transport_name || party?.logistics_details?.transporter_name || '',
     transport_mode: party?.logistics_details?.transport_mode || 'Road',
     booking_station: party?.logistics_details?.booking_station || party?.booking_station || '',
     delivery_instructions: party?.logistics_details?.delivery_instructions || '',
@@ -208,6 +217,8 @@ export default function PartyMasterEditor({
   const [showPrintProfileModal, setShowPrintProfileModal] = useState(false);
   const [showGreetingModal, setShowGreetingModal] = useState(false);
   const [greetingText, setGreetingText] = useState('');
+  const [waMultiCandidates, setWaMultiCandidates] = useState<PartyPhoneCandidate[]>([]);
+  const [showWaMultiModal, setShowWaMultiModal] = useState(false);
 
   // Save state
   const [isSaving, setIsSaving] = useState(false);
@@ -386,13 +397,10 @@ export default function PartyMasterEditor({
     setShowGreetingModal(true);
   };
 
-  const handleSendWhatsAppGreeting = async () => {
-    const phoneTarget =
-      regFields.whatsappNo ||
-      regFields.contacts.owner?.contact ||
-      regFields.contacts.contact_person?.contact ||
-      regFields.contacts.accounts_person?.contact ||
-      '';
+  const sendGreetingPdfToPhone = async (
+    targetPhone: string,
+    existingSignedUrl?: string | null
+  ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
     const cleanName = regFields.name.trim() || party?.name || 'Customer';
     const openBills = openingBills
       .filter((ob) => Math.max(0, Number(ob.original_amount_paise || 0) - Number(ob.paid_amount_paise || 0)) > 0)
@@ -413,10 +421,10 @@ export default function PartyMasterEditor({
         {
           ...(party || {}),
           name: cleanName,
-          legal_name: regFields.legalName || cleanName,
+          legal_name: cleanName,
           ac_code: regFields.acCode || party?.ac_code || undefined,
           gstin: regFields.gstin || undefined,
-          whatsapp_no: phoneTarget || undefined,
+          whatsapp_no: targetPhone || regFields.whatsappNo || undefined,
           marname: undefined,
           mar_address: undefined,
           office_address: regFields.officeAddress || party?.office_address || party?.address_line1 || undefined,
@@ -434,7 +442,7 @@ export default function PartyMasterEditor({
       const res = await sendDocumentOnWhatsApp({
         storeId,
         storeName: activeStore?.trade_name || activeStore?.name || storeName,
-        phone: phoneTarget,
+        phone: targetPhone,
         partyId: party?.id || null,
         partyName: cleanName,
         docId: party?.id || safeCode,
@@ -446,13 +454,14 @@ export default function PartyMasterEditor({
           .map((l) => l.trim())
           .filter(Boolean),
         pdfBlob,
+        existingSignedUrl,
         queryClient,
         onProgress: (m) => setSaveNotice({ text: m, type: 'success' }),
       });
 
       if (!res.ok) {
         setSaveNotice({ text: res.error || 'No valid 10-digit WhatsApp number on file.', type: 'error' });
-        return;
+        return { ok: false, error: res.error };
       }
       setShowGreetingModal(false);
       setSaveNotice({
@@ -461,9 +470,40 @@ export default function PartyMasterEditor({
           : `✓ Uploaded Account Summary PDF & opened WhatsApp for ${cleanName}.`,
         type: 'success',
       });
+      return {
+        ok: true,
+        signedUrl: res.signedUrl,
+        popupBlocked: res.popupBlocked,
+      };
     } finally {
       setIsSendingGreetingPdf(false);
     }
+  };
+
+  const handleSendWhatsAppGreeting = async () => {
+    const cleanContacts = buildPartyContactsPayload(
+      regFields.whatsappNo,
+      regFields.additionalPhones,
+      regFields.accountsEmail
+    );
+    const candidates = extractPartyPhoneNumbers(
+      {
+        whatsapp_no: regFields.whatsappNo,
+        contacts_json: cleanContacts,
+      },
+      regFields.whatsappNo
+    );
+    if (candidates.length === 0) {
+      setSaveNotice({ text: 'No valid 10-digit WhatsApp number on file.', type: 'error' });
+      return;
+    }
+    if (candidates.length > 1) {
+      setShowGreetingModal(false);
+      setWaMultiCandidates(candidates);
+      setShowWaMultiModal(true);
+      return;
+    }
+    await sendGreetingPdfToPhone(candidates[0].normalized);
   };
 
   // Master Save Handler
@@ -507,16 +547,17 @@ export default function PartyMasterEditor({
         ? signedOpeningPaise
         : (party?.current_balance_paise || 0) + openingDelta;
 
+      const cleanContacts = buildPartyContactsPayload(
+        regFields.whatsappNo,
+        regFields.additionalPhones,
+        regFields.accountsEmail
+      );
       const resolvedPhone =
         regFields.whatsappNo.trim() ||
-        regFields.contacts.owner?.contact?.trim() ||
-        regFields.contacts.contact_person?.contact?.trim() ||
-        regFields.contacts.accounts_person?.contact?.trim() ||
+        cleanContacts.phones?.[0] ||
         '';
       const resolvedEmail =
-        regFields.contacts.accounts_person?.email?.trim() ||
-        regFields.contacts.contact_person?.email?.trim() ||
-        regFields.contacts.owner?.email?.trim() ||
+        regFields.accountsEmail.trim() ||
         party?.email ||
         '';
 
@@ -531,21 +572,47 @@ export default function PartyMasterEditor({
         }));
 
       const cleanStation = (regFields.bookingStation || logisticsDetails.booking_station || '').trim();
+      const cleanTransport = (regFields.transportName || logisticsDetails.transporter_name || '').trim();
+
+      // Auto-save any newly entered Area name case-insensitively into areas table
+      let matchedArea = areas.find(
+        (a) => a.name.trim().toLowerCase() === regFields.areaName.trim().toLowerCase()
+      );
+      if (!matchedArea && regFields.areaName.trim()) {
+        const areaRes = await upsertAreaAutoSave(storeId, regFields.areaName.trim(), {
+          city: regFields.city || regFields.mainArea || null,
+          districtName: regFields.mainArea || regFields.city || null,
+          existingAreas: areas,
+        });
+        if (areaRes.area) {
+          matchedArea = areaRes.area;
+          queryClient.setQueryData<CachedArea[]>(['areas', storeId], (prev = []) =>
+            prev.some((a) => a.id === areaRes.area!.id)
+              ? prev
+              : [...prev, areaRes.area!].sort((a, b) => a.name.localeCompare(b.name))
+          );
+          void queryClient.invalidateQueries({ queryKey: ['areas', storeId] });
+        }
+      }
+
+      const finalAreaName = matchedArea?.name || regFields.areaName.trim();
       const fullAddressCombined =
-        [regFields.officeAddress.trim(), regFields.areaName.trim(), regFields.city.trim(), regFields.state.trim()]
+        [regFields.officeAddress.trim(), finalAreaName, regFields.city.trim(), regFields.state.trim()]
           .filter(Boolean)
           .join(', ') + (regFields.pincode.trim() ? ` - ${regFields.pincode.trim()}` : '');
 
-      const matchedArea = areas.find(
-        (a) => a.name.trim().toLowerCase() === regFields.areaName.trim().toLowerCase()
-      );
       const matchedRoute =
         routes.find((r) => r.name.trim().toLowerCase() === regFields.mainArea.trim().toLowerCase()) ||
         (matchedArea
           ? routes.find((r) =>
-              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea.id.toLowerCase())
+              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea!.id.toLowerCase())
             )
           : undefined);
+
+      const distinctDisplayName =
+        regFields.displayName.trim() && regFields.displayName.trim() !== regFields.name.trim()
+          ? regFields.displayName.trim()
+          : undefined;
 
       const savedParty: CachedParty = {
         ...(party || {}),
@@ -555,17 +622,15 @@ export default function PartyMasterEditor({
         ac_code: resolvedAcCode,
         short_code: regFields.shortCode.trim() || undefined,
         name: regFields.name.trim(),
-        display_name: regFields.displayName.trim() || regFields.name.trim(),
-        trade_name: regFields.displayName.trim() || regFields.name.trim(),
-        legal_name: regFields.legalName.trim() || regFields.name.trim(),
+        display_name: distinctDisplayName,
+        trade_name: distinctDisplayName || regFields.name.trim(),
+        legal_name: regFields.name.trim(),
         party_type: regFields.accountType,
         account_type: regFields.accountType,
-        group_name:
-          regFields.groupName.trim() ||
-          (regFields.accountType === 'SUPPLIER' ? 'Sundry Creditors' : 'Sundry Debtors'),
-        category: regFields.category.trim() || undefined,
-        goods_or_service: regFields.goodsOrService,
-        grade: regFields.grade,
+        group_name: regFields.accountType === 'SUPPLIER' ? 'Sundry Creditors' : 'Sundry Debtors',
+        category: undefined,
+        goods_or_service: 'GOODS',
+        grade: '0',
         account_status: regFields.accountStatus,
         is_blacklisted: regFields.accountStatus === 'BLACKLISTED',
         credit_hold: Boolean(party?.credit_hold),
@@ -576,7 +641,7 @@ export default function PartyMasterEditor({
         area_id: matchedArea?.id || party?.area_id || undefined,
         main_area: regFields.mainArea.trim() || undefined,
         district_name: regFields.mainArea.trim() || undefined,
-        area_name: regFields.areaName.trim() || undefined,
+        area_name: finalAreaName || undefined,
         office_address: regFields.officeAddress.trim() || undefined,
         address_line1: regFields.officeAddress.trim() || undefined,
         residence_address: regFields.residenceAddress.trim() || undefined,
@@ -585,22 +650,23 @@ export default function PartyMasterEditor({
         state_code: regFields.stateCode.trim() || '27',
         pincode: regFields.pincode.trim() || undefined,
         booking_station: cleanStation || undefined,
+        transport_name: cleanTransport || undefined,
         billing_address: fullAddressCombined || regFields.officeAddress.trim() || undefined,
         shipping_address: siteDetails.find((s) => s.is_default)?.address || fullAddressCombined || undefined,
         shipping_same_as_billing: siteDetails.length === 0,
         phone: resolvedPhone || undefined,
         whatsapp_no: regFields.whatsappNo.trim() || resolvedPhone || undefined,
         email: resolvedEmail || undefined,
-        contacts_json: regFields.contacts,
+        contacts_json: cleanContacts,
         gst_type: regFields.gstType,
         gstin: regFields.gstin.trim().toUpperCase() || undefined,
         gst_status: regFields.gstin.trim() ? regFields.gstStatus || 'ACTIVE' : 'UNREGISTERED',
         einvoice_enabled: Boolean(regFields.gstin.trim() && regFields.einvoiceEnabled),
-        logo_url: regFields.logoUrl || undefined,
+        logo_url: undefined,
         pan_no: regFields.panNo.trim().toUpperCase() || undefined,
-        gid_no: regFields.gidNo.trim() || undefined,
-        fssai_no: regFields.fssaiNo.trim() || undefined,
-        firm_reg_no: regFields.firmRegNo.trim() || undefined,
+        gid_no: undefined,
+        fssai_no: undefined,
+        firm_reg_no: undefined,
         tcs_applicable: regFields.tcsApplicable,
         credit_limit_paise: Math.max(0, sanitizePaise(toPaise(regFields.creditLimitRupees || '0'))),
         credit_days: Math.max(0, Math.trunc(sanitizeNumber(regFields.creditDays, 0))),
@@ -612,7 +678,11 @@ export default function PartyMasterEditor({
         pricing_tier: regFields.pricingTier,
         tips: regFields.tips.trim() || undefined,
         bank_details: bankDetails,
-        logistics_details: { ...logisticsDetails, booking_station: cleanStation },
+        logistics_details: {
+          ...logisticsDetails,
+          transporter_name: cleanTransport || undefined,
+          booking_station: cleanStation,
+        },
         site_details: siteDetails,
         other_details: otherDetails,
         documents_meta: documentsMeta,
@@ -802,6 +872,9 @@ export default function PartyMasterEditor({
             openingBills={openingBills}
             onBookingStationSync={(station) =>
               setLogisticsDetails((prev) => ({ ...prev, booking_station: station }))
+            }
+            onTransportNameSync={(transport) =>
+              setLogisticsDetails((prev) => ({ ...prev, transporter_name: transport }))
             }
           />
         )}
@@ -1018,11 +1091,15 @@ export default function PartyMasterEditor({
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Preferred Transporter Name</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Transport Name</label>
                 <input
                   type="text"
-                  value={logisticsDetails.transporter_name || ''}
-                  onChange={(e) => setLogisticsDetails((p) => ({ ...p, transporter_name: e.target.value }))}
+                  value={regFields.transportName}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setRegFields((p) => ({ ...p, transportName: v }));
+                    setLogisticsDetails((p) => ({ ...p, transporter_name: v }));
+                  }}
                   placeholder="e.g. VRL Logistics / Mahajan Transport"
                   className="w-full px-3 py-2 border border-slate-300 rounded"
                 />
@@ -1697,14 +1774,11 @@ export default function PartyMasterEditor({
             </div>
             <div className="p-6 space-y-3">
               <div className="flex justify-between items-start border-b border-slate-300 pb-3">
-                <div className="flex items-start gap-3">
-                  <PartyLogoAvatar name={regFields.displayName || regFields.name} logoUrl={regFields.logoUrl} sizePx={56} />
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">{regFields.name}</h2>
-                    <div className="text-slate-600">
-                      A/C Code: <strong className="font-mono">{regFields.acCode}</strong> &bull; {regFields.groupName} ({regFields.accountType})
-                    </div>
-                  </div>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">{regFields.name}</h2>
+                  {regFields.displayName && regFields.displayName !== regFields.name && (
+                    <div className="text-slate-600">{regFields.displayName}</div>
+                  )}
                 </div>
                 <div className="text-right font-mono">
                   <div>GSTIN: <strong>{regFields.gstin || 'Unregistered'}</strong></div>
@@ -1718,7 +1792,19 @@ export default function PartyMasterEditor({
                 </div>
                 <div>
                   <div className="font-bold text-slate-700">Contacts & Credit</div>
-                  <div>WhatsApp: {regFields.whatsappNo || '—'} | Credit Days: {regFields.creditDays}d | Limit: {formatINR(toPaise(regFields.creditLimitRupees || '0'))}</div>
+                  <div>
+                    Phones:{' '}
+                    {formatPartyPhoneList({
+                      whatsapp_no: regFields.whatsappNo,
+                      contacts_json: buildPartyContactsPayload(
+                        regFields.whatsappNo,
+                        regFields.additionalPhones,
+                        regFields.accountsEmail
+                      ),
+                    }).join(', ') || '—'}{' '}
+                    | Credit Days: {regFields.creditDays}d | Limit:{' '}
+                    {formatINR(toPaise(regFields.creditLimitRupees || '0'))}
+                  </div>
                 </div>
               </div>
             </div>
@@ -1862,6 +1948,16 @@ export default function PartyMasterEditor({
           </div>
         </div>
       )}
+      <WhatsAppMultiNumberModal
+        isOpen={showWaMultiModal}
+        partyName={regFields.name || party?.name || 'Customer'}
+        docLabel="Account Summary PDF"
+        candidates={waMultiCandidates}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          sendGreetingPdfToPhone(phone, existingSignedUrl)
+        }
+        onClose={() => setShowWaMultiModal(false)}
+      />
     </div>
   );
 }

@@ -347,9 +347,10 @@ export function generateVoucherPdfBytes(
   const doc = new SimplePdfBuilder(format);
   const isA5 = format === 'A5';
   const isTax = data.invoiceType === 'PAKKA_GST';
-  const fsBase = isA5 ? 7.5 : 8.5;
-  const fsSmall = isA5 ? 6.5 : 7.5;
-  const fsHeader = isA5 ? 11 : 13;
+  const isA5Memo = !isTax && isA5;
+  const fsBase = isA5Memo ? 9.5 : isA5 ? 7.5 : 8.5;
+  const fsSmall = isA5Memo ? 8.2 : isA5 ? 6.5 : 7.5;
+  const fsHeader = isA5Memo ? 13 : isA5 ? 11 : 13;
 
   const storeName = sanitizePdfText(storeMeta.name || data.storeName || 'MAS ENTERPRISE');
   const storeAddress = sanitizePdfText(storeMeta.address || data.storeAddress || '');
@@ -362,7 +363,30 @@ export function generateVoucherPdfBytes(
     (isTax && data.customerLegalName ? data.customerLegalName : data.customerName) || 'Counter Cash Customer'
   );
   const customerAddress = sanitizePdfText(data.customerAddress || '');
-  const customerPhone = sanitizePdfText(data.customerWhatsapp || data.customerPhone || '');
+  const phoneSeen = new Set<string>();
+  const cleanPhones: string[] = [];
+  for (const candidate of [
+    ...(Array.isArray(data.customerPhones) ? data.customerPhones : []),
+    data.customerWhatsapp,
+    data.customerPhone,
+  ]) {
+    if (!candidate) continue;
+    for (const part of String(candidate).split(/[,/|;\n]+/)) {
+      const clean = sanitizePdfText(part);
+      if (!clean) continue;
+      const digits = clean.replace(/\D/g, '');
+      const key = digits.length >= 10 ? digits.slice(-10) : digits || clean.toLowerCase();
+      if (!phoneSeen.has(key)) {
+        phoneSeen.add(key);
+        cleanPhones.push(clean);
+      }
+    }
+  }
+  const customerPhone = cleanPhones.join(' / ');
+  const customerArea = sanitizePdfText(data.customerArea || '');
+  const transportName = sanitizePdfText(data.transportName || data.transporterName || '');
+  const packedBy = sanitizePdfText(data.packedBy || '');
+  const invoiceTime = sanitizePdfText(data.invoiceTime || '');
   const customerGstin = isTax ? sanitizePdfText(data.customerGstin || '') : '';
 
   const m = doc.margin;
@@ -423,6 +447,99 @@ export function generateVoucherPdfBytes(
       ];
 
   const drawDocumentHeader = (isContinuation: boolean) => {
+    if (isA5Memo) {
+      const addrLines = wrapTextToWidth(storeAddress, cw * 0.56, fsSmall);
+      const headH = isContinuation ? 26 : Math.max(46, 28 + addrLines.slice(0, 2).length * (fsSmall + 2));
+      doc.drawLine(m, doc.y + headH, m + cw, doc.y + headH, 1.0);
+
+      doc.drawText(storeName, m, doc.y + 12, { fontSize: fsHeader, bold: true });
+      if (!isContinuation) {
+        let sy = doc.y + 12 + fsSmall + 4;
+        for (const al of addrLines.slice(0, 2)) {
+          doc.drawText(al, m, sy, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
+          sy += fsSmall + 2;
+        }
+        if (storePhone) {
+          doc.drawText(`Ph: ${storePhone}`, m, sy, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
+        }
+      }
+
+      doc.drawText(`No: ${data.invoiceNumber}`, m + cw - 150, doc.y + 12, {
+        fontSize: fsBase + 2,
+        bold: true,
+        align: 'RIGHT',
+        boxWidth: 150,
+      });
+      doc.drawText(`Date: ${data.invoiceDate}`, m + cw - 150, doc.y + 24, {
+        fontSize: fsSmall,
+        align: 'RIGHT',
+        boxWidth: 150,
+      });
+      if (invoiceTime && !isContinuation) {
+        doc.drawText(`Time: ${invoiceTime}`, m + cw - 150, doc.y + 35, {
+          fontSize: fsSmall,
+          align: 'RIGHT',
+          boxWidth: 150,
+        });
+      }
+      doc.y += headH + 5;
+      if (isContinuation) return;
+
+      const phoneLines = customerPhone ? wrapTextToWidth(`Contact: ${customerPhone}`, cw * 0.55, fsSmall) : [];
+      const partyBoxH = Math.max(
+        42,
+        22 + (customerArea ? fsSmall + 3 : 0) + phoneLines.slice(0, 2).length * (fsSmall + 2.5)
+      );
+      doc.drawRect(m, doc.y, cw, partyBoxH, { stroke: [0.35, 0.4, 0.48], lineWidth: 0.6 });
+      let py = doc.y + 12;
+      doc.drawText(customerName, m + 6, py, { fontSize: fsBase + 1, bold: true });
+      py += fsBase + 3.5;
+      if (customerArea) {
+        doc.drawText(`Area: ${customerArea}`, m + 6, py, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
+        py += fsSmall + 2.5;
+      }
+      for (const pl of phoneLines.slice(0, 2)) {
+        doc.drawText(pl, m + 6, py, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
+        py += fsSmall + 2.5;
+      }
+
+      let rMetaY = doc.y + 12;
+      const rightBoxW = cw * 0.4;
+      const rightStartX = m + cw - rightBoxW - 6;
+      if (transportName) {
+        doc.drawText(`Transport: ${transportName}`, rightStartX, rMetaY, {
+          fontSize: fsSmall,
+          align: 'RIGHT',
+          boxWidth: rightBoxW,
+        });
+        rMetaY += fsSmall + 3.5;
+      }
+      if (data.lrNumber) {
+        doc.drawText(`LR: ${sanitizePdfText(data.lrNumber)}`, rightStartX, rMetaY, {
+          fontSize: fsSmall,
+          align: 'RIGHT',
+          boxWidth: rightBoxW,
+        });
+        rMetaY += fsSmall + 3.5;
+      }
+      if (packedBy) {
+        doc.drawText(`Packed By: ${packedBy}`, rightStartX, rMetaY, {
+          fontSize: fsSmall,
+          align: 'RIGHT',
+          boxWidth: rightBoxW,
+        });
+        rMetaY += fsSmall + 3.5;
+      }
+      doc.drawText(`Mode: ${sanitizePdfText(data.paymentMode || 'CASH')}`, rightStartX, rMetaY, {
+        fontSize: fsSmall,
+        align: 'RIGHT',
+        boxWidth: rightBoxW,
+        color: [0.25, 0.25, 0.25],
+      });
+      doc.y += partyBoxH + 5;
+      return;
+    }
+
     const hdrH = isContinuation ? (isA5 ? 24 : 28) : (isA5 ? 32 : 38);
     doc.drawRect(m, doc.y, cw, hdrH, {
       fill: [0.973, 0.98, 0.988],
@@ -688,7 +805,7 @@ export function generateVoucherPdfBytes(
   }
   const addlDisc = data.additionalDiscountPaise || data.invoiceDiscountPaise || 0;
   if (addlDisc > 0) {
-    summaryRows.push({ label: 'Addl Discount', value: `-${formatRsPdf(addlDisc)}` });
+    summaryRows.push({ label: 'Discount', value: `-${formatRsPdf(addlDisc)}` });
   }
   if (data.freightChargesPaise && data.freightChargesPaise > 0) {
     summaryRows.push({ label: 'Freight Charges', value: `+${formatRsPdf(data.freightChargesPaise)}` });
@@ -706,22 +823,27 @@ export function generateVoucherPdfBytes(
       summaryRows.push({ label: 'IGST', value: formatRsPdf(data.igstPaise) });
     }
   }
-  if (data.roundOffPaise !== 0) {
+  if (!isA5Memo && data.roundOffPaise !== 0) {
     summaryRows.push({ label: 'Round Off', value: formatRsPdf(data.roundOffPaise) });
   }
   summaryRows.push({
-    label: isTax ? 'INVOICE TOTAL' : 'ESTIMATE TOTAL',
+    label: isTax ? 'INVOICE TOTAL' : isA5Memo ? 'GRAND TOTAL' : 'ESTIMATE TOTAL',
     value: formatRsPdf(data.totalPaise),
     bold: true,
   });
-  if (data.cashTenderedPaise && data.cashTenderedPaise > 0) {
-    summaryRows.push({ label: 'Paid Applied', value: formatRsPdf(data.cashTenderedPaise) });
-  }
-  if (data.balanceDuePaise && data.balanceDuePaise > 0) {
-    summaryRows.push({ label: 'Balance Due', value: formatRsPdf(data.balanceDuePaise), bold: true });
+  const effectivePaidPaise = Math.max(
+    0,
+    Math.min(data.totalPaise, Number(data.paidPaise ?? data.cashTenderedPaise ?? 0))
+  );
+  if (effectivePaidPaise > 0) {
+    summaryRows.push({ label: 'Paid', value: formatRsPdf(effectivePaidPaise) });
+    const bal = Math.max(0, Number(data.balanceDuePaise ?? data.totalPaise - effectivePaidPaise));
+    if (bal > 0) {
+      summaryRows.push({ label: 'Balance Due', value: formatRsPdf(bal), bold: true });
+    }
   }
 
-  // Keep Summary + Words + Signatory cleanly together without clipping
+  // Keep Summary + Words (+ Signatory when enabled) cleanly together without clipping
   const summaryBoxH = Math.max(isA5 ? 74 : 88, 12 + summaryRows.length * (fsSmall + 4.5));
   const wordsText = `Amount in Words: ${amountInIndianWords(data.totalPaise)}`;
   const wordsLines = wrapTextToWidth(wordsText, cw - 14, fsSmall, true);
@@ -774,7 +896,7 @@ export function generateVoucherPdfBytes(
 
   const hsnBoxH =
     isTax && hsnSummary.length > 0 ? 28 + hsnSummary.length * (fsSmall + 5) : 0;
-  const sigBoxH = isA5 ? 42 : 50;
+  const sigBoxH = isA5Memo ? 0 : isA5 ? 42 : 50;
   const neededBottomH = summaryBoxH + wordsBoxH + hsnBoxH + sigBoxH + 22;
 
   if (doc.remainingHeight(20) < neededBottomH) {
@@ -789,17 +911,19 @@ export function generateVoucherPdfBytes(
   doc.drawLine(m + leftW, doc.y, m + leftW, doc.y + summaryBoxH, 0.6);
 
   let ly = doc.y + 12;
-  doc.drawText('Terms & Settlement Details:', m + 7, ly, { fontSize: fsSmall, bold: true });
-  ly += fsSmall + 4;
-  doc.drawText('1. Goods once sold will not be taken back without valid bill.', m + 7, ly, {
-    fontSize: fsSmall - 0.5,
-    color: [0.33, 0.4, 0.5],
-  });
-  ly += fsSmall + 2.5;
-  doc.drawText('2. Subject to local jurisdiction.', m + 7, ly, {
-    fontSize: fsSmall - 0.5,
-    color: [0.33, 0.4, 0.5],
-  });
+  if (!isA5Memo) {
+    doc.drawText('Terms & Settlement Details:', m + 7, ly, { fontSize: fsSmall, bold: true });
+    ly += fsSmall + 4;
+    doc.drawText('1. Goods once sold will not be taken back without valid bill.', m + 7, ly, {
+      fontSize: fsSmall - 0.5,
+      color: [0.33, 0.4, 0.5],
+    });
+    ly += fsSmall + 2.5;
+    doc.drawText('2. Subject to local jurisdiction.', m + 7, ly, {
+      fontSize: fsSmall - 0.5,
+      color: [0.33, 0.4, 0.5],
+    });
+  }
 
   let ty = doc.y + 12;
   for (const row of summaryRows) {
@@ -809,14 +933,19 @@ export function generateVoucherPdfBytes(
     doc.drawText(row.label, m + leftW + 7, ty, {
       fontSize: row.bold ? fsBase : fsSmall,
       bold: row.bold,
-      color: row.bold ? [0.059, 0.09, 0.165] : [0.278, 0.333, 0.412],
+      color: row.bold ? [0, 0, 0] : [0.22, 0.27, 0.34],
     });
     doc.drawText(row.value, m + leftW + 7, ty, {
       fontSize: row.bold ? fsBase : fsSmall,
       bold: row.bold,
       align: 'RIGHT',
       boxWidth: rightW - 14,
-      color: row.label.includes('TOTAL') ? [0.145, 0.388, 0.922] : [0.059, 0.09, 0.165],
+      color:
+        row.label.includes('TOTAL')
+          ? isA5Memo
+            ? [0, 0, 0]
+            : [0.145, 0.388, 0.922]
+          : [0, 0, 0],
     });
     ty += fsSmall + 4.3;
   }
@@ -895,25 +1024,27 @@ export function generateVoucherPdfBytes(
     doc.y += hsnBoxH + 4;
   }
 
-  // Bottom Signatory Box
-  doc.drawRect(m, doc.y, cw, sigBoxH, { stroke: [0.58, 0.64, 0.72], lineWidth: 0.6 });
-  doc.drawLine(m + cw / 2, doc.y, m + cw / 2, doc.y + sigBoxH, 0.6);
-  doc.drawText('Receiver Signature / Acceptance', m + 8, doc.y + sigBoxH - 8, {
-    fontSize: fsSmall,
-    color: [0.33, 0.4, 0.5],
-  });
-  doc.drawText(`For ${storeName}`, m + cw / 2 + 8, doc.y + 13, {
-    fontSize: fsBase,
-    bold: true,
-    align: 'RIGHT',
-    boxWidth: cw / 2 - 16,
-  });
-  doc.drawText('Authorized Signatory', m + cw / 2 + 8, doc.y + sigBoxH - 8, {
-    fontSize: fsSmall,
-    align: 'RIGHT',
-    boxWidth: cw / 2 - 16,
-    color: [0.33, 0.4, 0.5],
-  });
+  // Bottom Signatory Box (omitted completely on A5 Estimate Memos)
+  if (!isA5Memo) {
+    doc.drawRect(m, doc.y, cw, sigBoxH, { stroke: [0.58, 0.64, 0.72], lineWidth: 0.6 });
+    doc.drawLine(m + cw / 2, doc.y, m + cw / 2, doc.y + sigBoxH, 0.6);
+    doc.drawText('Receiver Signature / Acceptance', m + 8, doc.y + sigBoxH - 8, {
+      fontSize: fsSmall,
+      color: [0.33, 0.4, 0.5],
+    });
+    doc.drawText(`For ${storeName}`, m + cw / 2 + 8, doc.y + 13, {
+      fontSize: fsBase,
+      bold: true,
+      align: 'RIGHT',
+      boxWidth: cw / 2 - 16,
+    });
+    doc.drawText('Authorized Signatory', m + cw / 2 + 8, doc.y + sigBoxH - 8, {
+      fontSize: fsSmall,
+      align: 'RIGHT',
+      boxWidth: cw / 2 - 16,
+      color: [0.33, 0.4, 0.5],
+    });
+  }
 
   return doc.buildBytes((pageNum, totalPages) => {
     const fy = doc.height - 12;

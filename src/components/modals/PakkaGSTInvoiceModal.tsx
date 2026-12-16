@@ -9,12 +9,13 @@ import { PrintPaperFormat, loadWorkstationPrinterConfig } from '@/lib/printer-co
 import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
 import { formatUserError } from '@/lib/format-user-error';
-import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
+import { formatBillPrintDataMessage, dispatchViaEmail, extractPartyPhoneNumbers, type PartyPhoneCandidate } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useBusinessIdentity } from '@/config/business-identity';
 import { MasLogo } from '@/components/BrandLogo';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 
 interface PakkaGSTInvoiceModalProps {
   data: BillPrintData;
@@ -120,11 +121,15 @@ export default function PakkaGSTInvoiceModal({
   const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
 
   const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
+  const [waMultiCandidates, setWaMultiCandidates] = useState<PartyPhoneCandidate[]>([]);
+  const [showWaMultiModal, setShowWaMultiModal] = useState(false);
 
-  const handleDispatchWhatsApp = async () => {
-    if (isSendingWhatsapp) return;
+  const dispatchVoucherToPhone = async (
+    targetPhone: string,
+    existingSignedUrl?: string | null
+  ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
     setIsSendingWhatsapp(true);
-    setDispatchFeedback('Generating & uploading PDF...');
+    setDispatchFeedback(existingSignedUrl ? 'Opening WhatsApp...' : 'Generating & uploading PDF...');
     try {
       const pdfBlob = generateInvoicePdfBlob(
         { ...data, storeName },
@@ -135,12 +140,14 @@ export default function PakkaGSTInvoiceModal({
           full_address: storeAddress,
           phone: storePhone,
           gstin: data.invoiceType === 'PAKKA_GST' ? storeGstin : undefined,
-        }
+        },
+        null,
+        printLayout === 'A5' ? 'A5' : data.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5'
       );
       const res = await sendDocumentOnWhatsApp({
         storeId: storeId || activeStore?.id || '',
         storeName,
-        phone: data.customerWhatsapp || data.customerPhone,
+        phone: targetPhone,
         partyId: partyId || null,
         partyName: data.customerName,
         docId: invoiceId || data.invoiceNumber,
@@ -155,6 +162,7 @@ export default function PakkaGSTInvoiceModal({
             : 'Payment Status: PAID',
         ],
         pdfBlob,
+        existingSignedUrl,
         onProgress: (m) => setDispatchFeedback(m),
       });
       if (!res.ok) {
@@ -165,9 +173,26 @@ export default function PakkaGSTInvoiceModal({
         setDispatchFeedback(`PDF uploaded & opened WhatsApp for ${data.customerName}`);
       }
       setTimeout(() => setDispatchFeedback(null), 5000);
+      return {
+        ok: res.ok,
+        signedUrl: res.signedUrl,
+        error: res.error,
+        popupBlocked: res.popupBlocked,
+      };
     } finally {
       setIsSendingWhatsapp(false);
     }
+  };
+
+  const handleDispatchWhatsApp = async () => {
+    if (isSendingWhatsapp) return;
+    const candidates = extractPartyPhoneNumbers(data, data.customerWhatsapp || data.customerPhone);
+    if (candidates.length > 1) {
+      setWaMultiCandidates(candidates);
+      setShowWaMultiModal(true);
+      return;
+    }
+    await dispatchVoucherToPhone(candidates[0]?.normalized || data.customerWhatsapp || data.customerPhone || '');
   };
 
   const handleDispatchEmail = () => {
@@ -380,172 +405,225 @@ export default function PakkaGSTInvoiceModal({
         ) : (
           /* Printable A4 / A5 Layout View */
           <div
-            className={`text-slate-800 bg-white font-sans leading-tight overflow-y-auto max-h-[82vh] ${
-              printLayout === 'A5' ? 'p-4 text-[10px]' : 'p-8 text-xs'
+            className={`text-black bg-white font-sans leading-snug overflow-y-auto max-h-[82vh] ${
+              printLayout === 'A5' ? 'p-4 text-[12px]' : 'p-8 text-xs'
             }`}
           >
             {data.isDuplicate && (
               <div className="bg-red-50 border-2 border-red-500 text-red-700 text-center font-bold text-[10px] py-1 mb-2 tracking-widest uppercase">
-                *** DUPLICATE COPY — ISSUED FOR REFERENCE / RECORD ***
+                DUPLICATE COPY
               </div>
             )}
-            {/* Top Header */}
-            <div className="border border-slate-400 p-2.5 mb-2 flex justify-between items-center bg-slate-50">
-              <div className="flex items-center gap-3">
-                <MasLogo variant="print" />
-                <div>
-                  <h1 className={`${printLayout === 'A5' ? 'text-sm' : 'text-base'} font-bold uppercase tracking-wider text-slate-900`}>
-                    {data.invoiceType === 'KACCHA_ESTIMATE' ? 'ESTIMATE MEMO' : 'TAX INVOICE'}
-                  </h1>
-                  <p className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} text-slate-600`}>
-                    {data.invoiceType === 'KACCHA_ESTIMATE'
-                      ? '(Commercial Estimate & Goods Movement Memo — Non-Statutory Statement)'
-                      : '(Issued under Section 31 of CGST Act, 2017)'}
-                  </p>
-                </div>
-              </div>
-              <div className="text-right">
-                {data.isDuplicate ? (
-                  <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-extrabold text-red-700 bg-red-50 border-2 border-red-600 px-2 py-0.5 rounded tracking-wider`}>
-                    DUPLICATE COPY
-                  </span>
-                ) : (
-                  <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-semibold text-slate-600 border border-slate-300 px-2 py-0.5 rounded`}>
-                    {data.invoiceType === 'KACCHA_ESTIMATE' ? 'Commercial Copy' : 'Original for Recipient'}
-                  </span>
-                )}
-                <div className="text-[9px] text-slate-400 font-mono mt-0.5">
-                  {printLayout} Format {data.printCount && data.printCount > 1 ? `• Print #${data.printCount}` : ''}
-                </div>
-              </div>
-            </div>
-
-            {/* Supplier & Invoice Meta Grid */}
-            <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400 mb-2">
-              {/* Supplier / Seller Info */}
-              <div className="p-2.5 space-y-0.5">
-                <h2 className={`font-bold ${printLayout === 'A5' ? 'text-xs' : 'text-sm'} text-slate-900`}>{storeName}</h2>
-                {business.legalName && business.legalName !== storeName && (
-                  <p className="text-[9px] text-slate-500">({business.legalName})</p>
-                )}
-                <p className="text-slate-600">{storeAddress}</p>
-                {storePhone && <p className="text-slate-600">Ph: {storePhone}</p>}
-                {data.invoiceType === 'PAKKA_GST' && storeGstin && (
-                  <p className="font-semibold text-slate-800">
-                    GSTIN: <span className="font-mono">{storeGstin}</span>
-                  </p>
-                )}
-                {data.invoiceType === 'PAKKA_GST' && (
-                  <p className="text-slate-500 text-[10px]">
-                    State: {stateName} (Code: {stateCode})
-                  </p>
-                )}
-              </div>
-
-              {/* Invoice Specifics */}
-              <div className="p-2.5 space-y-1">
-                <div className="grid grid-cols-2 gap-1.5">
+            {data.invoiceType === 'KACCHA_ESTIMATE' && printLayout === 'A5' ? (
+              <>
+                <div className="border-b-2 border-black pb-2 mb-2 flex justify-between items-start gap-3">
                   <div>
-                    <span className="text-[10px] text-slate-500 uppercase font-semibold block">Document No:</span>
-                    <span className="font-mono font-bold text-slate-900">{data.invoiceNumber}</span>
+                    <h2 className="font-bold text-base text-black">{storeName}</h2>
+                    {storeAddress && <p className="text-xs text-slate-700">{storeAddress}</p>}
+                    {storePhone && <p className="text-xs text-slate-700">Ph: {storePhone}</p>}
                   </div>
-                  <div>
-                    <span className="text-[10px] text-slate-500 uppercase font-semibold block">Date:</span>
-                    <span className="font-mono font-bold text-slate-900">{data.invoiceDate}</span>
+                  <div className="text-right text-xs font-mono shrink-0">
+                    <div className="text-sm font-bold text-black">No: {data.invoiceNumber}</div>
+                    <div>Date: {data.invoiceDate}</div>
+                    {data.invoiceTime && <div>Time: {data.invoiceTime}</div>}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
+                <div className="border border-slate-400 p-2.5 mb-2 grid grid-cols-2 gap-3 text-xs">
                   <div>
-                    <span className="text-[10px] text-slate-500 uppercase font-semibold block">Payment Mode:</span>
-                    <span className="font-semibold text-slate-800">{data.paymentMode || 'CASH'}</span>
+                    <h3 className="font-bold text-sm text-black">{data.customerName}</h3>
+                    {(data.customerArea || data.customerAddress) && (
+                      <p className="text-slate-700">
+                        Area: {data.customerArea || data.customerAddress}
+                      </p>
+                    )}
+                    {(() => {
+                      const phones = extractPartyPhoneNumbers(data)
+                        .map((c) => c.raw)
+                        .join(' / ');
+                      return phones ? <p className="text-slate-700 font-mono">Contact: {phones}</p> : null;
+                    })()}
                   </div>
-                  {data.invoiceType === 'PAKKA_GST' ? (
-                    <div>
-                      <span className="text-[10px] text-slate-500 uppercase font-semibold block">Place of Supply:</span>
-                      <span className="font-semibold text-slate-800">{data.customerState || stateName}</span>
-                    </div>
-                  ) : (
-                    <div>
-                      <span className="text-[10px] text-slate-500 uppercase font-semibold block">Status:</span>
-                      <span className="font-semibold text-slate-800">Estimate Active</span>
-                    </div>
-                  )}
-                </div>
-
-                {(data.transporterName || data.lrNumber) && (
-                  <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
-                    {data.transporterName && (
-                      <div>
-                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Transporter:</span>
-                        <span className="font-medium text-slate-800">{data.transporterName}</span>
-                      </div>
+                  <div className="text-right space-y-0.5">
+                    {(data.transportName || data.transporterName) && (
+                      <p className="text-slate-800">
+                        <span className="font-semibold">Transport:</span>{' '}
+                        {data.transportName || data.transporterName}
+                      </p>
                     )}
                     {data.lrNumber && (
+                      <p className="text-slate-800 font-mono">LR: {data.lrNumber}</p>
+                    )}
+                    {data.packedBy && (
+                      <p className="text-slate-800">
+                        <span className="font-semibold">Packed By:</span> {data.packedBy}
+                      </p>
+                    )}
+                    <p className="text-slate-700">Mode: {data.paymentMode || 'CASH'}</p>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Top Header */}
+                <div className="border border-slate-400 p-2.5 mb-2 flex justify-between items-center bg-slate-50">
+                  <div className="flex items-center gap-3">
+                    <MasLogo variant="print" />
+                    <div>
+                      <h1 className={`${printLayout === 'A5' ? 'text-sm' : 'text-base'} font-bold uppercase tracking-wider text-slate-900`}>
+                        {data.invoiceType === 'KACCHA_ESTIMATE' ? 'ESTIMATE MEMO' : 'TAX INVOICE'}
+                      </h1>
+                      <p className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} text-slate-600`}>
+                        {data.invoiceType === 'KACCHA_ESTIMATE'
+                          ? '(Commercial Estimate & Goods Movement Memo — Non-Statutory Statement)'
+                          : '(Issued under Section 31 of CGST Act, 2017)'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    {data.isDuplicate ? (
+                      <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-extrabold text-red-700 bg-red-50 border-2 border-red-600 px-2 py-0.5 rounded tracking-wider`}>
+                        DUPLICATE COPY
+                      </span>
+                    ) : (
+                      <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-semibold text-slate-600 border border-slate-300 px-2 py-0.5 rounded`}>
+                        {data.invoiceType === 'KACCHA_ESTIMATE' ? 'Commercial Copy' : 'Original for Recipient'}
+                      </span>
+                    )}
+                    <div className="text-[9px] text-slate-400 font-mono mt-0.5">
+                      {printLayout} Format {data.printCount && data.printCount > 1 ? `• Print #${data.printCount}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Supplier & Invoice Meta Grid */}
+                <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400 mb-2">
+                  {/* Supplier / Seller Info */}
+                  <div className="p-2.5 space-y-0.5">
+                    <h2 className={`font-bold ${printLayout === 'A5' ? 'text-xs' : 'text-sm'} text-slate-900`}>{storeName}</h2>
+                    {business.legalName && business.legalName !== storeName && (
+                      <p className="text-[9px] text-slate-500">({business.legalName})</p>
+                    )}
+                    <p className="text-slate-600">{storeAddress}</p>
+                    {storePhone && <p className="text-slate-600">Ph: {storePhone}</p>}
+                    {data.invoiceType === 'PAKKA_GST' && storeGstin && (
+                      <p className="font-semibold text-slate-800">
+                        GSTIN: <span className="font-mono">{storeGstin}</span>
+                      </p>
+                    )}
+                    {data.invoiceType === 'PAKKA_GST' && (
+                      <p className="text-slate-500 text-[10px]">
+                        State: {stateName} (Code: {stateCode})
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Invoice Specifics */}
+                  <div className="p-2.5 space-y-1">
+                    <div className="grid grid-cols-2 gap-1.5">
                       <div>
-                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">LR / Bilty No:</span>
-                        <span className="font-mono font-bold text-slate-800">{data.lrNumber}</span>
+                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Document No:</span>
+                        <span className="font-mono font-bold text-slate-900">{data.invoiceNumber}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Date:</span>
+                        <span className="font-mono font-bold text-slate-900">{data.invoiceDate}</span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
+                      <div>
+                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Payment Mode:</span>
+                        <span className="font-semibold text-slate-800">{data.paymentMode || 'CASH'}</span>
+                      </div>
+                      {data.invoiceType === 'PAKKA_GST' ? (
+                        <div>
+                          <span className="text-[10px] text-slate-500 uppercase font-semibold block">Place of Supply:</span>
+                          <span className="font-semibold text-slate-800">{data.customerState || stateName}</span>
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="text-[10px] text-slate-500 uppercase font-semibold block">Status:</span>
+                          <span className="font-semibold text-slate-800">Estimate Active</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {(data.transporterName || data.lrNumber) && (
+                      <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
+                        {data.transporterName && (
+                          <div>
+                            <span className="text-[10px] text-slate-500 uppercase font-semibold block">Transporter:</span>
+                            <span className="font-medium text-slate-800">{data.transporterName}</span>
+                          </div>
+                        )}
+                        {data.lrNumber && (
+                          <div>
+                            <span className="text-[10px] text-slate-500 uppercase font-semibold block">LR / Bilty No:</span>
+                            <span className="font-mono font-bold text-slate-800">{data.lrNumber}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-              </div>
-            </div>
+                </div>
 
-            {/* Buyer / Recipient Details */}
-            <div className="border border-slate-400 p-2.5 mb-2 bg-slate-50/50">
-              <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-0.5">
-                {data.invoiceType === 'PAKKA_GST' ? 'Details of Buyer / Recipient (Billed To):' : 'Customer Details:'}
-              </span>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <h3 className="font-bold text-slate-900">{data.customerName}</h3>
-                  {data.customerLegalName && data.customerLegalName !== data.customerName && (
-                    <p className="text-[11px] text-slate-500 font-medium">
-                      Legal Name: <span className="font-semibold text-slate-700">{data.customerLegalName}</span>
-                    </p>
-                  )}
-                  {data.customerAddress && <p className="text-slate-600">{data.customerAddress}</p>}
-                  {data.customerPhone && <p className="text-slate-600">Ph: {data.customerPhone}</p>}
-                </div>
-                <div>
-                  {data.invoiceType === 'PAKKA_GST' ? (
-                    <>
-                      {data.customerGstin ? (
-                        <p className="font-semibold text-slate-800">
-                          GSTIN / UIN: <span className="font-mono">{data.customerGstin}</span>
-                        </p>
-                      ) : (
-                        <p className="text-slate-500 italic">Unregistered Consumer (B2C)</p>
-                      )}
-                      <p className="text-slate-600">
-                        State: {data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
-                      </p>
-                      <p className="text-slate-600 font-medium">
-                        Place of Supply: {data.placeOfSupply || data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <p className="text-slate-600">
-                        Area / Location: {data.customerState || 'Local'}
-                      </p>
-                      <p className="text-slate-500 text-[10px] italic">
-                        Commercial quotation and dispatch memo.
-                      </p>
-                    </>
-                  )}
-                </div>
-              </div>
-              {data.customerShippingAddress && data.customerShippingAddress !== data.customerAddress && (
-                <div className="border-t border-slate-300 mt-2 pt-1.5 text-slate-700">
-                  <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
-                    Shipped To / Consignee Address:
+                {/* Buyer / Recipient Details */}
+                <div className="border border-slate-400 p-2.5 mb-2 bg-slate-50/50">
+                  <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-0.5">
+                    {data.invoiceType === 'PAKKA_GST' ? 'Details of Buyer / Recipient (Billed To):' : 'Customer Details:'}
                   </span>
-                  <p className="text-slate-700">{data.customerShippingAddress}</p>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <h3 className="font-bold text-slate-900">{data.customerName}</h3>
+                      {data.customerLegalName && data.customerLegalName !== data.customerName && (
+                        <p className="text-[11px] text-slate-500 font-medium">
+                          Legal Name: <span className="font-semibold text-slate-700">{data.customerLegalName}</span>
+                        </p>
+                      )}
+                      {data.customerAddress && <p className="text-slate-600">{data.customerAddress}</p>}
+                      {data.customerPhone && <p className="text-slate-600">Ph: {data.customerPhone}</p>}
+                    </div>
+                    <div>
+                      {data.invoiceType === 'PAKKA_GST' ? (
+                        <>
+                          {data.customerGstin ? (
+                            <p className="font-semibold text-slate-800">
+                              GSTIN / UIN: <span className="font-mono">{data.customerGstin}</span>
+                            </p>
+                          ) : (
+                            <p className="text-slate-500 italic">Unregistered Consumer (B2C)</p>
+                          )}
+                          <p className="text-slate-600">
+                            State: {data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
+                          </p>
+                          <p className="text-slate-600 font-medium">
+                            Place of Supply: {data.placeOfSupply || data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
+                          </p>
+                        </>
+                      ) : (
+                        <>
+                          <p className="text-slate-600">
+                            Area / Location: {data.customerArea || data.customerState || 'Local'}
+                          </p>
+                          <p className="text-slate-500 text-[10px] italic">
+                            Commercial dispatch memo.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {data.customerShippingAddress && data.customerShippingAddress !== data.customerAddress && (
+                    <div className="border-t border-slate-300 mt-2 pt-1.5 text-slate-700">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                        Shipped To / Consignee Address:
+                      </span>
+                      <p className="text-slate-700">{data.customerShippingAddress}</p>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </>
+            )}
 
             {/* Line Items Table */}
             <div className="border border-slate-400 mb-2 overflow-hidden">
@@ -662,7 +740,7 @@ export default function PakkaGSTInvoiceModal({
                 {data.additionalDiscountPaise && data.additionalDiscountPaise > 0 ? (
                   <div className="flex justify-between text-amber-800 font-semibold">
                     <span>
-                      Additional Bill Discount {data.additionalDiscountType === 'PERCENT' ? `(${data.additionalDiscountValue}%)` : '(Flat)'}:
+                      Discount {data.additionalDiscountType === 'PERCENT' ? `(${data.additionalDiscountValue}%)` : '(Flat)'}:
                     </span>
                     <span className="font-mono">-{formatINR(data.additionalDiscountPaise)}</span>
                   </div>
@@ -709,16 +787,31 @@ export default function PakkaGSTInvoiceModal({
                     )}
                   </>
                 )}
-                {data.roundOffPaise !== 0 && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">Round Off:</span>
-                    <span className="font-mono">{formatINR(data.roundOffPaise)}</span>
-                  </div>
-                )}
                 <div className="border-t border-slate-400 pt-1.5 flex justify-between font-bold text-sm text-slate-900">
-                  <span>{data.invoiceType === 'PAKKA_GST' ? 'INVOICE TOTAL:' : 'NET ESTIMATE PAYABLE:'}</span>
+                  <span>{data.invoiceType === 'PAKKA_GST' ? 'INVOICE TOTAL:' : 'GRAND TOTAL:'}</span>
                   <span className="font-mono text-blue-700">{formatINR(data.totalPaise)}</span>
                 </div>
+                {(() => {
+                  const rawPaid =
+                    data.paidPaise !== undefined ? data.paidPaise : data.cashTenderedPaise || 0;
+                  const paid = Math.max(0, Math.min(data.totalPaise, Number(rawPaid || 0)));
+                  if (paid <= 0) return null;
+                  const bal = Math.max(0, Number(data.balanceDuePaise ?? data.totalPaise - paid));
+                  return (
+                    <>
+                      <div className="flex justify-between text-emerald-700 font-semibold">
+                        <span>Paid:</span>
+                        <span className="font-mono">{formatINR(paid)}</span>
+                      </div>
+                      {bal > 0 && (
+                        <div className="flex justify-between text-amber-700 font-semibold">
+                          <span>Balance Due:</span>
+                          <span className="font-mono">{formatINR(bal)}</span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
 
@@ -755,19 +848,31 @@ export default function PakkaGSTInvoiceModal({
               </div>
             )}
 
-            {/* Bottom Signatory */}
-            <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400">
-              <div className="p-3 text-[10px] text-slate-500 flex flex-col justify-end">
-                <p>Customer Signature / Acceptance</p>
+            {/* Bottom Signatory (omitted on A5 Estimate Memos) */}
+            {!(data.invoiceType === 'KACCHA_ESTIMATE' && printLayout === 'A5') && (
+              <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400">
+                <div className="p-3 text-[10px] text-slate-500 flex flex-col justify-end">
+                  <p>Customer Signature / Acceptance</p>
+                </div>
+                <div className="p-3 text-right flex flex-col justify-between h-20">
+                  <p className="font-semibold text-[11px] text-slate-800">For {storeName}</p>
+                  <p className="text-[10px] text-slate-500">Authorized Signatory</p>
+                </div>
               </div>
-              <div className="p-3 text-right flex flex-col justify-between h-20">
-                <p className="font-semibold text-[11px] text-slate-800">For {storeName}</p>
-                <p className="text-[10px] text-slate-500">Authorized Signatory</p>
-              </div>
-            </div>
+            )}
           </div>
         )}
       </div>
+      <WhatsAppMultiNumberModal
+        isOpen={showWaMultiModal}
+        partyName={data.customerName}
+        docLabel={`${data.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${data.invoiceNumber}`}
+        candidates={waMultiCandidates}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          dispatchVoucherToPhone(phone, existingSignedUrl)
+        }
+        onClose={() => setShowWaMultiModal(false)}
+      />
     </div>
   );
 }

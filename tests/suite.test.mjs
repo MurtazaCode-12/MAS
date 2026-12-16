@@ -1443,12 +1443,15 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(a4Str.includes('Rs.'), true, 'Uses Rs. WinAnsi currency formatting');
 
     const memoBytes = pdf.generateVoucherPdfBytes(
-      { ...voucher, invoiceType: 'KACCHA_ESTIMATE', items: sixtyItems.slice(0, 5), cgstPaise: 0, sgstPaise: 0, igstPaise: 0, totalPaise: 50000 },
+      { ...voucher, invoiceNumber: '7', invoiceDate: '2026-12-10', invoiceType: 'KACCHA_ESTIMATE', items: sixtyItems.slice(0, 5), cgstPaise: 0, sgstPaise: 0, igstPaise: 0, roundOffPaise: 0, totalPaise: 50000 },
       'A5',
       { name: 'Mcodes Enterprise', gstin: '27AABCU9603R1ZM' }
     );
     const memoStr = Buffer.from(memoBytes).toString('latin1');
-    assert.equal(memoStr.includes('ESTIMATE MEMO'), true);
+    assert.equal(memoStr.includes('No: 7'), true);
+    assert.equal(memoStr.includes('ESTIMATE MEMO'), false, 'A5 Estimate Memo PDF omits title banner');
+    assert.equal(memoStr.includes('Signature'), false, 'A5 Estimate Memo PDF omits signatures block');
+    assert.equal(memoStr.includes('Round Off'), false, 'A5 Estimate Memo PDF omits Round Off');
     assert.equal(memoStr.includes('TAX INVOICE'), false);
     assert.equal(memoStr.includes('GST Rate Summary'), false, 'Estimate Memo PDF omits HSN/GST summary');
   });
@@ -1457,7 +1460,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     const cfgMod = loadTsModule('src/lib/printer-config.ts');
     const defaults = cfgMod.loadWorkstationPrinterConfig();
     assert.equal(defaults.taxInvoiceFormat, 'A4');
-    assert.equal(defaults.estimateMemoFormat, 'THERMAL_80MM');
+    assert.equal(defaults.estimateMemoFormat, 'A5');
     assert.equal(defaults.thermalLanPort, 9100);
     assert.equal(cfgMod.isTauriRuntime(), false);
 
@@ -1696,8 +1699,12 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     // 3. A4 / A5 Isolated Print HTML compliance
     const a5MemoHtml = buildVoucherPrintHtml(memoVoucher, 'A5');
     assert.equal(a5MemoHtml.includes('size: A5 portrait'), true);
-    assert.equal(a5MemoHtml.includes('margin: 8mm'), true);
-    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), true);
+    assert.equal(a5MemoHtml.includes('margin: 6mm'), true);
+    assert.equal(a5MemoHtml.includes('No: EST/26-27/0042'), true);
+    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), false);
+    assert.equal(a5MemoHtml.includes('Signature'), false);
+    assert.equal(a5MemoHtml.includes('Round Off'), false);
+    assert.equal(a5MemoHtml.includes('Last Balance'), false);
     assert.equal(a5MemoHtml.includes('रमेश'), false);
     assert.equal(a5MemoHtml.includes('CGST'), false);
     assert.equal(a5MemoHtml.includes('HSN / SAC Tax Summary'), false);
@@ -2993,13 +3000,15 @@ describe('Unified WhatsApp PDF Sharing (Private Storage + 30-Day Signed URLs)', 
     assert.equal(/[\u0900-\u097F]/.test(taxPdfText), false);
 
     const memoBlob = generateInvoicePdfBlob(
-      { ...baseTaxBill, invoiceNumber: 'EST/26-27/0010', invoiceType: 'KACCHA_ESTIMATE', cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxablePaise: 0, totalPaise: 100000 },
+      { ...baseTaxBill, invoiceNumber: '10', invoiceDate: '2026-12-10', invoiceType: 'KACCHA_ESTIMATE', cgstPaise: 0, sgstPaise: 0, igstPaise: 0, taxablePaise: 0, roundOffPaise: 0, totalPaise: 100000 },
       storeProfile,
       partyWithMarathi
     );
     const memoPdfText = await memoBlob.text();
     assert.equal(memoPdfText.startsWith('%PDF-'), true);
-    assert.equal(memoPdfText.includes('ESTIMATE MEMO'), true);
+    assert.equal(memoPdfText.includes('GRAND TOTAL'), true);
+    assert.equal(memoPdfText.includes('ESTIMATE MEMO'), false);
+    assert.equal(memoPdfText.includes('Signature'), false);
     assert.equal(memoPdfText.includes('GSTIN'), false);
     assert.equal(/[\u0900-\u097F]/.test(memoPdfText), false);
 
@@ -3615,7 +3624,11 @@ describe('AI Scan Bill / Memo (Matching, Decimal Math & Security Contracts)', ()
       ],
     };
     const a5MemoHtml = buildA4InvoiceHtml(specialMemo, { name: 'MCodes & Sons', gstin: '27AAACM0000A1Z5' }, 'A5');
-    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), true);
+    assert.equal(a5MemoHtml.includes('No: EST/26-27/0502'), true);
+    assert.equal(a5MemoHtml.includes('ESTIMATE MEMO'), false);
+    assert.equal(a5MemoHtml.includes('Signature'), false);
+    assert.equal(a5MemoHtml.includes('Round Off'), false);
+    assert.equal(a5MemoHtml.includes('Last Balance'), false);
     assert.equal(a5MemoHtml.includes('TAX INVOICE'), false);
     assert.equal(a5MemoHtml.includes('GSTIN'), false);
     assert.equal(a5MemoHtml.includes('CGST'), false);
@@ -3830,5 +3843,200 @@ describe('Multi-Area Routes, MRP & Category Discounts, and Fast Entry Removal', 
     assert.equal(mig1023.includes('default_mrp_discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0'), true);
     assert.equal(mig1023.includes('update_category_discount_and_reprice_atomic'), true);
     assert.equal(mig1023.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
+});
+
+describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Template', () => {
+  test('1024 SQL migration enforces monthly plain Estimate Memo sequences, CI areas index & zero auto round-off', () => {
+    const mig1024 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1024_party_item_billing_monthly_memo.sql'),
+      'utf8'
+    );
+    assert.equal(mig1024.includes('voucher_month_key'), true);
+    assert.equal(mig1024.includes('uq_invoices_store_memo_monthly_number'), true);
+    assert.equal(mig1024.includes('uq_invoices_store_tax_invoice_number'), true);
+    assert.equal(mig1024.includes('uq_areas_store_name_ci'), true);
+    assert.equal(mig1024.includes('get_next_voucher_preview'), true);
+    assert.equal(mig1024.includes('v_round_off_paise := 0'), true);
+    assert.equal(mig1024.includes('packed_by'), true);
+    assert.equal(mig1024.includes('transport_name'), true);
+    assert.equal(mig1024.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
+
+  test('Monthly plain Estimate Memo preview & Round-Off disabled by default (applyRoundOff: false)', () => {
+    const math = loadTsModule('src/lib/invoice-math.ts');
+    const dispatch = loadTsModule('src/lib/dispatch-utils.ts');
+    const dispatcher = loadTsModule('src/lib/print-dispatcher.ts');
+
+    assert.equal(math.generateVoucherNumberPreview('KACCHA_ESTIMATE', 1, '2026-12-15'), '1');
+    assert.equal(math.generateVoucherNumberPreview('KACCHA_ESTIMATE', 24, '2027-01-02'), '24');
+    assert.equal(math.generateVoucherNumberPreview('PAKKA_GST', 5, '2026-12-15'), 'INV/26-27/0005');
+
+    const bill = math.calculateCanonicalInvoice({
+      documentType: 'KACCHA_ESTIMATE',
+      items: [
+        {
+          productId: 'p1',
+          productName: 'Sample Item',
+          uomId: 'u1',
+          uomCode: 'PCS',
+          quantity: 1,
+          unitRatePaise: 10045,
+          gstRate: 18,
+        },
+      ],
+    });
+    assert.equal(bill.roundOffPaise, 0, 'Round-off must default to 0');
+    assert.equal(bill.roundedTotalPaise, 10045, 'Exact total preserved without rounding');
+
+    const roundedBill = math.calculateCanonicalInvoice({
+      documentType: 'PAKKA_GST',
+      applyRoundOff: true,
+      items: [
+        {
+          productId: 'p1',
+          productName: 'Sample Item',
+          uomId: 'u1',
+          uomCode: 'PCS',
+          quantity: 1,
+          unitRatePaise: 10045,
+          gstRate: 0,
+        },
+      ],
+    });
+    assert.equal(roundedBill.roundOffPaise, -45);
+    assert.equal(roundedBill.roundedTotalPaise, 10000);
+
+    assert.equal(
+      dispatch.buildBillPdfFilename({ invoiceType: 'KACCHA_ESTIMATE', invoiceNumber: '3', invoiceDate: '2026-12-16' }, 'A5'),
+      'Memo-2026-12-3.pdf'
+    );
+    assert.equal(
+      dispatcher.buildVoucherDocumentTitle({ invoiceType: 'KACCHA_ESTIMATE', invoiceNumber: '3', invoiceDate: '2026-12-16' }),
+      'Memo-2026-12-3'
+    );
+  });
+
+  test('buildA5MemoHtml renders crisp high-readability A5 Memo with all contacts, Area, Transport, Packed By & conditional Paid/Balance Due', () => {
+    const templates = loadTsModule('src/lib/invoice-templates.ts');
+    const baseMemo = {
+      invoiceNumber: '12',
+      invoiceType: 'KACCHA_ESTIMATE',
+      invoiceDate: '2026-12-16',
+      invoiceTime: '04:35 PM',
+      customerName: 'Shree Traders',
+      customerArea: 'Raviwar Peth, Pune',
+      customerPhones: ['9820011223', '9820099887'],
+      transportName: 'VRL Logistics',
+      packedBy: 'Ramesh',
+      paymentMode: 'CASH',
+      items: [
+        {
+          name: 'Door Closer Heavy',
+          variantType: 'SS',
+          variantSize: '65kg',
+          uom: 'PCS',
+          qty: 2,
+          unitRatePaise: 50000,
+          discountType: 'PERCENT',
+          discountValue: 10,
+          discountPaise: 10000,
+          taxablePaise: 90000,
+          gstRate: 0,
+          totalPaise: 90000,
+        },
+      ],
+      subtotalPaise: 100000,
+      discountPaise: 10000,
+      additionalDiscountPaise: 5000,
+      freightChargesPaise: 2500,
+      roundOffPaise: 0,
+      totalPaise: 87500,
+      paidPaise: 30000,
+      balanceDuePaise: 57500,
+    };
+
+    const htmlPaid = templates.buildA5MemoHtml(baseMemo, {
+      name: 'Apex Hardware',
+      address: 'Shop 4, Pune',
+      phone: '9000011111',
+      gstin: '27AABCU9603R1ZM',
+    });
+
+    assert.equal(htmlPaid.includes('margin: 6mm'), true);
+    assert.equal(htmlPaid.includes('<title>Memo-2026-12-12</title>'), true);
+    assert.equal(htmlPaid.includes('No: 12'), true);
+    assert.equal(htmlPaid.includes('Date: 2026-12-16'), true);
+    assert.equal(htmlPaid.includes('Time: 04:35 PM'), true);
+    assert.equal(htmlPaid.includes('Shree Traders'), true);
+    assert.equal(htmlPaid.includes('Area:</span> Raviwar Peth, Pune'), true);
+    assert.equal(htmlPaid.includes('9820011223 / 9820099887'), true);
+    assert.equal(htmlPaid.includes('Transport:</span> VRL Logistics'), true);
+    assert.equal(htmlPaid.includes('Packed By:</span> Ramesh'), true);
+    assert.equal(htmlPaid.includes('<span>Discount</span>'), true);
+    assert.equal(htmlPaid.includes('Grand Total'), true);
+    assert.equal(htmlPaid.includes('875.00'), true);
+    assert.equal(htmlPaid.includes('<span>Paid</span>'), true);
+    assert.equal(htmlPaid.includes('Balance Due'), true);
+    assert.equal(htmlPaid.includes('575.00'), true);
+
+    for (const forbidden of [
+      'ESTIMATE MEMO',
+      'Signature',
+      'Round Off',
+      'Last Balance',
+      'Additional',
+      'GSTIN',
+      'CGST',
+      'SGST',
+      'IGST',
+      'Chitti',
+      'Kaccha',
+    ]) {
+      assert.equal(htmlPaid.includes(forbidden), false, `A5 Memo must strictly omit "${forbidden}"`);
+    }
+
+    const htmlUnpaid = templates.buildA5MemoHtml(
+      { ...baseMemo, paidPaise: 0, cashTenderedPaise: 0, balanceDuePaise: 87500, paymentMode: 'CREDIT' },
+      { name: 'Apex Hardware' }
+    );
+    assert.equal(htmlUnpaid.includes('<span>Paid</span>'), false, 'Paid row hidden when paid === 0');
+    assert.equal(htmlUnpaid.includes('Balance Due'), false, 'Balance Due hidden when paid === 0');
+  });
+
+  test('Party multi-number WhatsApp extraction & numbers-only contact normalization', () => {
+    const dispatch = loadTsModule('src/lib/dispatch-utils.ts');
+    const party = {
+      id: 'p1',
+      name: 'Multi Contact Traders',
+      phone: '9820011223',
+      whatsapp_no: '+91 9820099887',
+      contacts_json: {
+        phones: ['9820011223', '9820055443', '09820099887'],
+      },
+    };
+    const candidates = dispatch.extractPartyPhoneNumbers(party);
+    assert.equal(candidates.length, 3, 'Deduplicates matching last-10 digits and preserves all distinct numbers');
+    assert.equal(dispatch.extractEditableContactPhones(party).length, 2, 'Secondary editable phones exclude primary number');
+    assert.equal(dispatch.formatPartyPhoneList(party).includes('9820055443'), true);
+  });
+
+  test('Party & Item Master UI cleanup + Billing flow source guards', () => {
+    const partyForm = fs.readFileSync(path.resolve(process.cwd(), 'src/components/customers/PartyRegistrationForm.tsx'), 'utf8');
+    const partyEditor = fs.readFileSync(path.resolve(process.cwd(), 'src/components/customers/PartyMasterEditor.tsx'), 'utf8');
+    const itemEditor = fs.readFileSync(path.resolve(process.cwd(), 'src/components/products/ItemEditorWorkspace.tsx'), 'utf8');
+    const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/billing/BillingScreen.tsx'), 'utf8');
+
+    for (const removed of ['FSSAI', 'GID', 'Firm Reg', 'Legal Entity Name', 'Party Logo']) {
+      assert.equal(partyForm.includes(removed), false, `PartyRegistrationForm must remove ${removed}`);
+    }
+    assert.equal(partyEditor.includes('PartyLogoAvatar'), false);
+    assert.equal(itemEditor.includes('Item Class'), false);
+    assert.equal(billingSrc.includes('get_next_voucher_preview'), true);
+    assert.equal(billingSrc.includes('data-final-billing-panel="true"'), true);
+    assert.equal(billingSrc.includes('WhatsAppMultiNumberModal'), true);
+    assert.equal(billingSrc.includes('Packed By'), true);
+    assert.equal(billingSrc.includes('Last Balance:'), true);
+    assert.equal(billingSrc.includes('Round Off'), false);
   });
 });

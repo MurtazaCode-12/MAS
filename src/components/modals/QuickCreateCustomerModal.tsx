@@ -45,9 +45,9 @@ export default function QuickCreateCustomerModal({
               <UserPlus className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="font-semibold text-sm text-[#0F172A]">+ New Account — Complete Party Registration</h3>
+              <h3 className="font-semibold text-sm text-[#0F172A]">+ New Account — Party Registration</h3>
               <p className="text-[11px] text-[#475569]">
-                All 6 sections &bull; Auto GSTIN verification &bull; Immediately selectable in Billing
+                Clean registration &bull; Auto GSTIN verification &bull; Auto-saved Area &amp; immediately selectable in Billing
               </p>
             </div>
           </div>

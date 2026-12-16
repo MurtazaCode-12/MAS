@@ -35,7 +35,7 @@ export function isTauriRuntime(): boolean {
 export function getDefaultWorkstationPrinterConfig(): WorkstationPrinterConfig {
   return {
     taxInvoiceFormat: 'A4',
-    estimateMemoFormat: 'THERMAL_80MM',
+    estimateMemoFormat: 'A5',
     autoPrintOnSave: false,
     autoDownloadWhatsappPdf: false,
     thermalMode: isTauriRuntime() ? 'TAURI_WINDOWS_SPOOLER' : 'BROWSER_DIALOG',

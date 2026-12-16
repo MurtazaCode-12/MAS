@@ -37,6 +37,7 @@ export interface SendDocumentOnWhatsAppParams {
   invoiceIds?: string[];
   summaryLines?: string[];
   pdfBlob: Blob;
+  existingSignedUrl?: string | null;
   autoDownloadLocal?: boolean;
   queryClient?: QueryClient | null;
   supabaseClient?: typeof supabase | null;
@@ -274,27 +275,30 @@ export async function sendDocumentOnWhatsApp(
   const storagePath = `${params.storeId}/${slug}/${safeDocNumber}-${safeDocId}.pdf`;
 
   try {
-    const { error: uploadErr } = await client.storage
-      .from(SHARED_BILLS_BUCKET)
-      .upload(storagePath, params.pdfBlob, {
-        upsert: true,
-        contentType: 'application/pdf',
-        cacheControl: '3600',
-      });
+    let signedUrl = (params.existingSignedUrl || '').trim();
+    if (!signedUrl) {
+      const { error: uploadErr } = await client.storage
+        .from(SHARED_BILLS_BUCKET)
+        .upload(storagePath, params.pdfBlob, {
+          upsert: true,
+          contentType: 'application/pdf',
+          cacheControl: '3600',
+        });
 
-    if (uploadErr) {
-      throw uploadErr;
+      if (uploadErr) {
+        throw uploadErr;
+      }
+
+      const { data: signedData, error: signedErr } = await client.storage
+        .from(SHARED_BILLS_BUCKET)
+        .createSignedUrl(storagePath, SIGNED_PDF_TTL_SECONDS);
+
+      if (signedErr || !signedData?.signedUrl) {
+        throw signedErr || new Error('Could not generate 30-day PDF link.');
+      }
+
+      signedUrl = signedData.signedUrl;
     }
-
-    const { data: signedData, error: signedErr } = await client.storage
-      .from(SHARED_BILLS_BUCKET)
-      .createSignedUrl(storagePath, SIGNED_PDF_TTL_SECONDS);
-
-    if (signedErr || !signedData?.signedUrl) {
-      throw signedErr || new Error('Could not generate 30-day PDF link.');
-    }
-
-    const signedUrl = signedData.signedUrl;
     const messageText = buildWhatsAppDocumentMessage({
       storeName: params.storeName,
       partyName: params.partyName,

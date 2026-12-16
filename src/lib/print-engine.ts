@@ -34,7 +34,7 @@ const PAGE_DIMENSION_SPECS: Record<PrintPageSize, PageDimensionSpec> = {
   A5: {
     width: '148mm',
     height: '210mm',
-    pageCss: 'size: A5 portrait; margin: 8mm;',
+    pageCss: 'size: A5 portrait; margin: 6mm;',
   },
   '80mm': {
     width: '80mm',

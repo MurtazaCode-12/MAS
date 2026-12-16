@@ -62,6 +62,7 @@ export function resolveFollowupWhatsAppTarget(party?: Partial<CachedParty> | nul
   return (
     party.whatsapp_no ||
     party.phone ||
+    party.contacts_json?.phones?.[0] ||
     party.contacts_json?.owner?.contact ||
     party.contacts_json?.contact_person?.contact ||
     party.contacts_json?.accounts_person?.contact ||

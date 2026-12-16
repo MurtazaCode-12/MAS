@@ -9,10 +9,11 @@ import { formatThermalPlainText } from '@/lib/escpos-builder';
 import { loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
 import { formatUserError } from '@/lib/format-user-error';
-import { formatBillPrintDataMessage, dispatchViaEmail } from '@/lib/dispatch-utils';
+import { formatBillPrintDataMessage, dispatchViaEmail, extractPartyPhoneNumbers, type PartyPhoneCandidate } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 
 interface KacchaReceiptModalProps {
   data: BillPrintData;
@@ -74,17 +75,21 @@ export default function KacchaReceiptModal({
   };
 
   const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
+  const [waMultiCandidates, setWaMultiCandidates] = useState<PartyPhoneCandidate[]>([]);
+  const [showWaMultiModal, setShowWaMultiModal] = useState(false);
 
-  const handleWhatsApp = async () => {
-    if (isSendingWhatsapp) return;
+  const dispatchKacchaToPhone = async (
+    targetPhone: string,
+    existingSignedUrl?: string | null
+  ): Promise<{ ok: boolean; signedUrl?: string; error?: string; popupBlocked?: boolean }> => {
     setIsSendingWhatsapp(true);
-    setFeedback('Generating & uploading PDF...');
+    setFeedback(existingSignedUrl ? 'Opening WhatsApp...' : 'Generating & uploading PDF...');
     try {
       const pdfBlob = generateInvoicePdfBlob(data, activeStore);
       const res = await sendDocumentOnWhatsApp({
         storeId: storeId || activeStore?.id || '',
         storeName: activeStore?.trade_name || activeStore?.name || data.storeName,
-        phone: data.customerWhatsapp || data.customerPhone,
+        phone: targetPhone,
         partyId: partyId || null,
         partyName: data.customerName,
         docId: invoiceId || data.invoiceNumber,
@@ -99,6 +104,7 @@ export default function KacchaReceiptModal({
             : 'Payment Status: PAID',
         ],
         pdfBlob,
+        existingSignedUrl,
         onProgress: (m) => setFeedback(m),
       });
       if (!res.ok) {
@@ -109,9 +115,26 @@ export default function KacchaReceiptModal({
         setFeedback(`PDF uploaded & opened WhatsApp for ${data.customerName}`);
       }
       setTimeout(() => setFeedback(null), 5000);
+      return {
+        ok: res.ok,
+        signedUrl: res.signedUrl,
+        error: res.error,
+        popupBlocked: res.popupBlocked,
+      };
     } finally {
       setIsSendingWhatsapp(false);
     }
+  };
+
+  const handleWhatsApp = async () => {
+    if (isSendingWhatsapp) return;
+    const candidates = extractPartyPhoneNumbers(data, data.customerWhatsapp || data.customerPhone);
+    if (candidates.length > 1) {
+      setWaMultiCandidates(candidates);
+      setShowWaMultiModal(true);
+      return;
+    }
+    await dispatchKacchaToPhone(candidates[0]?.normalized || data.customerWhatsapp || data.customerPhone || '');
   };
 
   const handleEmail = () => {
@@ -262,6 +285,16 @@ export default function KacchaReceiptModal({
           </div>
         </div>
       </div>
+      <WhatsAppMultiNumberModal
+        isOpen={showWaMultiModal}
+        partyName={data.customerName}
+        docLabel={`Estimate Memo #${data.invoiceNumber}`}
+        candidates={waMultiCandidates}
+        onSendToPhone={(phone, existingSignedUrl) =>
+          dispatchKacchaToPhone(phone, existingSignedUrl)
+        }
+        onClose={() => setShowWaMultiModal(false)}
+      />
     </div>
   );
 }

@@ -64,6 +64,7 @@ export interface BillCalculationOptions {
   applyFreightTransportGst?: boolean;
   isInterState?: boolean;
   placeOfSupply?: string;
+  applyRoundOff?: boolean;
 }
 
 export interface BillCalculationSummary {
@@ -126,8 +127,12 @@ export function generateVoucherNumberPreview(
   sequenceNum: number = 1,
   dateInput?: Date | string
 ): string {
+  if (docType === 'KACCHA_ESTIMATE') {
+    const seq = Number.isFinite(sequenceNum) && sequenceNum > 0 ? Math.floor(sequenceNum) : 1;
+    return `${seq}`;
+  }
   const fy = getIndianFinancialYear(dateInput);
-  const prefix = docType === 'PAKKA_GST' ? 'INV' : 'EST';
+  const prefix = docType === 'PAKKA_GST' ? 'INV' : docType === 'SALES_ORDER' ? 'SO' : 'DC';
   const padded = sequenceNum.toString().padStart(4, '0');
   return `${prefix}/${fy}/${padded}`;
 }
@@ -396,10 +401,12 @@ export function calculateCanonicalInvoice(options: BillCalculationOptions): Bill
     .plus(transportPaise)
     .plus(grandTotalTaxPaise);
 
-  // Step 8: Statutory Round-Off (±₹0.50) to nearest integer Rupee (100 paise)
-  const roundedRupees = grossPayable.dividedBy(100).round();
-  const roundedTotalPaise = roundedRupees.times(100);
-  const roundOffPaise = roundedTotalPaise.minus(grossPayable);
+  // Step 8: Round-Off disabled by default (opt-in only via applyRoundOff: true)
+  const shouldRoundOff = Boolean(options.applyRoundOff);
+  const roundedTotalPaise = shouldRoundOff
+    ? grossPayable.dividedBy(100).round().times(100)
+    : grossPayable;
+  const roundOffPaise = shouldRoundOff ? roundedTotalPaise.minus(grossPayable) : new Decimal(0);
 
   const totalSavingsPaise = totalLineDiscount.plus(overallDiscountPaise);
 

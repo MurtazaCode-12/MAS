@@ -211,6 +211,64 @@ function intPaise(v: unknown): number {
   return Number.isFinite(n) ? Math.round(n) : 0;
 }
 
+function formatTimeFromRaw(raw: Record<string, any>): string | undefined {
+  const explicit = raw.invoiceTime || raw.invoice_time;
+  if (typeof explicit === 'string' && explicit.trim()) {
+    return sanitizeEnglishPrintText(explicit.trim());
+  }
+  const created = raw.created_at || raw.createdAt;
+  if (typeof created === 'string' && created.includes('T')) {
+    const dt = new Date(created);
+    if (!Number.isNaN(dt.getTime())) {
+      return sanitizeEnglishPrintText(
+        dt.toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        })
+      );
+    }
+  }
+  return undefined;
+}
+
+function extractCleanPhoneStrings(data: BillPrintData): string[] {
+  const rawList: string[] = [];
+  if (Array.isArray(data.customerPhones)) {
+    for (const p of data.customerPhones) {
+      if (p) rawList.push(String(p));
+    }
+  }
+  if (data.customerWhatsapp) rawList.push(String(data.customerWhatsapp));
+  if (data.customerPhone) rawList.push(String(data.customerPhone));
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of rawList) {
+    for (const part of entry.split(/[,/|;\n]+/)) {
+      const clean = sanitizeEnglishPrintText(part);
+      if (!clean) continue;
+      const digits = clean.replace(/\D/g, '');
+      const key = digits.length >= 10 ? digits.slice(-10) : digits || clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
+}
+
+function buildMemoDocumentTitleSlug(data: Pick<BillPrintData, 'invoiceNumber' | 'invoiceDate'>): string {
+  const ymMatch = String(data.invoiceDate || '').trim().match(/^(\d{4}-\d{2})/);
+  const ym = ymMatch ? ymMatch[1] : new Date().toISOString().slice(0, 7);
+  const safeNum =
+    sanitizeEnglishPrintText(data.invoiceNumber || '1')
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || '1';
+  return `Memo-${ym}-${safeNum}`;
+}
+
 type FlexibleVoucher = Partial<BillPrintData> & Record<string, any>;
 
 function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
@@ -248,11 +306,19 @@ function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
   const totalPaise = intPaise(
     raw.totalPaise ?? raw.grand_total_paise ?? raw.total_paise ?? raw.total_amount
   );
+  const rawPaid =
+    raw.paidPaise ??
+    raw.paid_paise ??
+    raw.amount_received_paise ??
+    raw.paid_amount_paise ??
+    raw.cashTenderedPaise ??
+    raw.cash_tendered_paise;
 
   return {
-    invoiceNumber: String(raw.invoiceNumber || raw.invoice_number || 'DOC-001'),
+    invoiceNumber: String(raw.invoiceNumber || raw.invoice_number || (isTax ? 'DOC-001' : '1')),
     invoiceType,
     invoiceDate: String(raw.invoiceDate || raw.invoice_date || ''),
+    invoiceTime: formatTimeFromRaw(raw),
     storeName: String(raw.storeName || raw.store_name || ''),
     storeAddress: String(raw.storeAddress || raw.store_address || ''),
     storePhone: raw.storePhone || raw.store_phone || undefined,
@@ -266,8 +332,15 @@ function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
     ),
     customerLegalName: raw.customerLegalName || raw.customer_legal_name || undefined,
     customerPhone: raw.customerPhone || raw.customer_phone || raw.party_phone || undefined,
+    customerPhones: Array.isArray(raw.customerPhones)
+      ? raw.customerPhones
+      : Array.isArray(raw.customer_phones)
+        ? raw.customer_phones
+        : undefined,
     customerWhatsapp: raw.customerWhatsapp || raw.customer_whatsapp || raw.party_whatsapp || undefined,
     customerEmail: raw.customerEmail || raw.customer_email || undefined,
+    customerArea:
+      raw.customerArea || raw.customer_area || raw.party_area || raw.area_name || undefined,
     customerGstin: isTax ? (raw.customerGstin || raw.customer_gstin || raw.party_gstin || undefined) : undefined,
     customerAddress: raw.customerAddress || raw.customer_address || raw.party_address || undefined,
     customerShippingAddress: raw.customerShippingAddress || raw.customer_shipping_address || undefined,
@@ -291,15 +364,322 @@ function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
     roundOffPaise: intPaise(raw.roundOffPaise ?? raw.round_off_paise),
     totalPaise,
     paymentMode: String(raw.paymentMode || raw.payment_mode || 'CASH'),
+    paidPaise: rawPaid !== undefined ? intPaise(rawPaid) : undefined,
     cashTenderedPaise: intPaise(raw.cashTenderedPaise ?? raw.cash_tendered_paise),
     changeReturnedPaise: intPaise(raw.changeReturnedPaise ?? raw.change_returned_paise),
     balanceDuePaise: intPaise(raw.balanceDuePaise ?? raw.balance_due_paise ?? raw.balance_amount_paise),
-    transporterName: raw.transporterName || raw.transporter_name || undefined,
+    transporterName: raw.transporterName || raw.transporter_name || raw.transportName || raw.transport_name || undefined,
+    transportName: raw.transportName || raw.transport_name || raw.transporterName || raw.transporter_name || undefined,
     lrNumber: raw.lrNumber || raw.lr_number || undefined,
     vehicleNumber: raw.vehicleNumber || raw.vehicle_number || undefined,
     dispatchMode: raw.dispatchMode || raw.dispatch_mode || undefined,
     packedBy: raw.packedBy || raw.packed_by || undefined,
   };
+}
+
+/**
+ * High-readability A5 (148x210mm) Estimate Memo HTML renderer:
+ * - Strict #000000 on #FFFFFF high-contrast layout (6mm page margins)
+ * - Readable 12px-13px table/body and 14px-16px headers/Grand Total
+ * - Strictly omits title banner, Round Off, Last Balance, and Signature blocks
+ * - Prints Party Name, Area, ALL Contact Numbers, Transport Name, Packed By, Date, Time & Plain Memo No
+ * - Prints Paid & Balance Due ONLY when paid > 0
+ */
+export function buildA5MemoHtml(
+  invoice: FlexibleVoucher,
+  store: PrintStoreMetaInput = {}
+): string {
+  const data = normalizeVoucherData({ ...invoice, invoiceType: 'KACCHA_ESTIMATE' });
+  const storeInfo = normalizeStoreMeta(store, data);
+  const storeName = escapeHtml(storeInfo.name);
+  const storeAddress = escapeHtml(storeInfo.address);
+  const storePhone = escapeHtml(storeInfo.phone);
+
+  const customerName = cleanHtmlText(data.customerName || 'Counter Cash Customer');
+  const customerArea = cleanHtmlText(data.customerArea || '');
+  const phoneList = extractCleanPhoneStrings(data);
+  const phonesDisplay = cleanHtmlText(phoneList.join(' / '));
+  const transportDisplay = cleanHtmlText(data.transportName || data.transporterName || '');
+  const packedByDisplay = cleanHtmlText(data.packedBy || '');
+  const lrDisplay = cleanHtmlText(data.lrNumber || '');
+
+  const billDiscountPaise = data.additionalDiscountPaise || data.invoiceDiscountPaise || 0;
+  const freightPaise = data.freightChargesPaise || 0;
+  const transportPaise = data.transportChargesPaise || 0;
+  const packingPaise = data.packingChargesPaise || 0;
+  const hasBreakdown =
+    data.discountPaise > 0 ||
+    billDiscountPaise > 0 ||
+    freightPaise > 0 ||
+    transportPaise > 0 ||
+    packingPaise > 0;
+
+  const rawPaidPaise =
+    data.paidPaise !== undefined ? data.paidPaise : data.cashTenderedPaise || 0;
+  const paidPaise = Math.max(0, Math.min(data.totalPaise, Number(rawPaidPaise || 0)));
+  const balanceDuePaise =
+    paidPaise > 0
+      ? Math.max(0, Number(data.balanceDuePaise ?? data.totalPaise - paidPaise))
+      : 0;
+
+  const docTitle = buildMemoDocumentTitleSlug(data);
+
+  const itemRowsHtml = data.items
+    .map((it, idx) => {
+      const varParts = [
+        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
+        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
+      ].filter(Boolean);
+      const itemLabel = cleanHtmlText(it.name);
+      const varSub =
+        varParts.length > 0
+          ? `<div class="var-sub">${cleanHtmlText(varParts.join(' - '))}</div>`
+          : '';
+      const discText =
+        it.discountPaise && it.discountPaise > 0
+          ? it.discountType === 'FLAT'
+            ? formatInrHtml(it.discountPaise, false)
+            : `${it.discountValue || 0}%`
+          : '&mdash;';
+
+      return `
+      <tr>
+        <td class="c">${idx + 1}</td>
+        <td>
+          <div class="item-name">${itemLabel}</div>
+          ${varSub}
+        </td>
+        <td class="r num">${it.qty}</td>
+        <td class="c">${cleanHtmlText(it.uom || 'PCS')}</td>
+        <td class="r num">${formatInrHtml(it.unitRatePaise, false)}</td>
+        <td class="r num">${discText}</td>
+        <td class="r num bold">${formatInrHtml(it.totalPaise, false)}</td>
+      </tr>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(docTitle)}</title>
+<style>
+  :root { color-scheme: light only; }
+  @page { size: A5 portrait; margin: 6mm; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    font-size: 12.5px;
+    line-height: 1.35;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .doc { width: 100%; background: #FFFFFF; color: #000000; }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .bold { font-weight: 700; }
+  .c { text-align: center; }
+  .r { text-align: right; }
+  .dup-banner {
+    border: 1px solid #000000;
+    text-align: center;
+    font-weight: 700;
+    font-size: 11px;
+    padding: 3px;
+    margin-bottom: 6px;
+    letter-spacing: 0.05em;
+  }
+  .top-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    border-bottom: 1.5px solid #000000;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+  }
+  .store-name {
+    font-size: 16px;
+    font-weight: 800;
+    color: #000000;
+    line-height: 1.2;
+  }
+  .store-meta {
+    font-size: 11.5px;
+    color: #1E293B;
+    margin-top: 2px;
+  }
+  .doc-meta {
+    text-align: right;
+    flex-shrink: 0;
+    font-size: 12px;
+  }
+  .doc-no {
+    font-size: 15px;
+    font-weight: 800;
+    color: #000000;
+  }
+  .party-grid {
+    display: grid;
+    grid-template-columns: 1.35fr 0.95fr;
+    gap: 8px;
+    border: 1px solid #475569;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    font-size: 12px;
+  }
+  .party-name {
+    font-size: 14px;
+    font-weight: 800;
+    color: #000000;
+  }
+  .meta-line {
+    margin-top: 2px;
+    color: #0F172A;
+  }
+  .lbl {
+    font-weight: 700;
+    color: #334155;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 6px;
+  }
+  thead { display: table-header-group; }
+  th, td {
+    border: 1px solid #64748B;
+    padding: 4px 5px;
+    vertical-align: top;
+    color: #000000;
+    font-size: 12.5px;
+  }
+  th {
+    background: #F1F5F9;
+    font-weight: 700;
+    font-size: 12px;
+  }
+  tbody tr:nth-child(even) { background: #F8FAFC; }
+  tr, .totals-wrap { break-inside: avoid; page-break-inside: avoid; }
+  .item-name { font-weight: 600; color: #000000; }
+  .var-sub { font-size: 11px; color: #334155; margin-top: 1px; }
+  .totals-wrap {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 6px;
+  }
+  .totals-box {
+    width: 58%;
+    border: 1px solid #475569;
+    padding: 6px 8px;
+    font-size: 12.5px;
+  }
+  .tot-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 2px 0;
+  }
+  .tot-grand {
+    border-top: 1.5px solid #000000;
+    margin-top: 4px;
+    padding-top: 5px;
+    font-size: 15.5px;
+    font-weight: 800;
+    color: #000000;
+  }
+  .tot-paid {
+    border-top: 1px dashed #94A3B8;
+    margin-top: 4px;
+    padding-top: 4px;
+    font-weight: 600;
+  }
+  .words-line {
+    border-top: 1px solid #94A3B8;
+    padding-top: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #0F172A;
+  }
+</style>
+</head>
+<body>
+  <div class="doc">
+    ${data.isDuplicate ? '<div class="dup-banner">DUPLICATE COPY</div>' : ''}
+    <div class="top-head">
+      <div>
+        <div class="store-name">${storeName}</div>
+        ${storeAddress ? `<div class="store-meta">${storeAddress}</div>` : ''}
+        ${storePhone ? `<div class="store-meta">Ph: ${storePhone}</div>` : ''}
+      </div>
+      <div class="doc-meta">
+        <div class="doc-no mono">No: ${cleanHtmlText(data.invoiceNumber)}</div>
+        <div class="mono" style="margin-top:2px;">Date: ${cleanHtmlText(data.invoiceDate)}</div>
+        ${data.invoiceTime ? `<div class="mono">Time: ${cleanHtmlText(data.invoiceTime)}</div>` : ''}
+      </div>
+    </div>
+
+    <div class="party-grid">
+      <div>
+        <div class="party-name">${customerName}</div>
+        ${customerArea ? `<div class="meta-line"><span class="lbl">Area:</span> ${customerArea}</div>` : ''}
+        ${phonesDisplay ? `<div class="meta-line mono"><span class="lbl">Contact:</span> ${phonesDisplay}</div>` : ''}
+      </div>
+      <div class="r">
+        ${transportDisplay ? `<div class="meta-line"><span class="lbl">Transport:</span> ${transportDisplay}</div>` : ''}
+        ${lrDisplay ? `<div class="meta-line mono"><span class="lbl">LR:</span> ${lrDisplay}</div>` : ''}
+        ${packedByDisplay ? `<div class="meta-line"><span class="lbl">Packed By:</span> ${packedByDisplay}</div>` : ''}
+        <div class="meta-line"><span class="lbl">Mode:</span> ${cleanHtmlText(data.paymentMode || 'CASH')}</div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="c" style="width:26px;">#</th>
+          <th style="text-align:left;">Item</th>
+          <th class="r" style="width:46px;">Qty</th>
+          <th class="c" style="width:44px;">Unit</th>
+          <th class="r" style="width:68px;">Rate</th>
+          <th class="r" style="width:48px;">Disc</th>
+          <th class="r" style="width:82px;">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${itemRowsHtml}
+      </tbody>
+    </table>
+
+    <div class="totals-wrap">
+      <div class="totals-box">
+        ${hasBreakdown ? `<div class="tot-row"><span>Subtotal</span><span class="num">${formatInrHtml(data.subtotalPaise)}</span></div>` : ''}
+        ${data.discountPaise > 0 ? `<div class="tot-row"><span>Line Discounts</span><span class="num">-${formatInrHtml(data.discountPaise)}</span></div>` : ''}
+        ${billDiscountPaise > 0 ? `<div class="tot-row"><span>Discount</span><span class="num">-${formatInrHtml(billDiscountPaise)}</span></div>` : ''}
+        ${freightPaise > 0 ? `<div class="tot-row"><span>Freight</span><span class="num">+${formatInrHtml(freightPaise)}</span></div>` : ''}
+        ${transportPaise > 0 ? `<div class="tot-row"><span>Transport</span><span class="num">+${formatInrHtml(transportPaise)}</span></div>` : ''}
+        ${packingPaise > 0 ? `<div class="tot-row"><span>Packing</span><span class="num">+${formatInrHtml(packingPaise)}</span></div>` : ''}
+        <div class="tot-row tot-grand">
+          <span>Grand Total</span>
+          <span class="num">${formatInrHtml(data.totalPaise)}</span>
+        </div>
+        ${
+          paidPaise > 0
+            ? `<div class="tot-row tot-paid"><span>Paid</span><span class="num">${formatInrHtml(paidPaise)}</span></div>
+               ${balanceDuePaise > 0 ? `<div class="tot-row bold"><span>Balance Due</span><span class="num">${formatInrHtml(balanceDuePaise)}</span></div>` : ''}`
+            : ''
+        }
+      </div>
+    </div>
+
+    <div class="words-line">
+      Amount in Words: ${escapeHtml(amountInIndianWords(data.totalPaise))}
+    </div>
+  </div>
+</body>
+</html>`;
 }
 
 /**
@@ -312,6 +692,9 @@ export function buildA4InvoiceHtml(
   format: 'A4' | 'A5' = 'A4'
 ): string {
   const data = normalizeVoucherData(invoice);
+  if (format === 'A5' && data.invoiceType !== 'PAKKA_GST') {
+    return buildA5MemoHtml(data, store);
+  }
   const storeInfo = normalizeStoreMeta(store, data);
   const isA5 = format === 'A5';
   const isTax = data.invoiceType === 'PAKKA_GST';
@@ -709,7 +1092,7 @@ export function buildA4InvoiceHtml(
       <div class="totals-right">
         <div class="tot-row"><span class="muted">Gross Subtotal</span><span class="num">${formatInrHtml(data.subtotalPaise)}</span></div>
         ${data.discountPaise > 0 ? `<div class="tot-row"><span class="muted">Line Discounts</span><span class="num">-${formatInrHtml(data.discountPaise)}</span></div>` : ''}
-        ${addlDisc > 0 ? `<div class="tot-row"><span class="muted">Addl Discount</span><span class="num">-${formatInrHtml(addlDisc)}</span></div>` : ''}
+        ${addlDisc > 0 ? `<div class="tot-row"><span class="muted">Discount</span><span class="num">-${formatInrHtml(addlDisc)}</span></div>` : ''}
         ${data.freightChargesPaise && data.freightChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Freight Charges</span><span class="num">+${formatInrHtml(data.freightChargesPaise)}</span></div>` : ''}
         ${data.transportChargesPaise && data.transportChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Transport Charges</span><span class="num">+${formatInrHtml(data.transportChargesPaise)}</span></div>` : ''}
         ${data.packingChargesPaise && data.packingChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Packing Charges</span><span class="num">+${formatInrHtml(data.packingChargesPaise)}</span></div>` : ''}
