@@ -1,7 +1,8 @@
 'use client';
 
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
-import React, { useState, useEffect, useRef, useMemo, useDeferredValue } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useDeferredValue, Suspense } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualList } from '@/hooks/useVirtualWindow';
 import { useMasterData } from '@/context/MasterDataContext';
@@ -121,6 +122,9 @@ const SELLING_UNITS = ITEM_UOM_OPTIONS.map((code) => ({
 
 function StockPageContent() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const urlAction = searchParams.get('action');
   const { products, categories, setProductsState: setProducts } = useMasterData();
   const { isStockTrackingEnabled, activeStore, isReadOnlyLicense } = useTenantConfig();
   const [search, setSearch] = useState('');
@@ -169,6 +173,14 @@ function StockPageContent() {
   // =========================================================================
   const [editingProduct, setEditingProduct] = useState<CachedProduct | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [createItemNonce, setCreateItemNonce] = useState(1);
+
+  useEffect(() => {
+    if (urlAction === 'new') {
+      setEditingProduct(null);
+      setShowAddModal(true);
+    }
+  }, [urlAction]);
 
   // =========================================================================
   // 4. ITEM SELECTION & DELETE (Single & Bulk)
@@ -1388,15 +1400,55 @@ function StockPageContent() {
     }
 
     setFlashNotice(
-      `✓ ${isEdit ? 'Updated' : 'Created'} ${canonicalProd.item_code || canonicalProd.sku} "${canonicalProd.name}" (${canonicalProd.variants?.length || 0} type/size row(s))`
+      `✓ Item saved: ${canonicalProd.item_code || canonicalProd.sku} "${canonicalProd.name}" (${canonicalProd.variants?.length || 0} type/size row(s))`
     );
     setTimeout(() => setFlashNotice(null), 3500);
-    setEditingProduct(null);
-    setShowAddModal(false);
+    if (isEdit) {
+      setEditingProduct(null);
+      setShowAddModal(false);
+    } else {
+      setCreateItemNonce((n) => n + 1);
+    }
   };
 
+  if (showAddModal || editingProduct) {
+    return (
+      <div className="w-full flex-1 min-h-0 flex flex-col bg-[#F8FAFC]">
+        {flashNotice && (
+          <div className="bg-[#ECFDF5] border-b border-emerald-200 text-[#047857] px-4 sm:px-6 py-2 text-xs font-semibold flex items-center gap-2 shrink-0">
+            <Check className="w-4 h-4 text-[#047857]" />
+            <span>{flashNotice}</span>
+          </div>
+        )}
+        <ItemEditorWorkspace
+          key={editingProduct ? editingProduct.id : `create-item-${createItemNonce}`}
+          mode={editingProduct ? 'EDIT' : 'CREATE'}
+          initialProduct={editingProduct}
+          existingProducts={products}
+          trackStock={isStockTrackingEnabled}
+          onSave={handleSaveFromWorkspace}
+          onNewItem={() => {
+            setEditingProduct(null);
+            setShowAddModal(true);
+            setCreateItemNonce((n) => n + 1);
+          }}
+          onDelete={(p) => {
+            setEditingProduct(null);
+            setShowAddModal(false);
+            setProductToDelete(p);
+          }}
+          onClose={() => {
+            setEditingProduct(null);
+            setShowAddModal(false);
+            if (urlAction === 'new') router.replace('/products');
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex-1 bg-slate-50 p-5 flex flex-col overflow-y-auto text-xs select-none">
+    <div className="w-full flex-1 bg-slate-50 p-4 sm:p-5 flex flex-col overflow-y-auto text-xs select-none">
       {/* Hidden File Inputs */}
       <input
         ref={universalFileInputRef}
@@ -2846,7 +2898,7 @@ function StockPageContent() {
                                         {isExpanded && (
                                           <tr className="bg-purple-50/50">
                                             <td colSpan={12} className="p-3.5 border-b-2 border-purple-200">
-                                              <div className="space-y-2.5 max-w-4xl mx-auto">
+                                              <div className="space-y-2.5 w-full">
                                                 <div className="flex items-center justify-between">
                                                   <div className="flex items-center space-x-2">
                                                     <div className="bg-purple-600 text-white p-1 rounded">
@@ -3243,27 +3295,6 @@ function StockPageContent() {
       )}
 
       {/* ========================================================================= */}
-      {/* ITEM CREATE / EDIT WORKSPACE */}
-      {/* ========================================================================= */}
-      {(showAddModal || editingProduct) && (
-        <ItemEditorWorkspace
-          mode={editingProduct ? 'EDIT' : 'CREATE'}
-          initialProduct={editingProduct}
-          existingProducts={products}
-          trackStock={isStockTrackingEnabled}
-          onSave={handleSaveFromWorkspace}
-          onDelete={(p) => {
-            setEditingProduct(null);
-            setProductToDelete(p);
-          }}
-          onClose={() => {
-            setEditingProduct(null);
-            setShowAddModal(false);
-          }}
-        />
-      )}
-
-      {/* ========================================================================= */}
       {/* CATEGORY MASTER & BULK MRP DISCOUNT MODAL */}
       {/* ========================================================================= */}
       {showCategoryModal && (
@@ -3559,7 +3590,9 @@ function StockPageContent() {
 export default function StockPage() {
   return (
     <ModuleErrorBoundary moduleName="Inventory & Item Master">
-      <StockPageContent />
+      <Suspense fallback={<div className="p-6 text-sm text-[#475569]">Loading Items...</div>}>
+        <StockPageContent />
+      </Suspense>
     </ModuleErrorBoundary>
   );
 }

@@ -26,10 +26,11 @@ import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { isRouteEnabled } from '@/config/feature-flags';
 import { normalizeAppPath } from '@/lib/route-path';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 
 /**
  * Mobile Phone (<768px) Bottom 5-Tab Navigation Bar (`60px` + safe area)
- * Tabs: Billing, All Bills, Parties, Stock, More drawer (Accounts/Tally/Reports/Settings).
+ * Tabs: Billing, All Bills, Parties, Stock, More drawer (Ledgers/Accounts/Tally/Reports/Settings).
  */
 export default function MobileBottomNav() {
   const pathname = normalizeAppPath(usePathname());
@@ -42,7 +43,7 @@ export default function MobileBottomNav() {
       !authLoading &&
       !isProfileLoading &&
       isSuperAdmin === true &&
-      user?.app_metadata?.is_super_admin === true
+      isStrictPlatformSuperAdmin(user)
   );
 
   useEffect(() => {
@@ -64,7 +65,7 @@ export default function MobileBottomNav() {
     { href: '/products', label: 'Stock', icon: Package, active: pathname === '/products' },
   ];
 
-  const isMoreRouteActive = ['/banking', '/reports', '/admin', '/settings/profile', '/settings/printing', '/settings/staff', '/daybook', '/trial-balance', '/staff', ...(canShowSuperAdminConsole ? ['/super-admin'] : [])].includes(
+  const isMoreRouteActive = ['/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/banking', '/reports', '/admin', '/settings/profile', '/settings/printing', '/settings/staff', '/daybook', '/trial-balance', '/staff', ...(canShowSuperAdminConsole ? ['/super-admin'] : [])].includes(
     pathname
   );
 
@@ -206,6 +207,30 @@ export default function MobileBottomNav() {
             </div>
 
             <div className="space-y-1 mb-3">
+              <Link
+                href="/ledgers/customer"
+                onClick={() => setMoreOpen(false)}
+                className="min-h-[44px] px-3 rounded-[6px] hover:bg-[#F1F5F9] flex items-center gap-2.5 text-sm font-medium text-[#0F172A]"
+              >
+                <BookOpen className="w-4 h-4 text-[#2563EB]" />
+                <span>Customer-Based Ledger</span>
+              </Link>
+              <Link
+                href="/ledgers/area"
+                onClick={() => setMoreOpen(false)}
+                className="min-h-[44px] px-3 rounded-[6px] hover:bg-[#F1F5F9] flex items-center gap-2.5 text-sm font-medium text-[#0F172A]"
+              >
+                <BookOpen className="w-4 h-4 text-[#2563EB]" />
+                <span>Area-Based Ledger</span>
+              </Link>
+              <Link
+                href="/ledgers/salesperson"
+                onClick={() => setMoreOpen(false)}
+                className="min-h-[44px] px-3 rounded-[6px] hover:bg-[#F1F5F9] flex items-center gap-2.5 text-sm font-medium text-[#0F172A]"
+              >
+                <BookOpen className="w-4 h-4 text-[#2563EB]" />
+                <span>Salesperson-Based Ledger</span>
+              </Link>
               <Link
                 href="/daybook"
                 onClick={() => setMoreOpen(false)}

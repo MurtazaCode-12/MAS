@@ -6,12 +6,14 @@ import {
   Layers,
   Plus,
   Trash2,
-  Check,
   X,
   AlertCircle,
   Eye,
   EyeOff,
+  ArrowLeft,
+  Save,
 } from 'lucide-react';
+import { handleFormEnterKey } from '@/lib/enter-navigation';
 import {
   CachedProduct,
   CachedProductVariant,
@@ -60,6 +62,7 @@ interface ItemEditorWorkspaceProps {
   existingProducts: CachedProduct[];
   trackStock: boolean;
   onSave: (savedProduct: CachedProduct) => Promise<void> | void;
+  onNewItem?: () => void;
   onDelete?: (product: CachedProduct) => void;
   onClose: () => void;
 }
@@ -94,11 +97,14 @@ export default function ItemEditorWorkspace({
   existingProducts,
   trackStock,
   onSave,
+  onNewItem,
   onDelete,
   onClose,
 }: ItemEditorWorkspaceProps) {
   const { isReadOnlyLicense } = useTenantConfig();
   const { categories: liveCategories } = useMasterData();
+  const workspaceRootRef = useRef<HTMLDivElement>(null);
+  const [saveToast, setSaveToast] = useState<string | null>(null);
 
   const itemCode =
     mode === 'EDIT' && initialProduct
@@ -527,6 +533,8 @@ export default function ItemEditorWorkspace({
       };
 
       await onSave(savedProduct);
+      setSaveToast('Item saved');
+      setTimeout(() => setSaveToast(null), 3000);
     } catch (err: any) {
       setErrorMsg(formatUserError(err).message);
     } finally {
@@ -548,9 +556,23 @@ export default function ItemEditorWorkspace({
     onSave,
   ]);
 
+  const handleResetToNew = useCallback(() => {
+    setErrorMsg(null);
+    setItemName('');
+    setMarathiEnabled(false);
+    setMarathiName('');
+    const nextCode = generateNextItemCode(existingProducts);
+    setRows([buildBlankRow(nextCode, 0, { mrp_discount_str: selectedCategoryDiscountStr })]);
+    onNewItem?.();
+    setTimeout(() => {
+      nameInputRef.current?.focus();
+    }, 40);
+  }, [existingProducts, selectedCategoryDiscountStr, onNewItem]);
+
   return (
     <div
-      className="fixed inset-0 z-50 mas-overlay-scrim flex items-center justify-center p-2 sm:p-4 select-none animate-in fade-in duration-150 ease-out"
+      ref={workspaceRootRef}
+      className="mas-editor-surface w-full flex-1 min-h-0 flex flex-col bg-[#F8FAFC] select-none"
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -558,41 +580,48 @@ export default function ItemEditorWorkspace({
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
           handleSaveItem();
+        } else {
+          handleFormEnterKey(e, workspaceRootRef.current);
         }
       }}
     >
-      <div className="mas-editor-surface w-full sm:w-[96vw] max-w-7xl h-[94vh] sm:h-[92vh] bg-white rounded-xl border border-[#E2E8F0] shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-full flex-1 min-h-0 flex flex-col bg-white">
         {/* Top Workspace Header */}
-        <div className="bg-[#0F172A] text-white px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0 border-b border-slate-800">
+        <div className="bg-white text-[#0F172A] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0 border-b border-[#E2E8F0]">
           <div className="flex items-center space-x-3 min-w-0">
-            <div className="bg-[#1E40AF] p-2 rounded-lg shrink-0">
-              <Package className="w-5 h-5 text-white" />
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[40px] px-3 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4 text-[#475569]" />
+              <span>All Items</span>
+            </button>
+            <div className="bg-[#EFF6FF] p-2 rounded-[6px] border border-[#DBEAFE] shrink-0">
+              <Package className="w-5 h-5 text-[#2563EB]" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center space-x-2.5 flex-wrap">
-                <h2 className="font-bold text-base tracking-tight">
+                <h2 className="font-bold text-[17px] text-[#0F172A] tracking-tight">
                   {mode === 'EDIT' ? 'Edit Item Master' : 'Create New Item Master'}
                 </h2>
-                <span className="bg-[#1E40AF] text-white font-mono font-bold text-xs px-2.5 py-0.5 rounded-full">
+                <span className="bg-[#EFF6FF] text-[#2563EB] border border-[#DBEAFE] font-mono font-bold text-xs px-2.5 py-0.5 rounded-[4px]">
                   {itemCode}
                 </span>
               </div>
-              <p className="hidden sm:flex text-xs text-slate-300 mt-0.5 items-center space-x-2">
+              <p className="hidden sm:flex text-xs text-[#64748B] mt-0.5 items-center space-x-2">
                 <span>
-                  Item Master &amp; Type/Size Matrix &bull; Enter / Tab advances smoothly &bull; Ctrl+S to Save
+                  Item Master &amp; Type/Size Matrix &bull; Enter advances cleanly &bull; Ctrl+S to Save
                 </span>
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors duration-150 cursor-pointer"
-            title="Close (Esc)"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          {saveToast && (
+            <span className="px-3 py-1 rounded-[6px] bg-[#ECFDF5] border border-emerald-200 text-[#047857] text-xs font-semibold">
+              ✓ {saveToast}
+            </span>
+          )}
         </div>
 
         {/* Error Banner */}
@@ -1176,46 +1205,55 @@ export default function ItemEditorWorkspace({
           </div>
         </div>
 
-        {/* Footer Action Bar */}
-        <div className="bg-[#F8FAFC] border-t border-[#E2E8F0] px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div>
-            {mode === 'EDIT' && initialProduct && onDelete ? (
-              <button
-                type="button"
-                onClick={() => onDelete(initialProduct)}
-                className="min-h-[44px] px-4 py-2 border border-red-200 bg-[#FEF2F2] text-[#B91C1C] hover:bg-red-100 rounded-lg font-bold text-sm flex items-center space-x-1.5 cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>Delete Item</span>
-              </button>
-            ) : (
-              <span className="text-xs text-[#475569] font-medium">
-                {trackStock
-                  ? 'Stock Tracking Active: Stock column saved per variant.'
-                  : 'Non-Stock Mode: Stock columns hidden across Item Master and Billing.'}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center space-x-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-[44px] lg:h-10 px-4 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] rounded-[6px] font-semibold text-xs cursor-pointer"
-            >
-              Cancel (Esc)
-            </button>
+        {/* Sticky Fixed Bottom Action Bar */}
+        <div className="sticky bottom-0 z-20 bg-white border-t border-[#E2E8F0] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={isSaving || isReadOnlyLicense}
               onClick={handleSaveItem}
-              title={isReadOnlyLicense ? 'Disabled in Read-Only Support / Restricted Mode' : undefined}
-              className="min-h-[44px] lg:h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[6px] font-semibold text-xs flex items-center space-x-2 cursor-pointer transition-colors duration-150 ease-out"
+              title={isReadOnlyLicense ? 'Disabled in Read-Only Support / Restricted Mode' : 'Save Item (Ctrl+S)'}
+              className="min-h-[44px] lg:h-[42px] px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Check className="w-4 h-4" />
-              <span>{isSaving ? 'Saving...' : mode === 'EDIT' ? 'Save Item Changes' : 'Save Item'}</span>
+              <Save className="w-4 h-4" />
+              <span>{isSaving ? 'Saving...' : 'Save'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetToNew}
+              className="min-h-[44px] lg:h-[42px] px-4 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Plus className="w-4 h-4 text-[#2563EB]" />
+              <span>New</span>
+            </button>
+
+            {mode === 'EDIT' && initialProduct && onDelete && (
+              <button
+                type="button"
+                onClick={() => onDelete(initialProduct)}
+                className="min-h-[44px] lg:h-[42px] px-4 border border-red-200 bg-[#FEF2F2] text-[#B91C1C] hover:bg-red-100 rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Delete</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] lg:h-[42px] px-4 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#475569] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <X className="w-4 h-4" />
+              <span>Cancel</span>
             </button>
           </div>
+
+          <span className="text-xs text-[#475569] font-medium">
+            {trackStock
+              ? 'Stock Tracking Active: Stock column saved per variant.'
+              : 'Non-Stock Mode: Stock columns hidden across Item Master and Billing.'}
+          </span>
         </div>
       </div>
     </div>

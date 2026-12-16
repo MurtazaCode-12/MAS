@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
@@ -69,6 +69,7 @@ import {
   type PartyPhoneCandidate,
 } from '@/lib/dispatch-utils';
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
+import { handleFormEnterKey } from '@/lib/enter-navigation';
 
 type PartyTabKey =
   | 'INFO'
@@ -223,6 +224,8 @@ export default function PartyMasterEditor({
   // Save state
   const [isSaving, setIsSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const editorContainerRef = useRef<HTMLDivElement>(null);
+  const firstCompanyInputRef = useRef<HTMLInputElement>(null);
 
   // Load existing opening bills from Supabase for existing party
   useEffect(() => {
@@ -597,22 +600,16 @@ export default function PartyMasterEditor({
 
       const finalAreaName = matchedArea?.name || regFields.areaName.trim();
       const fullAddressCombined =
-        [regFields.officeAddress.trim(), finalAreaName, regFields.city.trim(), regFields.state.trim()]
+        regFields.officeAddress.trim() ||
+        [finalAreaName, regFields.city.trim(), regFields.state.trim(), regFields.pincode.trim()]
           .filter(Boolean)
-          .join(', ') + (regFields.pincode.trim() ? ` - ${regFields.pincode.trim()}` : '');
+          .join(', ');
 
-      const matchedRoute =
-        routes.find((r) => r.name.trim().toLowerCase() === regFields.mainArea.trim().toLowerCase()) ||
-        (matchedArea
-          ? routes.find((r) =>
-              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea!.id.toLowerCase())
-            )
-          : undefined);
-
-      const distinctDisplayName =
-        regFields.displayName.trim() && regFields.displayName.trim() !== regFields.name.trim()
-          ? regFields.displayName.trim()
-          : undefined;
+      const matchedRoute = matchedArea
+        ? routes.find((r) =>
+            (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea!.id.toLowerCase())
+          )
+        : undefined;
 
       const savedParty: CachedParty = {
         ...(party || {}),
@@ -622,8 +619,8 @@ export default function PartyMasterEditor({
         ac_code: resolvedAcCode,
         short_code: regFields.shortCode.trim() || undefined,
         name: regFields.name.trim(),
-        display_name: distinctDisplayName,
-        trade_name: distinctDisplayName || regFields.name.trim(),
+        display_name: undefined,
+        trade_name: regFields.name.trim(),
         legal_name: regFields.name.trim(),
         party_type: regFields.accountType,
         account_type: regFields.accountType,
@@ -639,18 +636,21 @@ export default function PartyMasterEditor({
         mar_address: regFields.marAddress.trim() || undefined,
         route_id: matchedRoute?.id || party?.route_id || undefined,
         area_id: matchedArea?.id || party?.area_id || undefined,
-        main_area: regFields.mainArea.trim() || undefined,
-        district_name: regFields.mainArea.trim() || undefined,
+        main_area: undefined,
+        district_name: regFields.city.trim() || undefined,
         area_name: finalAreaName || undefined,
         office_address: regFields.officeAddress.trim() || undefined,
         address_line1: regFields.officeAddress.trim() || undefined,
-        residence_address: regFields.residenceAddress.trim() || undefined,
+        residence_address: undefined,
         city: regFields.city.trim() || undefined,
         state: regFields.state.trim() || undefined,
         state_code: regFields.stateCode.trim() || '27',
         pincode: regFields.pincode.trim() || undefined,
         booking_station: cleanStation || undefined,
         transport_name: cleanTransport || undefined,
+        salesperson_id: regFields.salespersonId.trim() || undefined,
+        salesperson_name: regFields.salespersonName.trim() || undefined,
+        default_salesman_id: regFields.salespersonId.trim() || undefined,
         billing_address: fullAddressCombined || regFields.officeAddress.trim() || undefined,
         shipping_address: siteDetails.find((s) => s.is_default)?.address || fullAddressCombined || undefined,
         shipping_same_as_billing: siteDetails.length === 0,
@@ -703,10 +703,15 @@ export default function PartyMasterEditor({
       void queryClient.invalidateQueries({ queryKey: ['bill-wise-outstanding', storeId, savedParty.id] });
 
       setSaveNotice({
-        text: `Saved "${savedParty.name}" (A/C ${resolvedAcCode}) with ${cleanBills.length} opening bill(s).`,
+        text: `Party saved: "${savedParty.name}" (A/C ${resolvedAcCode}).`,
         type: 'success',
       });
       onSaved(savedParty);
+      if (isNew) {
+        setTimeout(() => {
+          firstCompanyInputRef.current?.focus();
+        }, 40);
+      }
     } catch (err: any) {
       setSaveNotice({ text: formatUserError(err).message, type: 'error' });
     } finally {
@@ -764,7 +769,18 @@ export default function PartyMasterEditor({
   ];
 
   return (
-    <div className="mas-editor-surface flex-1 flex flex-col min-h-0 bg-[#F8FAFC]">
+    <div
+      ref={editorContainerRef}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          void handleSave();
+          return;
+        }
+        handleFormEnterKey(e, editorContainerRef.current);
+      }}
+      className="mas-editor-surface w-full flex-1 flex flex-col min-h-0 bg-[#F8FAFC]"
+    >
       {/* Horizontally Scrollable Underlined Tab Navigation (Standalone fallback when not controlled by parent 7-tab strip) */}
       {!hideTabBar && (
         <div className="bg-white border-b border-[#E2E8F0] px-4 flex items-center gap-5 mas-scroll-x shrink-0">
@@ -870,6 +886,7 @@ export default function PartyMasterEditor({
             fields={regFields}
             onFieldsChange={setRegFields}
             openingBills={openingBills}
+            firstInputRef={firstCompanyInputRef}
             onBookingStationSync={(station) =>
               setLogisticsDetails((prev) => ({ ...prev, booking_station: station }))
             }
@@ -881,7 +898,7 @@ export default function PartyMasterEditor({
 
         {/* ======================== TAB 2: BANK ACCOUNT DET ======================== */}
         {activeTab === 'BANK' && (
-          <div className="bg-white border border-slate-300 rounded-lg p-5 shadow-flat-sm max-w-3xl space-y-4 text-xs">
+          <div className="bg-white border border-slate-300 rounded-lg p-5 shadow-flat-sm w-full space-y-4 text-xs">
             <div className="text-sm font-bold text-slate-900 border-b border-slate-200 pb-2">
               Party Bank Account Details
             </div>
@@ -1573,8 +1590,8 @@ export default function PartyMasterEditor({
         )}
       </div>
 
-      {/* ======================== BOTTOM CLICK-BASED ACTION BAR ======================== */}
-      <div className="bg-white text-[#0F172A] px-4 py-2.5 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 shrink-0 select-none no-print">
+      {/* ======================== FIXED / STICKY BOTTOM ACTION BAR ======================== */}
+      <div className="sticky bottom-0 z-20 bg-white text-[#0F172A] px-4 sm:px-6 py-3 border-t border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 shrink-0 select-none no-print">
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -1585,45 +1602,51 @@ export default function PartyMasterEditor({
                 ? 'Disabled in Read-Only Support / Restricted Mode'
                 : isBlockedGstStatus
                 ? `Blocked: GSTIN status is ${regFields.gstStatus}`
-                : 'Save Party Master'
+                : 'Save Party Master (Ctrl+S)'
             }
-            className="min-h-[44px] lg:min-h-[40px] px-4 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] font-semibold text-xs flex items-center space-x-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            className="min-h-[44px] lg:min-h-[42px] px-5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
-            {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-            <span>Save Party</span>
+            {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+            <span>Save</span>
           </button>
 
           <button
             type="button"
-            onClick={onNewAccount}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+            onClick={() => {
+              onNewAccount();
+              setTimeout(() => firstCompanyInputRef.current?.focus(), 40);
+            }}
+            className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <Plus className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>New Account</span>
+            <Plus className="w-4 h-4 text-[#2563EB]" />
+            <span>New</span>
           </button>
+
+          {!isNew && party && onDeleted && (
+            <button
+              type="button"
+              disabled={isDeleting || isReadOnlyLicense}
+              onClick={() => setShowDeleteConfirm(true)}
+              className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#FEF2F2] border border-[#E2E8F0] hover:border-red-200 text-[#B91C1C] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Delete</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={onCancel}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+            className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
             <span>Cancel</span>
           </button>
 
           <button
             type="button"
-            onClick={onFocusSearch}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
-          >
-            <Search className="w-3.5 h-3.5 text-[#475569]" />
-            <span>Search</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setShowPrintProfileModal(true)}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+            className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
             <Printer className="w-3.5 h-3.5 text-[#475569]" />
             <span>Print</span>
@@ -1632,7 +1655,7 @@ export default function PartyMasterEditor({
           <button
             type="button"
             onClick={() => setShowEnvelopeModal(true)}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+            className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
             <Mail className="w-3.5 h-3.5 text-[#475569]" />
             <span>Envelope</span>
@@ -1641,7 +1664,7 @@ export default function PartyMasterEditor({
           <button
             type="button"
             onClick={handleOpenWhatsAppGreeting}
-            className="min-h-[44px] lg:min-h-[40px] px-3 bg-[#ECFDF5] hover:bg-emerald-100 border border-emerald-200 text-[#047857] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+            className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-[#ECFDF5] hover:bg-emerald-100 border border-emerald-200 text-[#047857] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
             <MessageCircle className="w-3.5 h-3.5" />
             <span>WhatsApp Greeting</span>
@@ -1651,22 +1674,10 @@ export default function PartyMasterEditor({
             <button
               type="button"
               onClick={onOpenLedger}
-              className="min-h-[44px] lg:min-h-[40px] px-3 bg-[#EFF6FF] hover:bg-blue-100 border border-[#DBEAFE] text-[#2563EB] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer transition-colors"
+              className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-[#EFF6FF] hover:bg-blue-100 border border-[#DBEAFE] text-[#2563EB] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>Ledger</span>
-            </button>
-          )}
-
-          {!isNew && party && onDeleted && (
-            <button
-              type="button"
-              disabled={isDeleting}
-              onClick={() => setShowDeleteConfirm(true)}
-              className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#FEF2F2] border border-[#E2E8F0] hover:border-red-200 text-[#B91C1C] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer disabled:opacity-50 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
             </button>
           )}
         </div>

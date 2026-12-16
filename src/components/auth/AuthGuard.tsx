@@ -8,6 +8,7 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { ShieldAlert, Loader2, LogOut, PhoneCall } from 'lucide-react';
 import { MasLogo } from '@/components/BrandLogo';
 import { normalizeAppPath } from '@/lib/route-path';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter();
@@ -17,7 +18,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const { activeStore, lifecycleState, isLoading: isTenantLoading } = useTenantConfig();
 
   const isStrictSuperAdmin = Boolean(
-    isSuperAdmin === true && user?.app_metadata?.is_super_admin === true
+    isSuperAdmin === true && isStrictPlatformSuperAdmin(user)
   );
   const isPublicRoute = pathname === '/login' || pathname === '/signup';
   const isSuperAdminRoute = pathname === '/super-admin';
@@ -51,9 +52,9 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     // Strictly wait until auth session AND profile resolution have completed
     if (!isAuthInitialized || isLoading || isProfileLoading) return;
 
-    // 1. Unauthenticated users redirected to /login (except public & dedicated /super-admin login route)
+    // 1. Unauthenticated users redirected to /login
     if (!user) {
-      if (!isPublicRoute && !isSuperAdminRoute) {
+      if (!isPublicRoute) {
         router.replace('/login');
       }
       return;
@@ -61,6 +62,12 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
 
     // Wait for user profile to resolve before making route decisions
     if (!profile) {
+      return;
+    }
+
+    // Strict /super-admin route isolation (murtaza@mcodes.tech + app_metadata.is_super_admin ONLY)
+    if (isSuperAdminRoute && !isStrictSuperAdmin) {
+      router.replace('/');
       return;
     }
 
@@ -130,9 +137,23 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     );
   }
 
-  // Allow public routes & dedicated /super-admin login/console route through
-  if (isPublicRoute || isSuperAdminRoute) {
+  // Allow public routes through; only allow /super-admin when strictly authorized
+  if (isPublicRoute) {
     return <>{children}</>;
+  }
+
+  if (isSuperAdminRoute) {
+    if (isStrictSuperAdmin) {
+      return <>{children}</>;
+    }
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center text-[#475569]">
+        <div className="flex items-center space-x-2 text-xs font-semibold tracking-wider">
+          <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+          <span>REDIRECTING TO WORKSPACE...</span>
+        </div>
+      </div>
+    );
   }
 
   // Block rendering private routes until authenticated (render spinner instead of blank page while redirecting)

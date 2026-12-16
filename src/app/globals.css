@@ -92,8 +92,8 @@ body {
 @media (min-width: 1024px) {
   .mas-control,
   .mas-input {
-    height: 40px;
-    min-height: 40px;
+    height: 42px;
+    min-height: 42px;
     font-size: 15px;
   }
 }

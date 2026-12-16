@@ -5,6 +5,7 @@ import { User, Session } from '@supabase/supabase-js';
 import { useRouter, usePathname } from 'next/navigation';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { toSupabaseStaffPassword, type ProfileAuthMode } from '@/lib/staff-auth';
+import { STRICT_SUPER_ADMIN_EMAIL, isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 
 export interface UserProfile {
   id: string;
@@ -58,12 +59,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const inactivityTimerRef = useRef<NodeJS.Timeout | null>(null);
   const hasLoadedProfileForUserIdRef = useRef<string | null>(null);
 
-  // Strict Single Source of Truth: server-signed JWT app_metadata.is_super_admin === true ONLY
+  // Strict Single Source of Truth: server-signed JWT app_metadata.is_super_admin === true AND email === murtaza@mcodes.tech
   // NEVER read user_metadata or mutable profile flags for Super Admin privileges
-  const isSuperAdmin = Boolean(
-    session?.user?.app_metadata?.is_super_admin === true ||
-    user?.app_metadata?.is_super_admin === true
-  );
+  const isSuperAdmin = isStrictPlatformSuperAdmin(session?.user ?? user);
 
   // 1. Fetch Profile and Role Data (Decoupled from Sign-Out / Auth redirects)
   const fetchUserProfile = useCallback(
@@ -151,8 +149,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           console.warn('[MAS Auth] Notice: stores lookup failed:', e.message);
         }
 
-        // Strict Super-Admin evaluation (JWT app_metadata.is_super_admin ONLY; never user_metadata)
-        const isSuper = Boolean(currentUser.app_metadata?.is_super_admin === true);
+        // Strict Super-Admin evaluation (JWT app_metadata.is_super_admin + murtaza@mcodes.tech ONLY)
+        const isSuper = isStrictPlatformSuperAdmin(currentUser);
 
         const primaryUserStore =
           userStoreRows.find((r) => r.is_super_admin || r.role === 'OWNER' || r.role === 'COMPANY_ADMIN') ||
@@ -223,7 +221,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           id: currentUser.id,
           email: currentUser.email || '',
           full_name: currentUser.user_metadata?.full_name || 'MAS User',
-          is_super_admin: currentUser.app_metadata?.is_super_admin === true,
+          is_super_admin: isStrictPlatformSuperAdmin(currentUser),
           has_completed_onboarding: Boolean(currentUser.user_metadata?.onboarding_completed),
         };
         setProfile(fallbackProfile);
@@ -399,9 +397,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       const superAdminShortcutEmail =
-        trimmedIdent.toLowerCase() === 'mcodes'
-          ? process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAIL || 'superadmin@mcodes.tech'
-          : null;
+        trimmedIdent.toLowerCase() === 'mcodes' ? STRICT_SUPER_ADMIN_EMAIL : null;
 
       let resolvedEmail = superAdminShortcutEmail || '';
       let resolvedAuthMode: ProfileAuthMode = 'STANDARD';

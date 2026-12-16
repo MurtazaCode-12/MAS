@@ -1,8 +1,8 @@
 'use client';
 
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import React, { useState, useEffect, useCallback, useMemo, useRef, Suspense } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { useQueryClient } from '@tanstack/react-query';
 import Decimal from 'decimal.js';
@@ -29,6 +29,7 @@ import {
   Mail,
   Phone,
   ArrowLeftRight,
+  ArrowLeft,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { CachedParty, PartyOpeningBill, addCachedParty, saveDuplicateBillingDraft } from '@/lib/offline-store';
@@ -116,6 +117,7 @@ function diffDaysFromToday(isoDate: string): number {
 function CustomersPageContent() {
   const queryClient = useQueryClient();
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { activeStore, isReadOnlyLicense, hasFeature } = useTenantConfig();
   const canDispatchWhatsApp = hasFeature('whatsapp_dispatch');
   const { parties, areas, routes, setPartiesState, refreshMasterData, financialVersion } = useMasterData();
@@ -126,11 +128,11 @@ function CustomersPageContent() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Selection & Workspace Mode ('MASTER' = 7-Tab Party Master | 'LEDGER' = Statement & Bill-Wise Outstanding)
+  // Selection & Workspace Mode ('LEDGER' = Directory + Statement | 'MASTER' = Full-Screen Party Master)
   const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
   const [newAccountNonce, setNewAccountNonce] = useState(1);
-  const [workspaceMode, setWorkspaceMode] = useState<'MASTER' | 'LEDGER'>('MASTER');
+  const [workspaceMode, setWorkspaceMode] = useState<'MASTER' | 'LEDGER'>('LEDGER');
   const [ledgerSubView, setLedgerSubView] = useState<'STATEMENT' | 'OUTSTANDING'>('STATEMENT');
   const [masterTab, setMasterTab] = useState<
     'INFO' | 'BANK' | 'OPENING' | 'LOGISTICS' | 'SITES' | 'OTHER_DOCS' | 'VEHICLES_PROMO'
@@ -188,6 +190,23 @@ function CustomersPageContent() {
     }, 200);
     return () => clearTimeout(timer);
   }, [searchInput]);
+
+  // Handle URL query params (?action=new / ?partyId=...) from top navigation
+  const urlAction = searchParams.get('action');
+  const urlPartyId = searchParams.get('partyId');
+  useEffect(() => {
+    if (urlAction === 'new') {
+      setIsCreatingNew(true);
+      setSelectedPartyId(null);
+      setNewAccountNonce((n) => n + 1);
+      setWorkspaceMode('MASTER');
+      setMasterTab('INFO');
+    } else if (urlPartyId && parties.some((p) => p.id === urlPartyId)) {
+      setIsCreatingNew(false);
+      setSelectedPartyId(urlPartyId);
+      setWorkspaceMode('LEDGER');
+    }
+  }, [urlAction, urlPartyId, parties]);
 
   // Select first party automatically when catalog loads and not creating a new account
   useEffect(() => {
@@ -393,10 +412,12 @@ function CustomersPageContent() {
             txQuery,
             supabase
               .from('invoices')
-              .select('id, invoice_number, invoice_date, due_date, invoice_type, grand_total_paise, paid_amount_paise, balance_due_paise, payment_status')
+              .select('id, invoice_number, invoice_date, due_date, invoice_type, total_paise, grand_total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise, payment_status, is_converted, status')
               .eq('store_id', activeStoreId)
               .eq('party_id', selectedParty.id)
-              .eq('is_deleted', false)
+              .is('deleted_at', null)
+              .neq('status', 'VOIDED')
+              .or('is_converted.is.null,is_converted.eq.false')
               .in('payment_status', ['UNPAID', 'PARTIAL'])
               .order('invoice_date', { ascending: true }),
             supabase
@@ -1214,15 +1235,19 @@ function CustomersPageContent() {
     </>
   );
 
+  const isFullScreenMaster = isCreatingNew || workspaceMode === 'MASTER';
+
   return (
-    <div className="flex-1 min-h-0 bg-[#F8FAFC] flex overflow-hidden text-xs">
-      {/* DESKTOP (>=1024px) LEFT DIRECTORY SPLIT-PANE */}
-      <aside className="hidden lg:flex w-[300px] bg-white border-r border-[#E2E8F0] flex-col select-none no-print shrink-0">
-        {directoryPanelContent}
-      </aside>
+    <div className="w-full flex-1 min-h-0 bg-[#F8FAFC] flex overflow-hidden text-xs">
+      {/* DESKTOP (>=1024px) LEFT DIRECTORY SPLIT-PANE (Hidden in Full-Screen Create/Edit Party Master) */}
+      {!isFullScreenMaster && (
+        <aside className="hidden lg:flex w-[300px] bg-white border-r border-[#E2E8F0] flex-col select-none no-print shrink-0">
+          {directoryPanelContent}
+        </aside>
+      )}
 
       {/* TABLET & MOBILE (<1024px) SLIDE-OVER DIRECTORY DRAWER (150ms) */}
-      {showMobileDirectoryDrawer && (
+      {!isFullScreenMaster && showMobileDirectoryDrawer && (
         <div
           className="lg:hidden fixed inset-0 z-[70] flex mas-overlay-scrim animate-in fade-in duration-150 ease-out no-print"
           onClick={() => setShowMobileDirectoryDrawer(false)}
@@ -1287,35 +1312,51 @@ function CustomersPageContent() {
 
         {/* UNIFIED RIGHT PROFILE & LEDGER HEADER STRIP */}
         {isCreatingNew ? (
-          <div className="bg-white border-b border-[#E2E8F0] px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0 no-print">
-            <div className="flex items-center space-x-2.5 min-w-0">
+          <div className="bg-white border-b border-[#E2E8F0] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0 no-print">
+            <div className="flex items-center space-x-3 min-w-0">
               <button
                 type="button"
-                onClick={() => setShowMobileDirectoryDrawer(true)}
-                className="lg:hidden min-h-[44px] px-3 py-1.5 rounded-[6px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                onClick={() => {
+                  setIsCreatingNew(false);
+                  setWorkspaceMode('LEDGER');
+                  if (!selectedPartyId && parties.length > 0) setSelectedPartyId(parties[0].id);
+                  if (urlAction === 'new') router.replace('/customers');
+                }}
+                className="min-h-[40px] px-3 py-1.5 rounded-[6px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0"
               >
-                <ArrowLeftRight className="w-4 h-4 text-[#2563EB]" />
-                <span>Switch Party</span>
+                <ArrowLeft className="w-4 h-4 text-[#475569]" />
+                <span>All Parties</span>
               </button>
               <span className="bg-[#EFF6FF] text-[#2563EB] border border-[#DBEAFE] px-2.5 py-0.5 rounded text-[11px] font-semibold shrink-0">
-                NEW ACCOUNT
+                NEW PARTY
               </span>
-              <h1 className="text-base font-semibold text-[#0F172A] truncate">Create New Party Master</h1>
+              <h1 className="text-[17px] font-bold text-[#0F172A] truncate">Create New Party Master</h1>
             </div>
           </div>
         ) : selectedParty ? (
           <>
-            <div className="bg-white border-b border-[#E2E8F0] px-4 sm:px-5 py-3.5 shrink-0 select-none">
+            <div className="bg-white border-b border-[#E2E8F0] px-4 sm:px-6 py-3.5 shrink-0 select-none">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex items-start gap-3 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowMobileDirectoryDrawer(true)}
-                    className="lg:hidden min-h-[44px] min-w-[44px] px-2.5 rounded-[6px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold text-xs inline-flex items-center justify-center cursor-pointer shrink-0 no-print"
-                    aria-label="Switch Party"
-                  >
-                    <ArrowLeftRight className="w-4 h-4 text-[#2563EB]" />
-                  </button>
+                  {workspaceMode === 'MASTER' ? (
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceMode('LEDGER')}
+                      className="min-h-[40px] px-3 rounded-[6px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0 no-print"
+                    >
+                      <ArrowLeft className="w-4 h-4 text-[#475569]" />
+                      <span>All Parties</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setShowMobileDirectoryDrawer(true)}
+                      className="lg:hidden min-h-[44px] min-w-[44px] px-2.5 rounded-[6px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] font-semibold text-xs inline-flex items-center justify-center cursor-pointer shrink-0 no-print"
+                      aria-label="Switch Party"
+                    >
+                      <ArrowLeftRight className="w-4 h-4 text-[#2563EB]" />
+                    </button>
+                  )}
                   <div className="min-w-0">
                     <div className="flex items-center flex-wrap gap-2">
                       <h1 className="text-[16px] lg:text-[18px] font-semibold text-[#0F172A] truncate">
@@ -1742,18 +1783,26 @@ function CustomersPageContent() {
             canGoNext={!isCreatingNew && currentIndex >= 0 && currentIndex < filteredParties.length - 1}
             onNewAccount={handleNewAccount}
             onSaved={async (saved) => {
-              setIsCreatingNew(false);
-              setSelectedPartyId(saved.id);
+              const wasCreating = isCreatingNew;
               await setPartiesState((prev) => {
                 const exists = prev.some((p) => p.id === saved.id);
                 return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
               });
+              setFlashMessage('✓ Party saved');
+              setTimeout(() => setFlashMessage(null), 3500);
+              if (wasCreating) {
+                setNewAccountNonce((n) => n + 1);
+                setMasterTab('INFO');
+              } else {
+                setSelectedPartyId(saved.id);
+              }
               await refreshMasterData();
             }}
             onDeleted={async (deletedId) => {
               const remaining = parties.filter((p) => p.id !== deletedId);
               await setPartiesState(remaining);
               setIsCreatingNew(false);
+              setWorkspaceMode('LEDGER');
               setSelectedPartyId(remaining[0]?.id || '');
               setFlashMessage('✓ Party account removed cleanly.');
               setTimeout(() => setFlashMessage(null), 3500);
@@ -1762,7 +1811,9 @@ function CustomersPageContent() {
             onCancel={() => {
               if (isCreatingNew) {
                 setIsCreatingNew(false);
+                setWorkspaceMode('LEDGER');
                 if (parties.length > 0) setSelectedPartyId(parties[0].id);
+                if (urlAction === 'new') router.replace('/customers');
               } else {
                 setWorkspaceMode('LEDGER');
               }
@@ -2493,7 +2544,9 @@ function CustomersPageContent() {
 export default function CustomersPage() {
   return (
     <ModuleErrorBoundary moduleName="Parties & Ledgers">
-      <CustomersPageContent />
+      <Suspense fallback={<div className="p-6 text-sm text-[#475569]">Loading Parties...</div>}>
+        <CustomersPageContent />
+      </Suspense>
     </ModuleErrorBoundary>
   );
 }

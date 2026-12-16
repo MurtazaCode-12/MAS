@@ -21,6 +21,12 @@ import {
   Clock,
   Trash2,
   X,
+  ReceiptText,
+  Users,
+  Package,
+  BookOpen,
+  Settings,
+  Camera,
 } from 'lucide-react';
 import {
   syncPendingInvoices,
@@ -34,49 +40,67 @@ import {
 import { formatUserError } from '@/lib/format-user-error';
 import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useStaffRole } from '@/context/StaffRoleContext';
 import { normalizeAppPath } from '@/lib/route-path';
 import { useAuth } from '@/context/AuthContext';
 import { MasLogo } from '@/components/BrandLogo';
+import { isRouteEnabled } from '@/config/feature-flags';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
+import { FeatureKey, ModularPermissionKey } from '@/lib/rbac';
 
 const ROUTE_TITLES: Record<string, string> = {
   '/': 'Billing',
-  '/invoices': 'All Bills',
-  '/customers': 'Parties & Ledgers',
-  '/products': 'Stock Matrix',
-  '/daybook': 'Accounts & Day Book',
-  '/banking': 'Tally & Bank Reconciliation',
-  '/reports': 'Tally & Reports',
-  '/taxation': 'GST Reports & Filings',
-  '/admin': 'Settings & Organization',
-  '/staff': 'Staff & PIN Security',
-  '/settings/profile': 'My Profile & Security',
-  '/super-admin': 'Super-Admin Console',
+  '/invoices': 'All Bills & Memos',
+  '/customers': 'Parties',
+  '/products': 'Items & Stock Matrix',
+  '/daybook': 'Day Book',
+  '/banking': 'Tally & Bank',
+  '/reports': 'Reports',
+  '/ledgers/customer': 'Customer Ledger',
+  '/ledgers/area': 'Area Ledger',
+  '/ledgers/salesperson': 'Salesperson Ledger',
+  '/taxation': 'GST Filings',
+  '/admin': 'Company Admin',
+  '/staff': 'Staff & PIN Access',
+  '/settings/profile': 'My Profile',
+  '/settings/printing': 'Print Settings',
+  '/super-admin': 'Super Admin Console',
   '/aging': 'Bill-Wise Aging',
   '/areas': 'Area & Route Master',
-  '/salesmen': 'Field Agents',
+  '/salesmen': 'Salesmen',
   '/orders': 'Sales Orders',
   '/packing-slips': 'Packing Slips',
   '/credit-notes': 'Credit Notes',
   '/debit-notes': 'Debit Notes',
-  '/quotes': 'Quotations & Estimates',
-  '/recurring': 'Recurring Bills',
   '/inventory-alerts': 'Stock Alerts',
   '/transfers': 'Godown Transfers',
-  '/warehouses': 'Godowns Master',
+  '/warehouses': 'Godowns',
   '/vendor-bills': 'Vendor Bills',
-  '/purchases': 'Purchase Orders',
-  '/bom': 'Item Assembly & BOM',
-  '/barcodes': 'Barcode Labels',
-  '/trial-balance': 'Trial Balance & Balance Sheet',
-  '/pdc': 'PDC Cheque Register',
-  '/expenses': 'Expenses Register',
-  '/assets': 'Fixed Assets',
-  '/projects': 'Projects & Costing',
-  '/currencies': 'Currencies',
-  '/approvals': 'Approvals Queue',
+  '/trial-balance': 'Trial Balance',
+  '/approvals': 'Approvals',
   '/recycle-bin': 'Recycle Bin',
-  '/payroll': 'Payroll',
 };
+
+interface TopMenuItem {
+  label: string;
+  href?: string;
+  action?: 'scan-bill';
+  description?: string;
+  requiresStock?: boolean;
+  moduleKey?: string;
+  featureKey?: FeatureKey;
+  permissionKey?: ModularPermissionKey;
+  companyAdminOnly?: boolean;
+  superAdminOnly?: boolean;
+}
+
+interface TopMenuGroup {
+  id: 'billing' | 'parties' | 'items' | 'ledgers' | 'settings';
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  matchPaths: string[];
+  items: TopMenuItem[];
+}
 
 interface HeaderProps {
   onOpenSidebar?: () => void;
@@ -86,13 +110,18 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const pathname = normalizeAppPath(usePathname());
   const router = useRouter();
   const { user, profile, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading, signOut } = useAuth();
+  const { activeStore, storesList, switchActiveStore, isStockTrackingEnabled, hasFeature, isModuleEnabled, isReadOnlyLicense } =
+    useTenantConfig();
+  const { isCompanyAdmin, hasModularPermission } = useStaffRole();
   const headerRef = useRef<HTMLElement>(null);
+  const closeHoverTimerRef = useRef<number | null>(null);
 
   const [isOnline, setIsOnline] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
   const [masterQueueItems, setMasterQueueItems] = useState<PendingSyncQueueRecord[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [syncToast, setSyncToast] = useState<{
     type: 'info' | 'success' | 'error' | 'warning';
     message: string;
@@ -101,13 +130,12 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const [showHelp, setShowHelp] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
-  const { activeStore, storesList, switchActiveStore } = useTenantConfig();
   const canShowSuperAdminConsole = Boolean(
     isAuthInitialized &&
       !authLoading &&
       !isProfileLoading &&
       isSuperAdmin === true &&
-      user?.app_metadata?.is_super_admin === true
+      isStrictPlatformSuperAdmin(user)
   );
 
   // Global F2 navigation to Billing / All Bills Register
@@ -120,7 +148,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     }
   });
 
-  // Global F4 navigation to Parties & Ledgers
+  // Global F4 navigation to Parties
   useHotkeys('f4', (e) => {
     if (pathname !== '/customers') {
       e.preventDefault();
@@ -161,6 +189,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setUserMenuOpen(false);
         setSyncPopoverOpen(false);
+        setOpenMenuId(null);
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
@@ -169,6 +198,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       if (e.key === 'Escape') {
         setUserMenuOpen(false);
         setSyncPopoverOpen(false);
+        setOpenMenuId(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -185,6 +215,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleKeyDown);
       if (toastTimer) window.clearTimeout(toastTimer);
+      if (closeHoverTimerRef.current) window.clearTimeout(closeHoverTimerRef.current);
       clearInterval(interval);
     };
   }, [activeStore?.id]);
@@ -192,6 +223,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   useEffect(() => {
     setUserMenuOpen(false);
     setSyncPopoverOpen(false);
+    setOpenMenuId(null);
   }, [pathname]);
 
   const checkPending = async () => {
@@ -247,6 +279,107 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     }
   };
 
+  const handleScanBillTrigger = () => {
+    setOpenMenuId(null);
+    setUserMenuOpen(false);
+    if (pathname === '/') {
+      window.dispatchEvent(new CustomEvent('mas-open-scan-bill'));
+    } else {
+      router.push('/?open_scan=1');
+    }
+  };
+
+  const rawMenuGroups: TopMenuGroup[] = [
+    {
+      id: 'billing',
+      label: 'Billing',
+      icon: ReceiptText,
+      matchPaths: ['/', '/invoices', '/daybook', '/credit-notes', '/orders', '/packing-slips'],
+      items: [
+        { label: 'New Bill (Tax / Memo)', href: '/', featureKey: 'invoicing' },
+        { label: 'All Bills & Memos', href: '/invoices', featureKey: 'invoicing' },
+        ...(isReadOnlyLicense
+          ? []
+          : [{ label: 'Scan Bill / Memo (AI)', action: 'scan-bill' as const, featureKey: 'invoicing' as FeatureKey }]),
+        { label: 'Receipts & Day Book', href: '/daybook', permissionKey: 'vouchers.create' },
+        { label: 'Sales Orders', href: '/orders', moduleKey: 'sales_orders_packing' },
+        { label: 'Packing Slips', href: '/packing-slips', moduleKey: 'sales_orders_packing' },
+        { label: 'Credit Notes (Returns)', href: '/credit-notes', permissionKey: 'vouchers.create' },
+      ],
+    },
+    {
+      id: 'parties',
+      label: 'Parties',
+      icon: Users,
+      matchPaths: ['/customers', '/areas', '/salesmen'],
+      items: [
+        { label: 'Create Party', href: '/customers?action=new' },
+        { label: 'All Parties / Edit Party', href: '/customers' },
+        { label: 'Area & Route Master', href: '/areas' },
+        { label: 'Salesmen Master', href: '/salesmen' },
+      ],
+    },
+    {
+      id: 'items',
+      label: 'Items',
+      icon: Package,
+      matchPaths: ['/products', '/inventory-alerts', '/warehouses', '/transfers', '/bom'],
+      items: [
+        { label: 'Create Item', href: '/products?action=new', featureKey: 'inventory', permissionKey: 'masters.manage' },
+        { label: 'All Items / Stock Matrix', href: '/products', featureKey: 'inventory', permissionKey: 'masters.manage' },
+        { label: 'Stock Alerts', href: '/inventory-alerts', requiresStock: true, featureKey: 'inventory', permissionKey: 'masters.manage' },
+        { label: 'Godowns', href: '/warehouses', moduleKey: 'inventory_godowns', featureKey: 'multi_godown', permissionKey: 'masters.manage' },
+        { label: 'Godown Transfers', href: '/transfers', moduleKey: 'inventory_godowns', featureKey: 'multi_godown', permissionKey: 'masters.manage' },
+        { label: 'Item Assembly & BOM', href: '/bom', featureKey: 'inventory', permissionKey: 'masters.manage' },
+      ],
+    },
+    {
+      id: 'ledgers',
+      label: 'Ledgers',
+      icon: BookOpen,
+      matchPaths: ['/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/aging', '/reports', '/trial-balance'],
+      items: [
+        { label: 'Customer-Based Ledger', href: '/ledgers/customer', permissionKey: 'reports.view' },
+        { label: 'Area-Based Ledger', href: '/ledgers/area', permissionKey: 'reports.view' },
+        { label: 'Salesperson-Based Ledger', href: '/ledgers/salesperson', permissionKey: 'reports.view' },
+        { label: 'Bill-Wise Aging & Recovery', href: '/aging', permissionKey: 'reports.view' },
+        { label: 'P&L & Sales Reports', href: '/reports', permissionKey: 'reports.view' },
+        { label: 'Trial Balance', href: '/trial-balance', permissionKey: 'reports.view' },
+      ],
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      icon: Settings,
+      matchPaths: ['/settings/printing', '/banking', '/admin', '/staff', '/settings/staff', '/settings/profile', '/recycle-bin', '/super-admin'],
+      items: [
+        { label: 'Printer & Receipt Setup', href: '/settings/printing' },
+        { label: 'Tally XML & Bank Reconciliation', href: '/banking#tally-export', featureKey: 'tally_export', permissionKey: 'exports.run' },
+        { label: 'Company Admin', href: '/admin', companyAdminOnly: true },
+        { label: 'Staff & PIN Access', href: '/staff', companyAdminOnly: true },
+        { label: 'Recycle Bin', href: '/recycle-bin', permissionKey: 'vouchers.delete' },
+        { label: 'My Profile & Logout', href: '/settings/profile' },
+        { label: 'Super Admin', href: '/super-admin', superAdminOnly: true },
+      ],
+    },
+  ];
+
+  const menuGroups = rawMenuGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => {
+        if (item.superAdminOnly && !canShowSuperAdminConsole) return false;
+        if (item.href && !isRouteEnabled(item.href)) return false;
+        if (item.requiresStock && !isStockTrackingEnabled) return false;
+        if (item.moduleKey && !isModuleEnabled(item.moduleKey as any)) return false;
+        if (item.featureKey && !hasFeature(item.featureKey)) return false;
+        if (item.companyAdminOnly && !isCompanyAdmin && !canShowSuperAdminConsole) return false;
+        if (item.permissionKey && !hasModularPermission(item.permissionKey)) return false;
+        return true;
+      }),
+    }))
+    .filter((group) => group.items.length > 0);
+
   const masterFailedItems = masterQueueItems.filter((q) => q.status === 'failed');
   const masterPendingItems = masterQueueItems.filter((q) => q.status === 'pending');
   const totalPendingCount = masterPendingItems.length + pendingCount;
@@ -264,29 +397,146 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     <>
       <header
         ref={headerRef}
-        className="w-full max-w-full h-12 min-h-[48px] bg-white text-[#0F172A] border-b border-[#E2E8F0] px-3 lg:px-4 flex items-center justify-between gap-2 sticky top-0 z-30 select-none no-print"
+        className="w-full max-w-full h-14 min-h-[56px] bg-white text-[#0F172A] border-b border-[#E2E8F0] px-3 lg:px-5 flex items-center justify-between gap-3 sticky top-0 z-40 select-none no-print"
       >
-        {/* Left: Mobile Logo / Tablet Menu Button / Active Page Title */}
-        <div className="flex items-center gap-2 min-w-0">
-          {/* Mobile (<768px): Flat MAS Monogram */}
-          <Link href="/" className="md:hidden shrink-0 flex items-center">
-            <MasLogo variant="compact" />
-          </Link>
-          <span className="md:hidden text-[#E2E8F0] shrink-0">|</span>
-
-          {/* Tablet (768-1023px): 44px Drawer Menu Button */}
+        {/* Left: Drawer Button (<1024px) + MAS Brand + 5 Top Dropdown Menus (>=1024px) */}
+        <div className="flex items-center gap-2 lg:gap-4 min-w-0">
           <button
             type="button"
             onClick={onOpenSidebar}
             aria-label="Open Navigation Menu"
-            className="hidden md:inline-flex lg:hidden min-h-[44px] min-w-[44px] rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] items-center justify-center shrink-0 cursor-pointer transition-colors duration-150"
+            className="lg:hidden min-h-[42px] min-w-[42px] rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
           >
             <Menu className="w-5 h-5" />
           </button>
 
-          <h1 className="text-[15px] lg:text-[16px] font-semibold text-[#0F172A] truncate">
+          <Link href="/" className="shrink-0 flex items-center">
+            <span className="hidden sm:inline-flex">
+              <MasLogo variant="light" />
+            </span>
+            <span className="sm:hidden inline-flex">
+              <MasLogo variant="compact" />
+            </span>
+          </Link>
+
+          <span className="lg:hidden text-[15px] font-semibold text-[#0F172A] truncate">
             {activePageTitle}
-          </h1>
+          </span>
+
+          {/* Desktop 5-Group Horizontal Top Bar Dropdowns */}
+          <nav aria-label="Primary Top Navigation" className="hidden lg:flex items-center gap-1 ml-1">
+            {menuGroups.map((group) => {
+              const Icon = group.icon;
+              const isActive = group.matchPaths.includes(pathname);
+              const isOpen = openMenuId === group.id;
+
+              return (
+                <div
+                  key={group.id}
+                  className="relative"
+                  onMouseEnter={() => {
+                    if (closeHoverTimerRef.current) {
+                      window.clearTimeout(closeHoverTimerRef.current);
+                      closeHoverTimerRef.current = null;
+                    }
+                    setOpenMenuId(group.id);
+                  }}
+                  onMouseLeave={() => {
+                    closeHoverTimerRef.current = window.setTimeout(() => {
+                      setOpenMenuId((cur) => (cur === group.id ? null : cur));
+                    }, 120);
+                  }}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => {
+                      setSyncPopoverOpen(false);
+                      setUserMenuOpen(false);
+                      setOpenMenuId((cur) => (cur === group.id ? null : group.id));
+                    }}
+                    className={`h-10 px-3 rounded-[6px] inline-flex items-center gap-1.5 text-[14px] font-semibold transition-colors cursor-pointer ${
+                      isActive || isOpen
+                        ? 'bg-[#EFF6FF] text-[#2563EB]'
+                        : 'text-[#0F172A] hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${isActive || isOpen ? 'text-[#2563EB]' : 'text-[#475569]'}`} />
+                    <span>{group.label}</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                        isOpen ? 'rotate-180 text-[#2563EB]' : 'text-[#64748B]'
+                      }`}
+                    />
+                  </button>
+
+                  {isOpen && (
+                    <div
+                      role="menu"
+                      aria-label={`${group.label} Menu`}
+                      className="absolute left-0 top-full pt-1.5 w-64 z-[120]"
+                    >
+                      <div className="bg-white border border-[#E2E8F0] rounded-[8px] shadow-lg p-1.5 space-y-0.5">
+                        {group.items.map((item) => {
+                          if (item.action === 'scan-bill') {
+                            return (
+                              <button
+                                key={item.label}
+                                type="button"
+                                role="menuitem"
+                                onClick={handleScanBillTrigger}
+                                className="w-full h-10 px-3 rounded-[6px] text-left text-[14px] font-medium text-[#0F172A] hover:bg-[#EFF6FF] hover:text-[#2563EB] flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                              >
+                                <span>{item.label}</span>
+                                <Camera className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                              </button>
+                            );
+                          }
+
+                          const hrefBase = (item.href || '').split('#')[0].split('?')[0];
+                          const subActive = pathname === hrefBase && !item.href?.includes('#') && !item.href?.includes('?');
+
+                          return (
+                            <Link
+                              key={`${item.href}-${item.label}`}
+                              href={item.href || '/'}
+                              role="menuitem"
+                              onClick={() => setOpenMenuId(null)}
+                              className={`w-full h-10 px-3 rounded-[6px] text-[14px] flex items-center justify-between gap-2 transition-colors ${
+                                item.superAdminOnly
+                                  ? 'text-[#2563EB] bg-[#EFF6FF]/60 hover:bg-[#EFF6FF] font-semibold'
+                                  : subActive
+                                  ? 'bg-[#EFF6FF] text-[#2563EB] font-semibold'
+                                  : 'text-[#0F172A] hover:bg-[#F1F5F9] font-medium'
+                              }`}
+                            >
+                              <span className="truncate">{item.label}</span>
+                              {item.superAdminOnly && <ShieldAlert className="w-4 h-4 text-[#2563EB] shrink-0" />}
+                            </Link>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Right Utility Cluster: Scan Bill + Sync Status Pill + Active Store Switcher + Search + Profile */}
+        <div className="flex items-center gap-2 shrink-0 relative">
+          {!isReadOnlyLicense && (
+            <button
+              type="button"
+              onClick={handleScanBillTrigger}
+              title="Scan handwritten memo or printed GST invoice with AI"
+              className="hidden xl:inline-flex h-10 px-3 rounded-[6px] border border-[#CBD5E1] bg-white hover:bg-[#EFF6FF] hover:border-[#2563EB] text-[#0F172A] hover:text-[#2563EB] items-center gap-1.5 text-[13px] font-semibold cursor-pointer transition-colors"
+            >
+              <Camera className="w-4 h-4 text-[#2563EB]" />
+              <span>Scan Bill</span>
+            </button>
+          )}
 
           {/* Sync Status Pill & Actionable Recovery Popover */}
           <div className="relative">
@@ -294,30 +544,30 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
               let pillClass =
                 'bg-[#ECFDF5] text-[#047857] border border-emerald-200 hover:bg-emerald-100/70';
               let pillIcon = isSyncing ? (
-                <RefreshCw className="w-3 h-3 animate-spin" />
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <CheckCircle2 className="w-3 h-3" />
+                <CheckCircle2 className="w-3.5 h-3.5" />
               );
               let pillLabel = isSyncing ? 'Syncing...' : 'Synced';
 
               if (masterFailedItems.length > 0) {
                 pillClass =
                   'bg-[#FEF2F2] text-[#B91C1C] border border-red-200 hover:bg-red-100/70';
-                pillIcon = <AlertTriangle className="w-3 h-3" />;
+                pillIcon = <AlertTriangle className="w-3.5 h-3.5" />;
                 pillLabel = `${masterFailedItems.length} Sync Failed`;
               } else if (!isOnline) {
                 pillClass =
                   'bg-[#F1F5F9] text-[#475569] border border-[#CBD5E1] hover:bg-slate-200/70';
-                pillIcon = <WifiOff className="w-3 h-3" />;
+                pillIcon = <WifiOff className="w-3.5 h-3.5" />;
                 pillLabel =
                   totalPendingCount > 0 ? `Offline Mode (${totalPendingCount})` : 'Offline Mode';
               } else if (totalPendingCount > 0) {
                 pillClass =
                   'bg-[#FFFBEB] text-[#B45309] border border-amber-200 hover:bg-amber-100/70';
                 pillIcon = isSyncing ? (
-                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Clock className="w-3 h-3" />
+                  <Clock className="w-3.5 h-3.5" />
                 );
                 pillLabel = `${totalPendingCount} Pending Sync`;
               }
@@ -327,11 +577,12 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   type="button"
                   onClick={() => {
                     setUserMenuOpen(false);
+                    setOpenMenuId(null);
                     setSyncPopoverOpen((prev) => !prev);
                   }}
                   aria-expanded={syncPopoverOpen}
                   title="Cloud sync status & offline queue recovery"
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 h-7 rounded-[6px] text-[11px] font-semibold shrink-0 cursor-pointer transition-colors ${pillClass}`}
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 h-9 rounded-[6px] text-[12px] font-semibold shrink-0 cursor-pointer transition-colors ${pillClass}`}
                 >
                   {pillIcon}
                   <span className="tabular-nums whitespace-nowrap">{pillLabel}</span>
@@ -342,7 +593,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             {syncPopoverOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute left-0 top-full mt-1.5 w-80 sm:w-96 bg-white border border-[#E2E8F0] rounded-[6px] p-3 z-[120] space-y-2.5 text-[12px]"
+                className="absolute right-0 top-full mt-1.5 w-80 sm:w-96 bg-white border border-[#E2E8F0] rounded-[6px] shadow-lg p-3 z-[120] space-y-2.5 text-[12px]"
               >
                 <div className="flex items-center justify-between pb-2 border-b border-[#E2E8F0]">
                   <div>
@@ -466,13 +717,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
               </div>
             )}
           </div>
-        </div>
 
-        {/* Right: Company Switcher + Ctrl+K Search + User Avatar Menu */}
-        <div className="flex items-center gap-2 shrink-0 relative">
           {/* Company Switcher (Tablet & Desktop) */}
           <div className="hidden md:flex items-center min-w-0">
-            <div className="flex items-center gap-1.5 min-h-[44px] lg:min-h-[40px] lg:h-10 rounded-[6px] border border-[#E2E8F0] bg-white px-2.5 max-w-[200px]">
+            <div className="flex items-center gap-1.5 h-10 rounded-[6px] border border-[#E2E8F0] bg-white px-2.5 max-w-[200px]">
               <Building2 className="w-4 h-4 text-[#475569] shrink-0" />
               {storesList.length > 1 ? (
                 <select
@@ -504,11 +752,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             onClick={openCommandSearch}
             aria-label="Global Search (Ctrl+K)"
             title="Global Search (Ctrl+K)"
-            className="min-h-[44px] min-w-[44px] lg:min-h-[40px] lg:h-10 lg:w-auto rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] px-0 lg:px-3 text-[#475569] hover:text-[#0F172A] flex items-center justify-center lg:justify-between gap-2 text-[14px] cursor-pointer transition-colors duration-150"
+            className="h-10 px-2.5 lg:px-3 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#475569] hover:text-[#0F172A] flex items-center justify-center gap-2 text-[14px] cursor-pointer transition-colors"
           >
             <Search className="w-4 h-4 text-[#475569] shrink-0" />
-            <span className="hidden lg:inline text-[14px] text-[#475569]">Search...</span>
-            <kbd className="hidden lg:inline bg-white border border-[#E2E8F0] px-1.5 py-0.5 rounded text-[11px] font-mono font-medium text-[#475569]">
+            <kbd className="hidden xl:inline bg-white border border-[#E2E8F0] px-1.5 py-0.5 rounded text-[11px] font-mono font-medium text-[#475569]">
               Ctrl+K
             </kbd>
           </button>
@@ -517,10 +764,14 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
           <div className="relative">
             <button
               type="button"
-              onClick={() => setUserMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setSyncPopoverOpen(false);
+                setOpenMenuId(null);
+                setUserMenuOpen((prev) => !prev);
+              }}
               aria-expanded={userMenuOpen}
               aria-label="User Account Menu"
-              className="min-h-[44px] min-w-[44px] lg:min-h-[40px] lg:h-10 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] px-2 flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150"
+              className="h-10 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] px-2 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             >
               <span className="w-6 h-6 rounded-[6px] bg-[#EFF6FF] text-[#2563EB] font-semibold text-[12px] flex items-center justify-center shrink-0">
                 {userInitial}
@@ -534,7 +785,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             {userMenuOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 top-full mt-1.5 w-64 bg-white border border-[#E2E8F0] rounded-[6px] p-2 z-[110] space-y-1.5 text-[14px] animate-in fade-in duration-150 ease-out"
+                className="absolute right-0 top-full mt-1.5 w-64 bg-white border border-[#E2E8F0] rounded-[6px] shadow-lg p-2 z-[120] space-y-1.5 text-[14px] animate-in fade-in duration-150 ease-out"
               >
                 <div className="px-2.5 py-2 border-b border-[#E2E8F0]">
                   <div className="font-semibold text-[#0F172A] truncate">
@@ -559,6 +810,17 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   </span>
                   <span className="text-[11px] font-mono text-[#64748B]">INR (₹)</span>
                 </div>
+
+                {!isReadOnlyLicense && (
+                  <button
+                    type="button"
+                    onClick={handleScanBillTrigger}
+                    className="w-full h-10 px-2.5 rounded-[6px] hover:bg-[#EFF6FF] text-[#2563EB] flex items-center gap-2 text-[13px] font-semibold cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Scan Bill / Memo (AI)</span>
+                  </button>
+                )}
 
                 {pendingCount > 0 && (
                   <button
@@ -596,10 +858,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   <Link
                     href="/super-admin"
                     onClick={() => setUserMenuOpen(false)}
-                    className="w-full h-10 px-2.5 rounded-[6px] hover:bg-[#F1F5F9] text-[#0F172A] flex items-center gap-2 text-[13px] font-medium"
+                    className="w-full h-10 px-2.5 rounded-[6px] hover:bg-[#F1F5F9] text-[#2563EB] flex items-center gap-2 text-[13px] font-semibold"
                   >
                     <ShieldAlert className="w-4 h-4 text-[#2563EB]" />
-                    <span>Super-Admin Console</span>
+                    <span>Super Admin Console</span>
                   </Link>
                 )}
 

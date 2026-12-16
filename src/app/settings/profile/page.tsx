@@ -8,6 +8,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { supabase, isSupabaseConfigured, verifyCurrentPasswordIsolated } from '@/lib/supabase';
 import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import {
   STAFF_PIN_POLICY_HINT,
   toSupabaseStaffPassword,
@@ -37,7 +38,7 @@ function MyProfilePageContent() {
   const { user, profile, isSuperAdmin, refreshProfile, signOut } = useAuth();
   const { activeStore } = useTenantConfig();
   const isStrictSuperAdmin = Boolean(
-    isSuperAdmin === true && user?.app_metadata?.is_super_admin === true
+    isSuperAdmin === true && isStrictPlatformSuperAdmin(user)
   );
   const isStaffSimple = Boolean(
     !isStrictSuperAdmin &&

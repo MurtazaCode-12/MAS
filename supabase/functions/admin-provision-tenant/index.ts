@@ -87,7 +87,10 @@ serve(async (req: Request) => {
     }
 
     const caller = callerRes.user;
-    if (caller.app_metadata?.is_super_admin !== true) {
+    if (
+      caller.app_metadata?.is_super_admin !== true ||
+      String(caller.email || '').trim().toLowerCase() !== 'murtaza@mcodes.tech'
+    ) {
       return jsonResponse({ error: 'Forbidden: Super Admin privilege required.' }, 403);
     }
 

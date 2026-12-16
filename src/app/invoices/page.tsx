@@ -32,10 +32,13 @@ import {
   ShieldAlert,
   ArrowRight,
   AlertCircle,
-  Camera
+  Camera,
+  ArrowRightLeft,
+  ExternalLink,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
+import { formatUserError } from '@/lib/format-user-error';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { paymentPayloadSchema, formatZodError } from '@/lib/validators';
@@ -62,6 +65,7 @@ import {
   isValidUUID,
   getAllOfflineInvoices,
   getCachedParties,
+  getCachedProducts,
   retrySyncOfflineInvoice,
   discardOfflineInvoice,
   repairAndRetryAllOfflineInvoices,
@@ -78,6 +82,8 @@ import ActiveFilterChips, { FilterChipItem } from '@/components/ui/ActiveFilterC
 export interface InvoiceItemRecord {
   id?: string;
   product_id?: string;
+  variant_id?: string;
+  size_id?: string;
   description: string;
   sku?: string;
   hsn_code?: string;
@@ -152,6 +158,10 @@ export interface MasterInvoiceRecord {
   print_count: number;
   last_printed_at?: string;
   status: 'ACTIVE' | 'VOIDED' | 'CANCELLED';
+  is_converted?: boolean;
+  converted_invoice_id?: string | null;
+  salesperson_id?: string;
+  salesperson_name?: string;
   transporter_name?: string;
   transport_name?: string;
   packed_by?: string;
@@ -216,7 +226,11 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     party_followup_days: followupDays,
     party_credit_days: Number(party?.credit_limit_days ?? party?.credit_days ?? 30),
     computed_followup_date: computedFollowup,
-    is_followup_due_today: balPaise > 0 && (row.status || 'ACTIVE') === 'ACTIVE' && todayStr >= computedFollowup,
+    is_followup_due_today:
+      balPaise > 0 &&
+      (row.status || 'ACTIVE') === 'ACTIVE' &&
+      !Boolean(row.is_converted) &&
+      todayStr >= computedFollowup,
     last_followup_at: row.last_followup_at || party?.last_followup_at || null,
     last_followup_channel: row.last_followup_channel || party?.last_followup_channel || null,
     last_followup_note: row.last_followup_note || null,
@@ -242,6 +256,10 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     print_count: Number(row.print_count) || 0,
     last_printed_at: row.last_printed_at,
     status: row.status || 'ACTIVE',
+    is_converted: Boolean(row.is_converted),
+    converted_invoice_id: row.converted_invoice_id || null,
+    salesperson_id: row.salesperson_id || party?.salesperson_id || undefined,
+    salesperson_name: row.salesperson_name || party?.salesperson_name || undefined,
     transporter_name: row.transport_name || row.transporter_name || party?.transport_name || undefined,
     transport_name: row.transport_name || row.transporter_name || party?.transport_name || undefined,
     packed_by: row.packed_by || undefined,
@@ -256,6 +274,8 @@ function mapRowToMasterInvoice(row: any, partyMap?: Map<string, any>): MasterInv
     invoice_items: (row.invoice_items || []).map((it: any) => ({
       id: it.id,
       product_id: it.product_id,
+      variant_id: it.variant_id || undefined,
+      size_id: it.size_id || undefined,
       description: it.description || 'Item',
       sku: it.sku,
       hsn_code: it.hsn_code,
@@ -337,6 +357,30 @@ function InvoicesPageContent() {
   const [voidMemoModalInvoice, setVoidMemoModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [taxInvoiceBlockNotice, setTaxInvoiceBlockNotice] = useState<MasterInvoiceRecord | null>(null);
   const [showScanBillModal, setShowScanBillModal] = useState<boolean>(false);
+  const [convertModalInvoice, setConvertModalInvoice] = useState<MasterInvoiceRecord | null>(null);
+  const [convertPreviewState, setConvertPreviewState] = useState<{
+    loading: boolean;
+    isInterstate: boolean;
+    subtotalPaise: number;
+    cgstPaise: number;
+    sgstPaise: number;
+    igstPaise: number;
+    totalTaxPaise: number;
+    newTotalPaise: number;
+    carriedPaidPaise: number;
+    newBalancePaise: number;
+    error: string | null;
+    lines: Array<{
+      description: string;
+      qty: number;
+      uom: string;
+      taxablePaise: number;
+      gstRate: number;
+      taxPaise: number;
+      lineTotalPaise: number;
+    }>;
+  } | null>(null);
+  const [isConvertingMemo, setIsConvertingMemo] = useState(false);
 
   // Payment Form State
   const [payAmountRupees, setPayAmountRupees] = useState('');
@@ -402,7 +446,7 @@ function InvoicesPageContent() {
             .from('invoices')
             .select(`
               *,
-              party:parties(id, name, display_name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, transport_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
+              party:parties(id, name, display_name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, transport_name, state_code, salesperson_id, salesperson_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
               invoice_items(*),
               bill_payments(*)
             `)
@@ -774,6 +818,9 @@ function InvoicesPageContent() {
     const today = new Date();
 
     for (const inv of filteredInvoices) {
+      if (String(inv.status || 'ACTIVE').toUpperCase() === 'VOIDED' || (inv.invoice_type === 'KACCHA_ESTIMATE' && inv.is_converted)) {
+        continue;
+      }
       billed = billed.plus(inv.total_paise);
       collected = collected.plus(inv.paid_amount_paise);
       balance = balance.plus(inv.balance_amount_paise);
@@ -1019,6 +1066,10 @@ function InvoicesPageContent() {
       showFlash('Organization license is suspended/expired. Operating in Read-Only Mode.', 'error');
       return;
     }
+    if (inv.invoice_type === 'KACCHA_ESTIMATE' && inv.is_converted) {
+      showFlash('This Estimate Memo has already been converted. Please log payments on the generated Tax Invoice.', 'warning');
+      return;
+    }
     if (!hasPermission('can_log_payments')) {
       showFlash('Permission denied: Your staff role is not authorized to log payments.', 'error');
       return;
@@ -1182,6 +1233,10 @@ function InvoicesPageContent() {
       setTaxInvoiceBlockNotice(inv);
       return;
     }
+    if (inv.is_converted) {
+      showFlash('Converted Estimate Memos cannot be voided independently. Issue a Credit Note against the converted Tax Invoice.', 'warning');
+      return;
+    }
 
     const startVoid = () => {
       setVoidMemoModalInvoice(inv);
@@ -1200,6 +1255,249 @@ function InvoicesPageContent() {
     }
 
     startVoid();
+  };
+
+  const openConvertedTargetInvoice = async (memoInv: MasterInvoiceRecord) => {
+    if (!memoInv.converted_invoice_id) return;
+    const localMatch = invoices.find((i) => i.id === memoInv.converted_invoice_id);
+    if (localMatch) {
+      setDocScope('ALL');
+      setDetailInvoice(localMatch);
+      return;
+    }
+    if (isSupabaseConfigured() && supabase && (activeStore?.id || memoInv.store_id)) {
+      try {
+        const targetStoreId = activeStore?.id || memoInv.store_id;
+        const { data, error } = await supabase
+          .from('invoices')
+          .select(`
+            *,
+            party:parties(id, name, display_name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, transport_name, state_code, salesperson_id, salesperson_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
+            invoice_items(*),
+            bill_payments(*)
+          `)
+          .eq('store_id', targetStoreId)
+          .eq('id', memoInv.converted_invoice_id)
+          .maybeSingle();
+        if (error) throw error;
+        if (data) {
+          const mapped = mapRowToMasterInvoice(data);
+          setDocScope('ALL');
+          setDetailInvoice(mapped);
+          return;
+        }
+      } catch (err) {
+        showFlash(formatUserError(err).message, 'error');
+        return;
+      }
+    }
+    showFlash('Converted Tax Invoice is outside the current date filter. Click ALL dates to view it.', 'warning');
+  };
+
+  const openConvertMemoModal = async (inv: MasterInvoiceRecord) => {
+    if (isReadOnlyLicense) {
+      showFlash('Organization license is suspended/expired. Operating in Read-Only Mode.', 'error');
+      return;
+    }
+    if (inv.invoice_type !== 'KACCHA_ESTIMATE') {
+      showFlash('Only Estimate Memos can be converted to Tax Invoices.', 'warning');
+      return;
+    }
+    if (inv.status !== 'ACTIVE' || inv.is_converted) {
+      showFlash('This Estimate Memo is already converted or voided.', 'warning');
+      return;
+    }
+    if (inv.is_pending_sync || !isValidUUID(inv.id)) {
+      showFlash('Please sync this Estimate Memo to the cloud before converting to a Tax Invoice.', 'warning');
+      return;
+    }
+    if (!hasPermission('can_create_bills')) {
+      showFlash('Permission denied: Your staff role cannot issue Tax Invoices.', 'error');
+      return;
+    }
+
+    setConvertModalInvoice(inv);
+    setConvertPreviewState({
+      loading: true,
+      isInterstate: false,
+      subtotalPaise: inv.subtotal_paise || inv.total_paise,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      totalTaxPaise: 0,
+      newTotalPaise: inv.total_paise,
+      carriedPaidPaise: inv.paid_amount_paise || 0,
+      newBalancePaise: Math.max(0, inv.total_paise - (inv.paid_amount_paise || 0)),
+      error: null,
+      lines: [],
+    });
+
+    try {
+      const targetStoreId = inv.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
+      const [cachedProds, cachedParties] = await Promise.all([
+        getCachedProducts(),
+        getCachedParties(),
+      ]);
+      const prodById = new Map(cachedProds.map((p) => [p.id, p]));
+      const variantGstById = new Map<string, number>();
+      for (const p of cachedProds) {
+        for (const v of p.variants || []) {
+          variantGstById.set(v.id, Number(v.gst_rate ?? p.gst_rate ?? 0));
+        }
+        for (const s of p.sizes || []) {
+          variantGstById.set(s.id, Number(s.gst_rate ?? p.gst_rate ?? 0));
+        }
+      }
+
+      const matchedParty = cachedParties.find((p) => p.id === inv.party_id);
+      const storeState = (activeStore?.state_code || '').trim().toUpperCase();
+      const partyState = (matchedParty?.state_code || '').trim().toUpperCase();
+      const isInterstate = Boolean(storeState && partyState && storeState !== partyState);
+
+      let sumTaxable = new Decimal(0);
+      let sumCgst = new Decimal(0);
+      let sumSgst = new Decimal(0);
+      let sumIgst = new Decimal(0);
+
+      const previewLines = (inv.invoice_items || []).map((it) => {
+        const prod = it.product_id ? prodById.get(it.product_id) : undefined;
+        const resolvedGstRate = Number(
+          (it.variant_id && variantGstById.get(it.variant_id)) ??
+            (it.size_id && variantGstById.get(it.size_id)) ??
+            prod?.gst_rate ??
+            it.gst_rate ??
+            0
+        );
+        const taxableVal = new Decimal(Math.max(0, Math.trunc(it.taxable_value_paise || it.total_item_paise || 0)));
+        let lineCgst = new Decimal(0);
+        let lineSgst = new Decimal(0);
+        let lineIgst = new Decimal(0);
+
+        if (resolvedGstRate > 0 && taxableVal.gt(0)) {
+          if (isInterstate) {
+            lineIgst = taxableVal.mul(resolvedGstRate).div(100).toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
+          } else {
+            lineCgst = taxableVal.mul(resolvedGstRate).div(200).toDecimalPlaces(0, Decimal.ROUND_HALF_UP);
+            lineSgst = lineCgst;
+          }
+        }
+
+        const lineTax = lineCgst.plus(lineSgst).plus(lineIgst);
+        sumTaxable = sumTaxable.plus(taxableVal);
+        sumCgst = sumCgst.plus(lineCgst);
+        sumSgst = sumSgst.plus(lineSgst);
+        sumIgst = sumIgst.plus(lineIgst);
+
+        return {
+          description: it.description,
+          qty: it.quantity_billed,
+          uom: it.uom_code || 'PCS',
+          taxablePaise: taxableVal.toNumber(),
+          gstRate: resolvedGstRate,
+          taxPaise: lineTax.toNumber(),
+          lineTotalPaise: taxableVal.plus(lineTax).toNumber(),
+        };
+      });
+
+      const totalTaxDec = sumCgst.plus(sumSgst).plus(sumIgst);
+      const nonTaxAdditions = new Decimal(inv.packing_charges_paise || 0).plus(inv.freight_charges_paise || 0);
+      const estTotal =
+        sumTaxable.eq(0) && previewLines.length === 0
+          ? new Decimal(inv.total_paise)
+          : sumTaxable.plus(nonTaxAdditions).plus(totalTaxDec);
+      const carriedPaid = new Decimal(Math.max(0, inv.paid_amount_paise || 0));
+      const newBal = Decimal.max(0, estTotal.minus(carriedPaid));
+
+      setConvertPreviewState({
+        loading: false,
+        isInterstate,
+        subtotalPaise: sumTaxable.toNumber() || inv.total_paise,
+        cgstPaise: sumCgst.toNumber(),
+        sgstPaise: sumSgst.toNumber(),
+        igstPaise: sumIgst.toNumber(),
+        totalTaxPaise: totalTaxDec.toNumber(),
+        newTotalPaise: estTotal.toNumber(),
+        carriedPaidPaise: carriedPaid.toNumber(),
+        newBalancePaise: newBal.toNumber(),
+        error: null,
+        lines: previewLines,
+      });
+    } catch (err) {
+      setConvertPreviewState((prev) =>
+        prev
+          ? { ...prev, loading: false, error: formatUserError(err).message }
+          : null
+      );
+    }
+  };
+
+  const handleExecuteConvertMemo = async () => {
+    if (!convertModalInvoice || isConvertingMemo) return;
+    if (isReadOnlyLicense) {
+      showFlash('Organization license is suspended/expired. Operating in Read-Only Mode.', 'error');
+      return;
+    }
+    if (!isSupabaseConfigured() || !supabase) {
+      showFlash('Supabase connection required to convert an Estimate Memo.', 'error');
+      return;
+    }
+
+    setIsConvertingMemo(true);
+    setConvertPreviewState((prev) => (prev ? { ...prev, error: null } : prev));
+    try {
+      const targetStoreId = convertModalInvoice.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
+      const { data, error } = await supabase.rpc('convert_memo_to_tax_invoice_atomic', {
+        p_store_id: targetStoreId,
+        p_memo_id: convertModalInvoice.id,
+      });
+      if (error) throw error;
+
+      const convResult = (data || {}) as {
+        source_memo_id?: string;
+        source_memo_number?: string;
+        new_invoice_id?: string;
+        new_invoice_number?: string;
+      };
+
+      await syncAccountingState(queryClient, targetStoreId, {
+        partyId: convertModalInvoice.party_id,
+        scope: 'INVOICE_SAVED',
+      });
+      await fetchInvoices();
+
+      showFlash(
+        `✓ Estimate Memo #${convResult.source_memo_number || convertModalInvoice.invoice_number} converted to Tax Invoice #${convResult.new_invoice_number || ''}`
+      );
+      setConvertModalInvoice(null);
+      setConvertPreviewState(null);
+
+      if (convResult.new_invoice_id && isSupabaseConfigured() && supabase) {
+        const { data: newInvRow } = await supabase
+          .from('invoices')
+          .select(`
+            *,
+            party:parties(id, name, display_name, code, ac_code, phone, whatsapp_no, email, contacts_json, main_area, district_name, area_name, transport_name, state_code, salesperson_id, salesperson_name, followup_days, credit_days, credit_limit_days, last_followup_at, last_followup_channel, current_balance_paise),
+            invoice_items(*),
+            bill_payments(*)
+          `)
+          .eq('store_id', targetStoreId)
+          .eq('id', convResult.new_invoice_id)
+          .maybeSingle();
+        if (newInvRow) {
+          setDocScope('ALL');
+          setDetailInvoice(mapRowToMasterInvoice(newInvRow));
+        } else {
+          setDetailInvoice(null);
+        }
+      } else {
+        setDetailInvoice(null);
+      }
+    } catch (err) {
+      const cleanMsg = formatUserError(err).message;
+      setConvertPreviewState((prev) => (prev ? { ...prev, error: cleanMsg } : prev));
+    } finally {
+      setIsConvertingMemo(false);
+    }
   };
 
   const handleExecuteVoidMemo = async () => {
@@ -1242,7 +1540,7 @@ function InvoicesPageContent() {
     (inv: MasterInvoiceRecord) => {
       const storeName = activeStore?.name || INITIAL_MOCK_STORE.name;
       const partyBills = [...invoices, ...followupOpeningBills].filter(
-        (b) => b.party_id === inv.party_id && b.balance_amount_paise > 0 && b.status === 'ACTIVE'
+        (b) => b.party_id === inv.party_id && b.balance_amount_paise > 0 && b.status === 'ACTIVE' && !b.is_converted
       );
       const uniqueBillsMap = new Map<string, MasterInvoiceRecord>();
       uniqueBillsMap.set(inv.id, inv);
@@ -2065,10 +2363,24 @@ function InvoicesPageContent() {
                         <td className="py-1.5 px-3 text-center font-mono text-[#94A3B8] text-xs">{idx + 1}</td>
                         <td className="py-1.5 px-3 font-mono text-xs text-[#475569]">{inv.invoice_date}</td>
                         <td className="py-1.5 px-3 font-mono font-semibold text-xs xl:text-sm text-[#0F172A]">
-                          <div className="flex items-center space-x-1.5 flex-wrap">
+                          <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
                             <span>{inv.invoice_number}</span>
                             {inv.status === 'VOIDED' && (
                               <span className="mas-pill-overdue px-1.5 py-0.2 text-[10px]">VOID</span>
+                            )}
+                            {inv.invoice_type === 'KACCHA_ESTIMATE' && inv.is_converted && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void openConvertedTargetInvoice(inv);
+                                }}
+                                className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#ECFDF5] border border-emerald-200 text-[#047857] hover:bg-emerald-100 inline-flex items-center gap-1 cursor-pointer"
+                                title="Converted to Tax Invoice — Click to open generated Tax Invoice"
+                              >
+                                <span>Converted</span>
+                                <ExternalLink className="w-2.5 h-2.5" />
+                              </button>
                             )}
                             {inv.is_pending_sync && inv.sync_status === 'PENDING' && (
                               <span
@@ -2238,6 +2550,20 @@ function InvoicesPageContent() {
                             >
                               <Printer className="w-4 h-4" />
                             </button>
+                            {inv.invoice_type === 'KACCHA_ESTIMATE' && !inv.is_converted && inv.status === 'ACTIVE' && !inv.is_pending_sync && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void openConvertMemoModal(inv);
+                                }}
+                                className="min-h-[44px] lg:min-h-[32px] px-2 inline-flex items-center justify-center gap-1 bg-[#EFF6FF] hover:bg-blue-100 border border-blue-200 rounded-[6px] text-[#1D4ED8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                title="Convert Estimate Memo to statutory Tax Invoice"
+                              >
+                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                                <span className="hidden xl:inline">Convert to Tax</span>
+                              </button>
+                            )}
                             {inv.sync_status === 'FAILED' && (
                               <button
                                 onClick={(e) => {
@@ -2362,6 +2688,16 @@ function InvoicesPageContent() {
                       >
                         {inv.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
                       </span>
+                      {inv.invoice_type === 'KACCHA_ESTIMATE' && inv.is_converted && (
+                        <button
+                          type="button"
+                          onClick={() => void openConvertedTargetInvoice(inv)}
+                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#ECFDF5] border border-emerald-200 text-[#047857] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <span>Converted</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
                       {(inv.party_district || inv.party_area) && (
                         <span className="bg-slate-100 text-[#475569] px-2.5 py-0.5 rounded-full text-[11px] font-medium">
                           {[inv.party_district, inv.party_area].filter(Boolean).join(' — ')}
@@ -2378,7 +2714,7 @@ function InvoicesPageContent() {
                       )}
                     </div>
 
-                    {/* Bottom Action Strip: 44px tap targets (Open, Part Payment, WhatsApp, Email, PDF) */}
+                    {/* Bottom Action Strip: 44px tap targets (Open, Part Payment, WhatsApp, Email, PDF, Convert) */}
                     <div className={`grid gap-2 pt-1 ${inv.balance_amount_paise > 0 ? 'grid-cols-2 sm:grid-cols-5' : 'grid-cols-3'}`}>
                       <button
                         type="button"
@@ -2389,7 +2725,18 @@ function InvoicesPageContent() {
                         <span>Open</span>
                       </button>
 
-                      {inv.balance_amount_paise > 0 && (
+                      {inv.invoice_type === 'KACCHA_ESTIMATE' && !inv.is_converted && inv.status === 'ACTIVE' && !inv.is_pending_sync && (
+                        <button
+                          type="button"
+                          onClick={() => void openConvertMemoModal(inv)}
+                          className="min-h-[44px] px-3 rounded-lg border border-blue-200 bg-[#EFF6FF] hover:bg-blue-100 text-[#1D4ED8] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <ArrowRightLeft className="w-4 h-4" />
+                          <span>Convert to Tax</span>
+                        </button>
+                      )}
+
+                      {inv.balance_amount_paise > 0 && !inv.is_converted && (
                         <button
                           type="button"
                           onClick={() => openPaymentModal(inv)}
@@ -2958,6 +3305,163 @@ function InvoicesPageContent() {
       )}
 
       {/* ===================================================================== */}
+      {/* MODAL 7: CONVERT ESTIMATE MEMO -> TAX INVOICE GST PREVIEW MODAL       */}
+      {/* ===================================================================== */}
+      {convertModalInvoice && convertPreviewState && (
+        <div className="fixed inset-0 bg-slate-900/60 z-[60] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[8px] border border-[#E2E8F0] shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="bg-white border-b border-[#E2E8F0] px-5 py-3.5 flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-[6px] bg-[#EFF6FF] border border-blue-200 flex items-center justify-center shrink-0">
+                  <ArrowRightLeft className="w-4 h-4 text-[#2563EB]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-[15px] text-[#0F172A] truncate">
+                    Convert Estimate Memo #{convertModalInvoice.invoice_number} to Tax Invoice
+                  </h3>
+                  <p className="text-[11px] text-[#64748B] truncate">
+                    Party: {convertModalInvoice.party_name} &bull; Reverses memo ledger &amp; creates statutory GST invoice without deducting stock twice
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isConvertingMemo) {
+                    setConvertModalInvoice(null);
+                    setConvertPreviewState(null);
+                  }
+                }}
+                className="p-1.5 text-[#64785B] hover:text-[#0F172A] rounded cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
+              {convertPreviewState.error && (
+                <div className="bg-[#FEF2F2] border border-red-200 text-[#B91C1C] px-3.5 py-2.5 rounded-[6px] font-medium">
+                  {convertPreviewState.error}
+                </div>
+              )}
+
+              {convertPreviewState.loading ? (
+                <div className="py-8 text-center text-[#64748B]">Calculating GST slab breakup...</div>
+              ) : (
+                <>
+                  {convertPreviewState.lines.length > 0 && (
+                    <div className="border border-[#E2E8F0] rounded-[6px] overflow-hidden">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                            <th className="py-2 px-3">Item Description</th>
+                            <th className="py-2 px-2 text-right">Qty</th>
+                            <th className="py-2 px-2 text-right">Taxable</th>
+                            <th className="py-2 px-2 text-right">GST %</th>
+                            <th className="py-2 px-2 text-right">Tax</th>
+                            <th className="py-2 px-3 text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E8F0] font-mono tabular-nums">
+                          {convertPreviewState.lines.map((ln, idx) => (
+                            <tr key={idx}>
+                              <td className="py-1.5 px-3 font-sans font-medium text-[#0F172A]">
+                                {ln.description}
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-[#475569]">
+                                {ln.qty} {ln.uom}
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-[#0F172A]">
+                                {formatINR(ln.taxablePaise)}
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-[#2563EB] font-semibold">
+                                {ln.gstRate}%
+                              </td>
+                              <td className="py-1.5 px-2 text-right text-[#475569]">
+                                {formatINR(ln.taxPaise)}
+                              </td>
+                              <td className="py-1.5 px-3 text-right font-bold text-[#0F172A]">
+                                {formatINR(ln.lineTotalPaise)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-3.5 space-y-1.5 font-mono tabular-nums">
+                    <div className="flex justify-between text-[#475569]">
+                      <span>Original Estimate Memo Total:</span>
+                      <span>{formatINR(convertModalInvoice.total_paise)}</span>
+                    </div>
+                    <div className="flex justify-between text-[#475569]">
+                      <span>Estimated Taxable Value:</span>
+                      <span>{formatINR(convertPreviewState.subtotalPaise)}</span>
+                    </div>
+                    {convertPreviewState.isInterstate ? (
+                      <div className="flex justify-between text-[#1D4ED8]">
+                        <span>Estimated IGST (Inter-state):</span>
+                        <span>+{formatINR(convertPreviewState.igstPaise)}</span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex justify-between text-[#1D4ED8]">
+                          <span>Estimated CGST:</span>
+                          <span>+{formatINR(convertPreviewState.cgstPaise)}</span>
+                        </div>
+                        <div className="flex justify-between text-[#1D4ED8]">
+                          <span>Estimated SGST:</span>
+                          <span>+{formatINR(convertPreviewState.sgstPaise)}</span>
+                        </div>
+                      </>
+                    )}
+                    <div className="flex justify-between pt-2 border-t border-[#E2E8F0] text-sm font-bold text-[#0F172A]">
+                      <span>Estimated Tax Invoice Total:</span>
+                      <span>{formatINR(convertPreviewState.newTotalPaise)}</span>
+                    </div>
+                    {convertPreviewState.carriedPaidPaise > 0 && (
+                      <div className="flex justify-between text-[#047857]">
+                        <span>Already Paid (Carried Over):</span>
+                        <span>-{formatINR(convertPreviewState.carriedPaidPaise)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between font-bold text-[#B45309]">
+                      <span>Balance Due After Conversion:</span>
+                      <span>{formatINR(convertPreviewState.newBalancePaise)}</span>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="bg-[#F8FAFC] border-t border-[#E2E8F0] px-5 py-3 flex items-center justify-end gap-2.5 shrink-0">
+              <button
+                type="button"
+                disabled={isConvertingMemo}
+                onClick={() => {
+                  setConvertModalInvoice(null);
+                  setConvertPreviewState(null);
+                }}
+                className="h-10 px-4 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] rounded-[6px] text-xs font-semibold text-[#475569] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={convertPreviewState.loading || isConvertingMemo}
+                onClick={() => void handleExecuteConvertMemo()}
+                className="h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>{isConvertingMemo ? 'Converting...' : 'Confirm & Generate Tax Invoice'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================== */}
       {/* DRAWER / MODAL: ITEMIZED BILL DETAIL DRAWER (Enter) */}
       {/* ===================================================================== */}
       {detailInvoice && (
@@ -2975,6 +3479,16 @@ function InvoicesPageContent() {
                   >
                     {detailInvoice.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
                   </span>
+                  {detailInvoice.invoice_type === 'KACCHA_ESTIMATE' && detailInvoice.is_converted && (
+                    <button
+                      type="button"
+                      onClick={() => void openConvertedTargetInvoice(detailInvoice)}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>Converted</span>
+                      <ExternalLink className="w-2.5 h-2.5" />
+                    </button>
+                  )}
                   {detailInvoice.is_pending_sync && (
                     <span className="bg-amber-500 text-white text-[10px] px-1.5 py-0.2 rounded font-bold flex items-center gap-1">
                       <RefreshCw className="w-2.5 h-2.5 animate-spin" />
@@ -3147,14 +3661,41 @@ function InvoicesPageContent() {
             </div>
 
             {/* Drawer Footer Actions */}
-            <div className="bg-slate-50 border-t border-slate-300 p-3 flex justify-between items-center select-none">
-              <button
-                onClick={() => handleInitiateVoid(detailInvoice)}
-                className="px-3 py-1.5 bg-red-50 hover:bg-red-100 border border-red-300 text-red-700 rounded font-bold text-xs flex items-center space-x-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Void / Delete Bill (Alt+D)</span>
-              </button>
+            <div className="bg-slate-50 border-t border-slate-300 p-3 flex flex-wrap justify-between items-center gap-2 select-none">
+              <div className="flex items-center gap-2">
+                {!detailInvoice.is_converted && (
+                  <button
+                    onClick={() => handleInitiateVoid(detailInvoice)}
+                    className="px-3 py-1.5 bg-red-50 hover:bg-red-100 border border-red-300 text-red-700 rounded font-bold text-xs flex items-center space-x-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Void / Delete Bill (Alt+D)</span>
+                  </button>
+                )}
+                {detailInvoice.invoice_type === 'KACCHA_ESTIMATE' &&
+                  !detailInvoice.is_converted &&
+                  detailInvoice.status === 'ACTIVE' &&
+                  !detailInvoice.is_pending_sync && (
+                    <button
+                      type="button"
+                      onClick={() => void openConvertMemoModal(detailInvoice)}
+                      className="px-3 py-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded font-bold text-xs flex items-center space-x-1 cursor-pointer"
+                    >
+                      <ArrowRightLeft className="w-3.5 h-3.5" />
+                      <span>Convert to Tax Invoice</span>
+                    </button>
+                  )}
+                {detailInvoice.invoice_type === 'KACCHA_ESTIMATE' && detailInvoice.is_converted && (
+                  <button
+                    type="button"
+                    onClick={() => void openConvertedTargetInvoice(detailInvoice)}
+                    className="px-3 py-1.5 bg-[#ECFDF5] hover:bg-emerald-100 border border-emerald-200 text-[#047857] rounded font-bold text-xs flex items-center space-x-1 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Converted Tax Invoice</span>
+                  </button>
+                )}
+              </div>
 
               <div className="flex items-center space-x-2">
                 <button
@@ -3172,7 +3713,7 @@ function InvoicesPageContent() {
                 >
                   Adjust Recovery Flag (Alt+R)
                 </button>
-                {detailInvoice.balance_amount_paise > 0 && (
+                {detailInvoice.balance_amount_paise > 0 && !detailInvoice.is_converted && (
                   <button
                     onClick={() => openPaymentModal(detailInvoice)}
                     className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold text-xs flex items-center space-x-1"

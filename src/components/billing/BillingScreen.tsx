@@ -74,6 +74,7 @@ import {
   clearDuplicateBillingDraft,
 } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
+import { handleFormEnterKey } from '@/lib/enter-navigation';
 import { formatUserError } from '@/lib/format-user-error';
 import { invoicePayloadSchema, filterCommittedInvoiceItems, formatZodError } from '@/lib/validators';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -214,10 +215,11 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             </span>
           )}
         </div>
-        <div className="text-[13px] text-[#475569] font-mono space-x-2">
-          <span>{item.sku}</span>
-          {isTaxInvoice && item.hsnCode && <span>| HSN: {item.hsnCode}</span>}
-        </div>
+        {isTaxInvoice && item.hsnCode && (
+          <div className="text-[13px] text-[#475569] font-mono">
+            <span>HSN: {item.hsnCode}</span>
+          </div>
+        )}
       </td>
       <td className="py-2 px-2.5 text-center border-r border-[#E2E8F0]">
         <span className="bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A] px-2 py-0.5 rounded-[4px] font-medium text-sm">
@@ -716,6 +718,7 @@ export default function BillingScreen() {
   } | null>(null);
 
   // Focus Chain Refs for 100% Keyboard Operation (Tally-Style Enter-First Engine)
+  const billingRootRef = useRef<HTMLDivElement>(null);
   const refCustomer = useRef<HTMLInputElement>(null);
   const refDate = useRef<HTMLInputElement>(null);
   const refSearch = useRef<HTMLInputElement>(null);
@@ -2862,6 +2865,8 @@ export default function BillingScreen() {
       sales_order_id: salesOrderId || null,
       created_by: activeStaff?.username || activeStaff?.name || 'owner',
       salesman_id: activeStaff?.id || null,
+      salesperson_id: selectedParty?.salesperson_id || selectedParty?.default_salesman_id || null,
+      salesperson_name: selectedParty?.salesperson_name || null,
       items: committedItems.map((it, idx) => {
         const canonItem = canonicalCommitted.items[idx];
         // Resolve genuine Supabase PostgreSQL UUIDs for products & canonical product_variants
@@ -3102,11 +3107,16 @@ export default function BillingScreen() {
       invoiceId: idempotencyKey,
     });
     setShowCheckoutModal(false);
-    handleResetBill();
+    await handleResetBill();
 
     const printed = await dispatchBillPrint(printData, target);
     if (!printed && (target === 'THERMAL_80MM' || target === 'THERMAL_58MM')) {
       setShowKacchaModal(true);
+    } else {
+      setTimeout(() => {
+        refCustomer.current?.focus();
+        refCustomer.current?.select();
+      }, 80);
     }
     } finally {
       isSubmittingCheckoutRef.current = false;
@@ -3151,7 +3161,7 @@ export default function BillingScreen() {
             product: drilldownProduct,
             size: s,
             title: s.size,
-            subtitle: `GST: ${s.gst_rate ?? drilldownProduct.gst_rate}% | HSN: ${s.hsn_code || drilldownProduct.hsn_code || '—'} | Code: ${s.variant_code || s.sku || drilldownProduct.item_code || drilldownProduct.sku}`,
+            subtitle: `GST: ${s.gst_rate ?? drilldownProduct.gst_rate}% | HSN: ${s.hsn_code || drilldownProduct.hsn_code || '—'}`,
             ratePaise: rate,
             stockQty: s.current_stock_base_qty,
             uomCode: s.uom || drilldownProduct.base_uom_code,
@@ -3182,8 +3192,8 @@ export default function BillingScreen() {
             subtitle: p.variants?.length
               ? `${p.variants.length} variant(s) available (Press Enter to view)`
               : isStockTrackingEnabled
-              ? `Code: ${p.item_code || p.sku} | Stock: ${p.current_stock_base_qty} ${p.base_uom_code}`
-              : `Code: ${p.item_code || p.sku} | Unit: ${p.base_uom_code}`,
+              ? `Stock: ${p.current_stock_base_qty} ${p.base_uom_code}`
+              : `Unit: ${p.base_uom_code}`,
             badge: p.variants?.length ? `${p.variants.length} Variants` : undefined,
             ratePaise: rate,
             stockQty: p.current_stock_base_qty,
@@ -3218,8 +3228,8 @@ export default function BillingScreen() {
             subtitle: p.variants?.length
               ? `${p.variants.length} variant(s) available`
               : isStockTrackingEnabled
-              ? `Code: ${p.item_code || p.sku} | Stock: ${p.current_stock_base_qty} ${p.base_uom_code}`
-              : `Code: ${p.item_code || p.sku} | Unit: ${p.base_uom_code}`,
+              ? `Stock: ${p.current_stock_base_qty} ${p.base_uom_code}`
+              : `Unit: ${p.base_uom_code}`,
             badge: p.variants?.length ? `${p.variants.length} Variants` : p.category_name || undefined,
             ratePaise: rate,
             stockQty: p.current_stock_base_qty,
@@ -3308,8 +3318,8 @@ export default function BillingScreen() {
       const prodSubtitle = p.variants?.length
         ? `${p.variants.length} variant(s) available (Press Enter to view)`
         : isStockTrackingEnabled
-        ? `Code: ${p.item_code || p.sku} | Stock: ${p.current_stock_base_qty}`
-        : `Code: ${p.item_code || p.sku} | HSN: ${p.hsn_code || '—'}`;
+        ? `Stock: ${p.current_stock_base_qty} ${p.base_uom_code}`
+        : `HSN: ${p.hsn_code || '—'}`;
 
       if (isProdPrefix) {
         startsWithList.push({
@@ -3450,7 +3460,34 @@ export default function BillingScreen() {
   );
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[#F8FAFC] text-[#0F172A] w-full max-w-full overflow-x-clip lg:h-full lg:overflow-hidden pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-0 text-xs">
+    <div
+      ref={billingRootRef}
+      onKeyDown={(e) =>
+        handleFormEnterKey(e, billingRootRef.current, {
+          hasOpenOverlay: Boolean(
+            showCustomerOverlay ||
+              showItemOverlay ||
+              showCustomerModal ||
+              showQuickCreateCustomerModal ||
+              showCheckoutModal ||
+              showPakkaModal ||
+              showKacchaModal ||
+              showVariantModal ||
+              showLoadOrderModal ||
+              showQuickAddProductModal ||
+              showHotkeysHelp ||
+              showScanBillModal ||
+              showOwnerPinModal ||
+              showSaveConfirmDialog ||
+              showDiscardConfirmDialog ||
+              waMultiModalData ||
+              showCustomerDropdown ||
+              showProductDropdown
+          ),
+        })
+      }
+      className="flex-1 min-h-0 flex flex-col bg-[#F8FAFC] text-[#0F172A] w-full max-w-full overflow-x-clip lg:h-full lg:overflow-hidden pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-0 text-xs"
+    >
       {/* Executive Daily Pulse Bar */}
       <DailyCashPulse />
 
@@ -3575,6 +3612,21 @@ export default function BillingScreen() {
             </span>
           </div>
           <div className="flex items-center space-x-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                void dispatchBillPrint(
+                  lastSavedBillData,
+                  lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5',
+                  true
+                )
+              }
+              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold text-[11px] flex items-center space-x-1 cursor-pointer"
+              title={`Print ${lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'Tax Invoice A4' : 'Estimate Memo A5'}`}
+            >
+              <Printer className="w-3 h-3" />
+              <span>Print {lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5'}</span>
+            </button>
             <button
               type="button"
               onClick={() => handleDispatchBillWhatsApp(lastSavedBillData)}
@@ -3803,7 +3855,7 @@ export default function BillingScreen() {
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-semibold text-[#0F172A] truncate">
-                  {selectedParty?.display_name || selectedParty?.name}
+                  {selectedParty?.name || selectedParty?.display_name}
                 </span>
                 {(selectedParty?.district_name || selectedParty?.area_name) && (
                   <span className="hidden sm:inline text-[#64748B] truncate">
@@ -3971,7 +4023,7 @@ export default function BillingScreen() {
                         }}
                         placeholder={
                           items.length === 0
-                            ? 'Enter to browse items or type ITM code...'
+                            ? 'Enter to browse items or type product name...'
                             : 'Next item (Enter: Catalog | 2x Enter: Totals)'
                         }
                         aria-label="Product Search Entry Cell"
@@ -5216,15 +5268,6 @@ export default function BillingScreen() {
                           <div>
                             <div className="text-sm font-bold flex items-center space-x-2">
                               <span>{variant.size}</span>
-                              {(variant.variant_code || variant.sku) && (
-                                <span
-                                  className={`text-[10px] font-mono font-normal px-1.5 py-0.2 rounded ${
-                                    isSelected ? 'bg-emerald-700 text-emerald-100' : 'bg-slate-200 text-slate-600'
-                                  }`}
-                                >
-                                  {variant.variant_code || variant.sku}
-                                </span>
-                              )}
                             </div>
                             <div className={`text-[11px] mt-0.5 flex items-center space-x-2 ${isSelected ? 'text-emerald-100' : 'text-slate-500'}`}>
                               {isStockTrackingEnabled && (

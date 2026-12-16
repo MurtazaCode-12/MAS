@@ -1922,8 +1922,8 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     assert.equal(superAdminSrc.includes('admin_delete_store_permanently'), true);
     assert.equal(superAdminSrc.includes('admin_set_entitlement_override'), true);
     assert.equal(superAdminSrc.includes('admin-provision-tenant'), true);
-    assert.equal(superAdminSrc.includes('superadmin@mcodes.tech'), true);
-    assert.equal(superAdminSrc.includes('app_metadata?.is_super_admin === true'), true);
+    assert.equal(superAdminSrc.includes('murtaza@mcodes.tech'), true);
+    assert.equal(superAdminSrc.includes('isStrictPlatformSuperAdmin'), true);
 
     const adminSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src', 'app', 'admin', 'page.tsx'),
@@ -4038,5 +4038,237 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     assert.equal(billingSrc.includes('Packed By'), true);
     assert.equal(billingSrc.includes('Last Balance:'), true);
     assert.equal(billingSrc.includes('Round Off'), false);
+  });
+
+  test('51. Strict Super Admin Isolation (murtaza@mcodes.tech ONLY) & Row/Credential Guards', () => {
+    const sa = loadTsModule('src/lib/super-admin.ts');
+    assert.equal(sa.STRICT_SUPER_ADMIN_EMAIL, 'murtaza@mcodes.tech');
+    assert.equal(
+      sa.isStrictPlatformSuperAdmin({ email: 'murtaza@mcodes.tech', app_metadata: { is_super_admin: true } }),
+      true
+    );
+    assert.equal(
+      sa.isStrictPlatformSuperAdmin({ email: 'MURTAZA@MCODES.TECH', app_metadata: { is_super_admin: true } }),
+      true
+    );
+    assert.equal(
+      sa.isStrictPlatformSuperAdmin({ email: 'superadmin@mcodes.tech', app_metadata: { is_super_admin: true } }),
+      false
+    );
+    assert.equal(
+      sa.isStrictPlatformSuperAdmin({ email: 'murtaza@mcodes.tech', app_metadata: { is_super_admin: false } }),
+      false
+    );
+    assert.equal(
+      sa.isStrictPlatformSuperAdmin({ email: 'murtaza@mcodes.tech', user_metadata: { is_super_admin: true }, app_metadata: {} }),
+      false
+    );
+
+    const edgeFn = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'functions', 'admin-provision-tenant', 'index.ts'),
+      'utf8'
+    );
+    assert.equal(edgeFn.includes("murtaza@mcodes.tech"), true);
+
+    const guardSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'auth', 'AuthGuard.tsx'),
+      'utf8'
+    );
+    assert.equal(guardSrc.includes('isStrictPlatformSuperAdmin'), true);
+
+    const superAdminSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'app', 'super-admin', 'page.tsx'),
+      'utf8'
+    );
+    assert.equal(superAdminSrc.includes('rowSuspendTarget'), true);
+    assert.equal(superAdminSrc.includes('rowDeleteTarget'), true);
+    assert.equal(superAdminSrc.includes('createdCredentials'), true);
+    assert.equal(superAdminSrc.includes('Copy Login Details'), true);
+  });
+
+  test('52. Global Form Enter Navigation Helper & Field Exclusions', () => {
+    const nav = loadTsModule('src/lib/enter-navigation.ts');
+
+    const ctrlA = { tagName: 'INPUT', type: 'text', disabled: false, readOnly: false, hidden: false, tabIndex: 0 };
+    const ctrlDisabled = { tagName: 'INPUT', type: 'text', disabled: true, readOnly: false, hidden: false, tabIndex: 0 };
+    const ctrlReadOnly = { tagName: 'INPUT', type: 'text', disabled: false, readOnly: true, hidden: false, tabIndex: 0 };
+    const ctrlSkipAttr = {
+      tagName: 'INPUT',
+      type: 'text',
+      disabled: false,
+      readOnly: false,
+      hidden: false,
+      tabIndex: 0,
+      getAttribute: (n) => (n === 'data-enter-skip' ? 'true' : null),
+    };
+    const ctrlB = { tagName: 'SELECT', disabled: false, hidden: false, tabIndex: 0 };
+    const ctrlC = { tagName: 'TEXTAREA', disabled: false, readOnly: false, hidden: false, tabIndex: 0 };
+
+    assert.equal(nav.isEligibleEnterControl(ctrlA), true);
+    assert.equal(nav.isEligibleEnterControl(ctrlDisabled), false);
+    assert.equal(nav.isEligibleEnterControl(ctrlReadOnly), false);
+    assert.equal(nav.isEligibleEnterControl(ctrlSkipAttr), false);
+    assert.equal(nav.isEligibleEnterControl(ctrlB), true);
+    assert.equal(nav.isEligibleEnterControl(ctrlC), true);
+
+    const list = [ctrlA, ctrlB, ctrlC];
+    assert.equal(nav.findNextEnterTarget(list, ctrlA), ctrlB);
+    assert.equal(nav.findNextEnterTarget(list, ctrlB), ctrlC);
+    assert.equal(nav.findNextEnterTarget(list, ctrlC), null);
+
+    for (const rel of [
+      'src/components/customers/PartyRegistrationForm.tsx',
+      'src/components/products/ItemEditorWorkspace.tsx',
+      'src/components/billing/BillingScreen.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(src.includes('handleFormEnterKey'), true, `${rel} must wire handleFormEnterKey`);
+    }
+  });
+
+  test('53. Top Bar Navigation, Full-Screen Party/Item Cleanup & Billing Item-Code Hide', () => {
+    const headerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'layout', 'Header.tsx'),
+      'utf8'
+    );
+    for (const label of ['Billing', 'Parties', 'Items', 'Ledgers', 'Settings', '/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', 'Scan Bill']) {
+      assert.equal(headerSrc.includes(label), true, `Header Top Bar must expose ${label}`);
+    }
+
+    const partyForm = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'customers', 'PartyRegistrationForm.tsx'),
+      'utf8'
+    );
+    for (const removedLabel of ['Additional / Display Name', 'Main Area / District', 'Residential Address', 'Add Phone Number']) {
+      assert.equal(partyForm.includes(removedLabel), false, `PartyRegistrationForm must remove ${removedLabel}`);
+    }
+    for (const keptLabel of ['Mobile 1', 'Mobile 2', 'Mobile 3', 'Salesperson']) {
+      assert.equal(partyForm.includes(keptLabel), true, `PartyRegistrationForm must keep ${keptLabel}`);
+    }
+
+    const billingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'billing', 'BillingScreen.tsx'),
+      'utf8'
+    );
+    const overlaySrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'modals', 'AlphabeticalOverlayModal.tsx'),
+      'utf8'
+    );
+    assert.equal(billingSrc.includes('<span>{item.sku}</span>'), false, 'Billing line row must hide item SKU');
+    assert.equal(overlaySrc.includes('>Item Code<'), false, 'Billing overlay header must hide Item Code');
+    assert.equal(overlaySrc.includes('>Var Code<'), false, 'Billing overlay header must hide Var Code');
+  });
+
+  test('54. Memo Conversion Guard, Print Purity (No "Converted") & 3 Ledgers Float-Free Math (Migration 1025)', () => {
+    const ledger = loadTsModule('src/lib/ledger-utils.ts');
+    const p1 = {
+      id: 'p-1',
+      name: 'Shree Builders',
+      area_id: 'a-1',
+      area_name: 'Raviwar Peth',
+      salesperson_name: 'Rahul',
+      opening_balance_paise: 10000,
+    };
+    const areaMap = new Map([['a-1', 'Raviwar Peth']]);
+
+    const convertedMemo = {
+      id: 'm-1',
+      invoice_number: '1',
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-01',
+      party_id: 'p-1',
+      total_paise: 50000,
+      paid_amount_paise: 0,
+      balance_amount_paise: 50000,
+      status: 'ACTIVE',
+      is_converted: true,
+      converted_invoice_id: 'i-1',
+      salesperson_name: 'Rahul',
+    };
+    const convertedTaxInv = {
+      id: 'i-1',
+      invoice_number: 'INV/26-27/0001',
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-12-02',
+      party_id: 'p-1',
+      total_paise: 59000,
+      paid_amount_paise: 20000,
+      balance_amount_paise: 39000,
+      payment_status: 'PARTIAL',
+      status: 'ACTIVE',
+      is_converted: false,
+      salesperson_name: 'Rahul',
+    };
+    const voidedMemo = {
+      id: 'm-2',
+      invoice_number: '2',
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-03',
+      party_id: 'p-1',
+      total_paise: 90000,
+      paid_amount_paise: 0,
+      balance_amount_paise: 90000,
+      status: 'VOIDED',
+      is_converted: false,
+      salesperson_name: 'Rahul',
+    };
+
+    assert.equal(ledger.isEffectiveLedgerVoucher(convertedMemo), false, 'Converted memo excluded from ledger sums');
+    assert.equal(ledger.isEffectiveLedgerVoucher(voidedMemo), false, 'Voided memo excluded from ledger sums');
+    assert.equal(ledger.isEffectiveLedgerVoucher(convertedTaxInv), true, 'Converted Tax Invoice included in ledger sums');
+
+    const custStmt = ledger.computeCustomerLedgerStatement({
+      party: p1,
+      invoices: [convertedMemo, convertedTaxInv, voidedMemo],
+      payments: [],
+    });
+    assert.equal(custStmt.openingBalancePaise, 10000);
+    assert.equal(custStmt.totalDebitsPaise, 59000, 'Customer ledger never double-counts converted memo');
+    assert.equal(custStmt.totalCreditsPaise, 20000);
+    assert.equal(custStmt.closingBalancePaise, 49000);
+
+    const areaStmt = ledger.computeAreaLedgerSummary({
+      parties: [p1],
+      invoices: [convertedMemo, convertedTaxInv, voidedMemo],
+      areaId: 'a-1',
+      areaName: 'Raviwar Peth',
+      areaNameById: areaMap,
+    });
+    assert.equal(areaStmt.totalBilledPaise, 59000);
+    assert.equal(areaStmt.totalPaidPaise, 20000);
+    assert.equal(areaStmt.totalNetBalanceDuePaise, 49000);
+
+    const spStmt = ledger.computeSalespersonLedgerSummary({
+      parties: [p1],
+      invoices: [convertedMemo, convertedTaxInv, voidedMemo],
+      salespersonName: 'Rahul',
+      areaNameById: areaMap,
+    });
+    assert.equal(spStmt.voucherCount, 1);
+    assert.equal(spStmt.partyCount, 1);
+    assert.equal(spStmt.totalSalesPaise, 59000);
+    assert.equal(spStmt.totalCollectedPaise, 20000);
+    assert.equal(spStmt.pendingBalancePaise, 39000);
+
+    for (const rel of [
+      'src/lib/invoice-templates.ts',
+      'src/lib/print-pdf.ts',
+      'src/lib/pdf-blob-generator.ts',
+      'src/components/modals/PakkaGSTInvoiceModal.tsx',
+      'src/components/modals/KacchaReceiptModal.tsx',
+    ]) {
+      const printSrc = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(printSrc.includes('is_converted'), false, `${rel} must never inspect conversion status`);
+      assert.equal(printSrc.includes('Converted'), false, `${rel} must never print "Converted"`);
+    }
+
+    const mig1025 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1025_conversion_salesperson_ledgers_and_strict_superadmin.sql'),
+      'utf8'
+    );
+    assert.equal(mig1025.includes('convert_memo_to_tax_invoice_atomic'), true);
+    assert.equal(mig1025.includes('is_platform_super_admin'), true);
+    assert.equal(mig1025.includes("murtaza@mcodes.tech"), true);
+    assert.equal(mig1025.includes("NOTIFY pgrst, 'reload schema';"), true);
   });
 });

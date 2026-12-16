@@ -26,6 +26,7 @@ import { getCachedParties, getCachedProducts, CachedParty, CachedProduct } from 
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useAuth } from '@/context/AuthContext';
 import { isRouteEnabled } from '@/config/feature-flags';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 
 interface CommandItem {
   id: string;
@@ -68,7 +69,10 @@ const STATIC_PAGES = [
   { title: 'Fixed Assets Register', path: '/assets', subtitle: 'Depreciation & equipment tracking', icon: Layers, hub: 'Accounts & Finance' },
   { title: 'Projects & Job Costing', path: '/projects', subtitle: 'Client project revenue & expense audit', icon: Layers, hub: 'Accounts & Finance' },
 
-  // 5. Reports & GST
+  // 5. Reports, Ledgers & GST
+  { title: 'Customer-Based Ledger', path: '/ledgers/customer', subtitle: 'Party statement, debit/credit rows & closing balance', icon: FileText, hub: 'Ledgers' },
+  { title: 'Area-Based Ledger', path: '/ledgers/area', subtitle: 'Area totals, party-wise collections & dues', icon: Layers, hub: 'Ledgers' },
+  { title: 'Salesperson-Based Ledger', path: '/ledgers/salesperson', subtitle: 'Salesperson sales, collections & pending balances', icon: Users, hub: 'Ledgers' },
   { title: 'Sales & Product Reports (Day/Month)', path: '/reports', subtitle: 'Day-wise & month-wise analytics and trends', icon: PieChart, hub: 'Reports & GST' },
   { title: 'Outstanding Aging & Recovery Analysis', path: '/aging', subtitle: '0-30, 31-60, 61-90, 90+ days credit audit', icon: PieChart, hub: 'Reports & GST' },
   { title: 'Taxation & Statutory Filings', path: '/taxation', subtitle: 'GSTR-1, GSTR-3B & fiscal year period locking', icon: FileCheck, hub: 'Reports & GST' },
@@ -93,7 +97,7 @@ export default function CommandPalette() {
       !authLoading &&
       !isProfileLoading &&
       isSuperAdmin === true &&
-      user?.app_metadata?.is_super_admin === true
+      isStrictPlatformSuperAdmin(user)
   );
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');

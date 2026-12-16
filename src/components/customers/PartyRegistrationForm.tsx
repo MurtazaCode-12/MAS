@@ -55,6 +55,7 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
+import { handleFormEnterKey } from '@/lib/enter-navigation';
 
 export interface PartyRegistrationFields {
   accountType: 'CUSTOMER' | 'SUPPLIER' | 'BOTH';
@@ -91,6 +92,8 @@ export interface PartyRegistrationFields {
   pincode: string;
   bookingStation: string;
   transportName: string;
+  salespersonId: string;
+  salespersonName: string;
   whatsappNo: string;
   accountsEmail: string;
   additionalPhones: string[];
@@ -162,6 +165,7 @@ export function createInitialPartyRegistrationFields(
   const allCandidates = extractPartyPhoneNumbers(party);
   const primaryPhone = (party?.whatsapp_no || party?.phone || allCandidates[0]?.raw || '').trim();
   const extraPhones = extractEditableContactPhones(party);
+  const fixedAdditional = [extraPhones[0] || '', extraPhones[1] || ''];
   const emailResolved =
     c.accounts_person?.email ||
     c.contact_person?.email ||
@@ -181,8 +185,8 @@ export function createInitialPartyRegistrationFields(
       (party?.account_status as 'OPEN' | 'CLOSE' | 'BLACKLISTED') ||
       (party?.is_blacklisted ? 'BLACKLISTED' : 'OPEN'),
     name: party?.name || sanitizedInitialName,
-    displayName: resolvedDisplay,
-    legalName: party?.legal_name || '',
+    displayName: '',
+    legalName: party?.name || sanitizedInitialName,
     marathiEnabled: Boolean(party?.marathi_enabled),
     marname: party?.marname || '',
     marAddress: party?.mar_address || '',
@@ -196,20 +200,23 @@ export function createInitialPartyRegistrationFields(
     fssaiNo: '',
     firmRegNo: '',
     tcsApplicable: party?.tcs_applicable || 'No',
-    mainArea: party?.main_area || party?.district_name || '',
+    mainArea: '',
     areaName: party?.area_name || '',
-    officeAddress: party?.office_address || party?.address_line1 || party?.billing_address || '',
-    residenceAddress: party?.residence_address || '',
+    officeAddress:
+      party?.office_address || party?.address_line1 || party?.billing_address || '',
+    residenceAddress: '',
     city: party?.city || '',
     stateCode: resolvedStateCode,
     state: party?.state || GST_STATE_MAP[resolvedStateCode] || 'Maharashtra',
     pincode: party?.pincode || '',
     bookingStation: party?.booking_station || party?.logistics_details?.booking_station || '',
     transportName: party?.transport_name || party?.logistics_details?.transporter_name || '',
+    salespersonId: party?.salesperson_id || party?.default_salesman_id || '',
+    salespersonName: party?.salesperson_name || '',
     whatsappNo: primaryPhone,
     accountsEmail: emailResolved,
-    additionalPhones: extraPhones,
-    contacts: buildPartyContactsPayload(primaryPhone, extraPhones, emailResolved),
+    additionalPhones: fixedAdditional,
+    contacts: buildPartyContactsPayload(primaryPhone, fixedAdditional, emailResolved),
     creditLimitRupees: party?.credit_limit_paise ? toRupees(party.credit_limit_paise) : '0',
     creditDays: party?.credit_days ?? party?.credit_limit_days ?? 0,
     followupDays: party?.followup_days ?? 0,
@@ -250,6 +257,7 @@ interface PartyRegistrationFormProps {
   onCancel?: () => void;
   isReadOnly?: boolean;
   submitButtonLabel?: string;
+  firstInputRef?: React.RefObject<HTMLInputElement>;
 }
 
 export default function PartyRegistrationForm({
@@ -275,6 +283,7 @@ export default function PartyRegistrationForm({
   onCancel,
   isReadOnly = false,
   submitButtonLabel,
+  firstInputRef,
 }: PartyRegistrationFormProps) {
   const queryClient = useQueryClient();
   const { hasFeature } = useTenantConfig();
@@ -301,9 +310,57 @@ export default function PartyRegistrationForm({
   const [marnameManual, setMarnameManual] = useState<boolean>(Boolean(fields.marname));
   const [marAddrManual, setMarAddrManual] = useState<boolean>(Boolean(fields.marAddress));
 
+  const internalCompanyInputRef = useRef<HTMLInputElement>(null);
+  const companyNameInputRef = firstInputRef || internalCompanyInputRef;
   const whatsappInputRef = useRef<HTMLInputElement>(null);
   const inlineAreaInputRef = useRef<HTMLInputElement>(null);
   const gstinInputRef = useRef<HTMLInputElement>(null);
+  const formBodyRef = useRef<HTMLDivElement>(null);
+
+  // Live Salespeople options from Supabase salesmen + party records
+  const [salesmenOptions, setSalesmenOptions] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    async function loadSalesmen() {
+      const mergedMap = new Map<string, { id: string; name: string }>();
+      existingParties.forEach((p) => {
+        const spName = (p.salesperson_name || '').trim();
+        if (spName && !mergedMap.has(spName.toLowerCase())) {
+          mergedMap.set(spName.toLowerCase(), {
+            id: p.salesperson_id || '',
+            name: spName,
+          });
+        }
+      });
+      if (isSupabaseConfigured() && supabase && storeId) {
+        try {
+          const { data } = await supabase
+            .from('salesmen')
+            .select('id, name')
+            .eq('store_id', storeId)
+            .eq('is_active', true)
+            .order('name');
+          if (Array.isArray(data)) {
+            data.forEach((row: any) => {
+              const nm = String(row.name || '').trim();
+              if (nm) {
+                mergedMap.set(nm.toLowerCase(), { id: String(row.id), name: nm });
+              }
+            });
+          }
+        } catch {
+          // Ignore network glitches
+        }
+      }
+      if (!cancelled) {
+        setSalesmenOptions(Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name)));
+      }
+    }
+    void loadSalesmen();
+    return () => {
+      cancelled = true;
+    };
+  }, [storeId, existingParties]);
 
   // Live Areas & Routes Master + Inline Quick Area Add
   const { areas: ctxAreas, routes: ctxRoutes } = useMasterData();
@@ -367,18 +424,6 @@ export default function PartyRegistrationForm({
       if (autoTriggerTimerRef.current) clearTimeout(autoTriggerTimerRef.current);
     };
   }, []);
-
-  const mainAreaSuggestions = useMemo(() => {
-    const s = new Set<string>();
-    ctxRoutes.forEach((r) => {
-      if (r.name) s.add(r.name);
-    });
-    existingParties.forEach((p) => {
-      if (p.main_area) s.add(p.main_area);
-      if (p.district_name) s.add(p.district_name);
-    });
-    return Array.from(s).sort((a, b) => a.localeCompare(b));
-  }, [ctxRoutes, existingParties]);
 
   const areaSuggestions = useMemo(() => {
     const s = new Set<string>();
@@ -554,15 +599,14 @@ export default function PartyRegistrationForm({
           const resolvedTrade = (res.tradeName || officialLegal).trim();
           const resolvedPan = res.pan || validation.pan || extractPanFromGstin(clean) || '';
 
-          // Complete structured address extraction:
-          // Office Address <- addressLine1 + addressLine2 (bno + flno + bnm + st), falling back to fullAddress if empty
           const combinedOfficeAddr =
-            [res.addressLine1, res.addressLine2].filter(Boolean).join(', ').trim() ||
-            (res.fullAddress || '').trim();
+            [res.addressLine1, res.addressLine2, res.city, res.state, res.pincode]
+              .filter(Boolean)
+              .join(', ')
+              .trim() || (res.fullAddress || '').trim();
 
           const resolvedArea = (res.area || res.locality || '').trim();
           const resolvedCity = (res.city || res.district || '').trim();
-          const resolvedMainArea = (res.district || res.city || '').trim();
           const resolvedStateCode = (res.stateCode || clean.slice(0, 2)).padStart(2, '0');
           const resolvedStateName =
             GST_STATE_MAP[resolvedStateCode] || res.stateName || res.state || '';
@@ -576,18 +620,18 @@ export default function PartyRegistrationForm({
             setSuggestedUnlistedArea(existsInAreaMaster ? null : resolvedArea);
           }
 
+          const apiPhone = (res.phone || '').trim();
+          const mobile1RemainsEmpty = !fields.whatsappNo.trim() && !apiPhone;
+
           updateFields((prev) => {
-            const nextOfficialName = officialLegal || prev.name;
-            const nextOffice = combinedOfficeAddr || prev.officeAddress;
+            const nextCompanyName = officialLegal || resolvedTrade || prev.name;
+            const nextFullAddress = combinedOfficeAddr || prev.officeAddress;
+            const nextMobile1 = prev.whatsappNo || apiPhone;
             return {
               ...prev,
-              name: nextOfficialName,
-              legalName: officialLegal || prev.legalName,
-              displayName:
-                prev.displayName.trim() ||
-                (resolvedTrade && resolvedTrade.trim() !== nextOfficialName.trim()
-                  ? resolvedTrade.trim()
-                  : ''),
+              name: nextCompanyName,
+              legalName: nextCompanyName,
+              displayName: '',
               panNo: resolvedPan || prev.panNo,
               gstStatus: res.gstStatus || prev.gstStatus,
               einvoiceEnabled:
@@ -597,21 +641,23 @@ export default function PartyRegistrationForm({
                   ? 'Composition'
                   : 'Regular'
                 : prev.gstType,
-              officeAddress: nextOffice,
+              officeAddress: nextFullAddress,
+              residenceAddress: '',
+              mainArea: '',
               areaName: resolvedArea || prev.areaName,
               city: resolvedCity || prev.city,
-              mainArea: resolvedMainArea || prev.mainArea,
               stateCode: resolvedStateCode || prev.stateCode,
               state: resolvedStateName || prev.state,
               pincode: resolvedPincode || prev.pincode,
-              whatsappNo: prev.whatsappNo || (res.phone || '').trim(),
+              whatsappNo: nextMobile1,
+              contacts: buildPartyContactsPayload(nextMobile1, prev.additionalPhones, prev.accountsEmail),
               marname:
-                prev.marathiEnabled && !marnameManual && nextOfficialName
-                  ? transliterateToMarathi(nextOfficialName)
+                prev.marathiEnabled && !marnameManual && nextCompanyName
+                  ? transliterateToMarathi(nextCompanyName)
                   : prev.marname,
               marAddress:
-                prev.marathiEnabled && !marAddrManual && nextOffice
-                  ? transliterateToMarathi(nextOffice)
+                prev.marathiEnabled && !marAddrManual && nextFullAddress
+                  ? transliterateToMarathi(nextFullAddress)
                   : prev.marAddress,
             };
           });
@@ -629,15 +675,16 @@ export default function PartyRegistrationForm({
                   ? res.warning || 'Local state + PAN extracted (GST API unavailable).'
                   : `Verified via ${
                       res.source === 'cache' ? 'GSTIN Cache (₹0)' : res.source?.toUpperCase()
-                    } — Legal Name, Display Name & full address auto-filled.`,
+                    } — Company Name, Full Address & State auto-filled.`,
               type: res.source === 'local_fallback' ? 'info' : 'success',
             });
 
-            // Zero-mouse transition directly to WhatsApp / Contact No
-            setTimeout(() => {
-              whatsappInputRef.current?.focus();
-              whatsappInputRef.current?.select();
-            }, 60);
+            // Auto-focus Mobile 1 only if still empty after GSTIN lookup
+            if (mobile1RemainsEmpty) {
+              setTimeout(() => {
+                whatsappInputRef.current?.focus();
+              }, 60);
+            }
           }
         } else {
           setGstinBanner({
@@ -780,31 +827,26 @@ export default function PartyRegistrationForm({
       }
 
       const finalAreaName = resolvedAreaObj?.name || fields.areaName.trim();
-      const fullAddressCombined = [
-        fields.officeAddress.trim(),
-        finalAreaName,
-        fields.mainArea.trim(),
-        fields.city.trim(),
-        fields.state.trim(),
-        fields.pincode.trim(),
-      ]
-        .filter(Boolean)
-        .join(', ');
+      const fullAddressCombined =
+        fields.officeAddress.trim() ||
+        [finalAreaName, fields.city.trim(), fields.state.trim(), fields.pincode.trim()]
+          .filter(Boolean)
+          .join(', ');
 
       const newPartyId = party?.id || generateUUID();
       const matchedArea = resolvedAreaObj;
-      const matchedRoute =
-        ctxRoutes.find((r) => r.name.trim().toLowerCase() === fields.mainArea.trim().toLowerCase()) ||
-        (matchedArea
-          ? ctxRoutes.find((r) =>
-              (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea.id.toLowerCase())
-            )
-          : undefined);
+      const matchedRoute = matchedArea
+        ? ctxRoutes.find((r) =>
+            (r.area_ids || []).some((aid) => aid.toLowerCase() === matchedArea.id.toLowerCase())
+          )
+        : undefined;
 
-      const distinctDisplayName =
-        fields.displayName.trim() && fields.displayName.trim() !== fields.name.trim()
-          ? fields.displayName.trim()
-          : undefined;
+      const resolvedSalespersonName = fields.salespersonName.trim() || undefined;
+      const matchedSalesperson = salesmenOptions.find(
+        (s) => s.name.toLowerCase() === (resolvedSalespersonName || '').toLowerCase()
+      );
+      const resolvedSalespersonId =
+        fields.salespersonId.trim() || matchedSalesperson?.id || undefined;
 
       const savedParty: CachedParty = {
         ...(party || {}),
@@ -814,8 +856,8 @@ export default function PartyRegistrationForm({
         ac_code: resolvedAcCode,
         short_code: fields.shortCode.trim() || undefined,
         name: fields.name.trim(),
-        display_name: distinctDisplayName,
-        trade_name: distinctDisplayName || fields.name.trim(),
+        display_name: undefined,
+        trade_name: fields.name.trim(),
         legal_name: fields.name.trim(),
         party_type: fields.accountType,
         account_type: fields.accountType,
@@ -830,18 +872,21 @@ export default function PartyRegistrationForm({
         mar_address: fields.marathiEnabled ? fields.marAddress.trim() || undefined : undefined,
         route_id: matchedRoute?.id || party?.route_id || undefined,
         area_id: matchedArea?.id || party?.area_id || undefined,
-        main_area: fields.mainArea.trim() || undefined,
-        district_name: fields.mainArea.trim() || undefined,
+        main_area: undefined,
+        district_name: fields.city.trim() || undefined,
         area_name: finalAreaName || undefined,
         office_address: fields.officeAddress.trim() || undefined,
         address_line1: fields.officeAddress.trim() || undefined,
-        residence_address: fields.residenceAddress.trim() || undefined,
+        residence_address: undefined,
         city: fields.city.trim() || undefined,
         state: fields.state.trim() || undefined,
         state_code: fields.stateCode.trim() || '27',
         pincode: fields.pincode.trim() || undefined,
         booking_station: cleanStation || undefined,
         transport_name: cleanTransport || undefined,
+        salesperson_id: resolvedSalespersonId,
+        salesperson_name: resolvedSalespersonName,
+        default_salesman_id: resolvedSalespersonId,
         billing_address: fullAddressCombined || fields.officeAddress.trim() || undefined,
         shipping_address:
           siteDetails.find((s) => s.is_default)?.address || fullAddressCombined || undefined,
@@ -902,7 +947,11 @@ export default function PartyRegistrationForm({
   };
 
   const content = (
-    <div className="space-y-4">
+    <div
+      ref={formBodyRef}
+      onKeyDown={(e) => handleFormEnterKey(e, formBodyRef.current)}
+      className="space-y-4 w-full"
+    >
       {formError && (
         <div className="bg-[#FEF2F2] border border-red-200 text-[#B91C1C] px-3.5 py-2.5 rounded-[6px] text-xs font-semibold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -952,15 +1001,15 @@ export default function PartyRegistrationForm({
         </div>
       </div>
 
-      {/* SECTION 2: PARTY NAMES & MARATHI TOGGLE */}
+      {/* SECTION 2: COMPANY NAME & INTERNAL MARATHI SEARCH */}
       <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-[11px] font-bold uppercase tracking-wider text-[#475569]">
-            2. Party Identity &amp; Display Name
+            2. Company Name
           </div>
           <div className="flex items-center space-x-2">
             <span className="text-[11px] text-[#64748B] italic">
-              Internal lookup only (never printed on PDFs)
+              Internal search tag only (never printed on PDFs)
             </span>
             <button
               type="button"
@@ -976,31 +1025,19 @@ export default function PartyRegistrationForm({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">
-              Official Ledger Name <span className="text-red-500">*</span>
-            </label>
-            <input
-              type="text"
-              value={fields.name}
-              onChange={(e) => handleNameChange(e.target.value)}
-              placeholder="e.g. Shree Ganesh Electricals"
-              className="w-full h-10 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">
-              Additional / Display Name
-            </label>
-            <input
-              type="text"
-              value={fields.displayName}
-              onChange={(e) => updateFields({ displayName: e.target.value })}
-              placeholder="Optional alias, shop display, or proprietor tag"
-              className="w-full h-10 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            />
-          </div>
+        <div>
+          <label className="block text-[12px] font-semibold text-[#334155] mb-1">
+            Company Name <span className="text-red-500">*</span>
+          </label>
+          <input
+            ref={companyNameInputRef}
+            type="text"
+            autoFocus={!party}
+            value={fields.name}
+            onChange={(e) => handleNameChange(e.target.value)}
+            placeholder="e.g. Shree Ganesh Electricals"
+            className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
+          />
         </div>
 
         {fields.marathiEnabled && (
@@ -1210,38 +1247,21 @@ export default function PartyRegistrationForm({
         )}
       </div>
 
-      {/* SECTION 4: AREA, TRANSPORT & ADDRESSES */}
+      {/* SECTION 4: AREA, SALESPERSON, TRANSPORT & FULL ADDRESS */}
       <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-4 space-y-3 text-xs">
         <div className="text-[11px] font-bold uppercase tracking-wider text-[#475569]">
-          4. Area, Transport &amp; Addresses
+          4. Area, Salesperson, Transport &amp; Full Address
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">Main Area (Route / District)</label>
-            <input
-              type="text"
-              list="mas-main-areas-shared"
-              value={fields.mainArea}
-              onChange={(e) => updateFields({ mainArea: e.target.value })}
-              placeholder="e.g. Pune Central / MIDC"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            />
-            <datalist id="mas-main-areas-shared">
-              {mainAreaSuggestions.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
-          </div>
-
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="block text-[11px] font-semibold text-[#475569]">Area Name (Locality / Market)</label>
+              <label className="block text-[12px] font-semibold text-[#334155]">Area</label>
               <button
                 type="button"
                 disabled={isAddingArea}
                 onClick={() => {
-                  const candidate = (suggestedUnlistedArea || fields.areaName || '').trim();
+                  const candidate = (suggestedUnlistedArea || '').trim();
                   if (candidate) {
                     void handleQuickAddAreaToMaster(candidate);
                   } else {
@@ -1256,33 +1276,35 @@ export default function PartyRegistrationForm({
                 ) : (
                   <Plus className="w-3 h-3" />
                 )}
-                <span>+ Add Area</span>
+                <span>Add Area</span>
               </button>
             </div>
-            <input
-              type="text"
-              list="mas-sub-areas-shared"
+            <select
               value={fields.areaName}
               onChange={(e) => {
-                const v = e.target.value;
-                updateFields({ areaName: v });
                 setAreaSavedBanner(null);
-                const matched = areaSuggestions.some((a) => a.toLowerCase() === v.trim().toLowerCase());
-                setSuggestedUnlistedArea(v.trim().length >= 2 && !matched ? v.trim() : null);
+                setSuggestedUnlistedArea(null);
+                updateFields({ areaName: e.target.value });
               }}
-              placeholder="Type or select Area (auto-saved)"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            />
-            <datalist id="mas-sub-areas-shared">
+              className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+            >
+              <option value="">Select Area</option>
+              {fields.areaName &&
+                !areaSuggestions.some((a) => a.toLowerCase() === fields.areaName.trim().toLowerCase()) && (
+                  <option value={fields.areaName}>{fields.areaName}</option>
+                )}
               {areaSuggestions.map((a) => (
-                <option key={a} value={a} />
+                <option key={a} value={a}>
+                  {a}
+                </option>
               ))}
-            </datalist>
+            </select>
             {showInlineAreaCreator && (
               <div className="mt-1.5 flex items-center gap-1.5">
                 <input
                   ref={inlineAreaInputRef}
                   type="text"
+                  data-enter-ignore="true"
                   value={inlineAreaInput}
                   onChange={(e) => setInlineAreaInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1322,7 +1344,7 @@ export default function PartyRegistrationForm({
                 ) : (
                   <Plus className="w-3 h-3" />
                 )}
-                <span>+ Add &ldquo;{suggestedUnlistedArea}&rdquo; to Area Master</span>
+                <span>Add &ldquo;{suggestedUnlistedArea}&rdquo; to Area Master</span>
               </button>
             )}
             {areaSavedBanner && (
@@ -1331,9 +1353,9 @@ export default function PartyRegistrationForm({
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">
               <span className="inline-flex items-center gap-1">
-                <Truck className="w-3 h-3 text-[#475569]" />
+                <Truck className="w-3.5 h-3.5 text-[#475569]" />
                 <span>Transport Name</span>
               </span>
             </label>
@@ -1345,67 +1367,73 @@ export default function PartyRegistrationForm({
                 onTransportNameSync?.(e.target.value);
               }}
               placeholder="e.g. VRL Logistics / Mahajan Transport"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
             />
           </div>
-        </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">Booking Station (LR Hub)</label>
-            <input
-              type="text"
-              value={fields.bookingStation}
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">Salesperson</label>
+            <select
+              value={fields.salespersonName}
               onChange={(e) => {
-                updateFields({ bookingStation: e.target.value });
-                onBookingStationSync?.(e.target.value);
+                const chosenName = e.target.value;
+                const matched = salesmenOptions.find(
+                  (s) => s.name.toLowerCase() === chosenName.toLowerCase()
+                );
+                updateFields({
+                  salespersonName: chosenName,
+                  salespersonId: matched?.id || '',
+                });
               }}
-              placeholder="e.g. Satara Transport Hub"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">Office Address</label>
-            <input
-              type="text"
-              value={fields.officeAddress}
-              onChange={(e) => handleOfficeAddressChange(e.target.value)}
-              placeholder="Shop / Gala / Building / Street / Landmark"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">Residence Address</label>
-            <input
-              type="text"
-              value={fields.residenceAddress}
-              onChange={(e) => updateFields({ residenceAddress: e.target.value })}
-              placeholder="Optional proprietor residence address"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-            />
+              className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+            >
+              <option value="">Unassigned / Select Salesperson</option>
+              {fields.salespersonName &&
+                !salesmenOptions.some(
+                  (s) => s.name.toLowerCase() === fields.salespersonName.trim().toLowerCase()
+                ) && <option value={fields.salespersonName}>{fields.salespersonName}</option>}
+              {salesmenOptions.map((sp) => (
+                <option key={sp.id || sp.name} value={sp.name}>
+                  {sp.name}
+                </option>
+              ))}
+            </select>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label className="block text-[12px] font-semibold text-[#334155] mb-1">
+            Full Address <span className="text-[11px] font-normal text-[#64748B]">(Shift+Enter for new line)</span>
+          </label>
+          <textarea
+            rows={3}
+            value={fields.officeAddress}
+            onChange={(e) => handleOfficeAddressChange(e.target.value)}
+            placeholder="Shop / Gala No, Building Name, Market / Street, Landmark, City, Pincode..."
+            className="w-full p-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+          />
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">City</label>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">City</label>
             <input
               type="text"
               value={fields.city}
               onChange={(e) => updateFields({ city: e.target.value })}
               placeholder="e.g. Pune"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
             />
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">State &amp; Code</label>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">State &amp; Code</label>
             <select
               value={fields.stateCode}
               onChange={(e) => {
                 const code = e.target.value;
                 updateFields({ stateCode: code, state: GST_STATE_MAP[code] || '' });
               }}
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+              className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
             >
               {Object.entries(GST_STATE_MAP).map(([code, stName]) => (
                 <option key={code} value={code}>
@@ -1415,44 +1443,42 @@ export default function PartyRegistrationForm({
             </select>
           </div>
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">Pincode</label>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">Pincode</label>
             <input
               type="text"
               maxLength={6}
               value={fields.pincode}
               onChange={(e) => updateFields({ pincode: e.target.value.replace(/[^0-9]/g, '') })}
               placeholder="411002"
-              className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] font-mono text-[15px] tabular-nums text-[#0F172A] mas-focus-ring"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] font-mono text-[15px] tabular-nums text-[#0F172A] mas-focus-ring"
+            />
+          </div>
+          <div>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">Booking Station (LR Hub)</label>
+            <input
+              type="text"
+              value={fields.bookingStation}
+              onChange={(e) => {
+                updateFields({ bookingStation: e.target.value });
+                onBookingStationSync?.(e.target.value);
+              }}
+              placeholder="e.g. Satara Transport Hub"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
             />
           </div>
         </div>
       </div>
 
-      {/* SECTION 5: CONTACT PHONE NUMBERS & WHATSAPP */}
+      {/* SECTION 5: 3 FIXED MOBILE NUMBERS & EMAIL */}
       <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-4 space-y-3 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#475569]">
-            5. Contact Phone Numbers &amp; WhatsApp
-          </div>
-          <button
-            type="button"
-            onClick={() =>
-              updateFields((prev) => ({
-                ...prev,
-                additionalPhones: [...prev.additionalPhones, ''],
-              }))
-            }
-            className="h-8 px-2.5 rounded-[6px] bg-[#EFF6FF] hover:bg-blue-100 border border-[#DBEAFE] text-[#1D4ED8] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Phone Number</span>
-          </button>
+        <div className="text-[11px] font-bold uppercase tracking-wider text-[#475569]">
+          5. Mobile Numbers &amp; WhatsApp Contacts
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold text-[#047857] mb-1">
-              Primary WhatsApp / Mobile No
+            <label className="block text-[12px] font-semibold text-[#047857] mb-1">
+              Mobile 1 (Primary WhatsApp)
             </label>
             <div className="relative">
               <Phone className="w-3.5 h-3.5 text-[#047857] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1469,14 +1495,62 @@ export default function PartyRegistrationForm({
                     contacts: buildPartyContactsPayload(clean, prev.additionalPhones, prev.accountsEmail),
                   }));
                 }}
-                placeholder="10-digit WhatsApp mobile number"
-                className="w-full h-10 pl-8 pr-3 border border-emerald-300 bg-emerald-50/30 rounded-[6px] font-mono text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
+                placeholder="10-digit Mobile 1"
+                className="w-full h-11 pl-8 pr-3 border border-emerald-300 bg-emerald-50/30 rounded-[6px] font-mono text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold text-[#475569] mb-1">
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">
+              Mobile 2
+            </label>
+            <input
+              type="tel"
+              inputMode="tel"
+              value={fields.additionalPhones[0] || ''}
+              onChange={(e) => {
+                const clean = e.target.value.replace(/[^\d+\s-]/g, '');
+                updateFields((prev) => {
+                  const nextList = [clean, prev.additionalPhones[1] || ''];
+                  return {
+                    ...prev,
+                    additionalPhones: nextList,
+                    contacts: buildPartyContactsPayload(prev.whatsappNo, nextList, prev.accountsEmail),
+                  };
+                });
+              }}
+              placeholder="Optional Mobile 2"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] font-mono text-[15px] text-[#0F172A] mas-focus-ring"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">
+              Mobile 3
+            </label>
+            <input
+              type="tel"
+              inputMode="tel"
+              value={fields.additionalPhones[1] || ''}
+              onChange={(e) => {
+                const clean = e.target.value.replace(/[^\d+\s-]/g, '');
+                updateFields((prev) => {
+                  const nextList = [prev.additionalPhones[0] || '', clean];
+                  return {
+                    ...prev,
+                    additionalPhones: nextList,
+                    contacts: buildPartyContactsPayload(prev.whatsappNo, nextList, prev.accountsEmail),
+                  };
+                });
+              }}
+              placeholder="Optional Mobile 3"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] font-mono text-[15px] text-[#0F172A] mas-focus-ring"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[12px] font-semibold text-[#334155] mb-1">
               Accounts Email (Optional)
             </label>
             <input
@@ -1491,61 +1565,10 @@ export default function PartyRegistrationForm({
                 }));
               }}
               placeholder="accounts@company.com"
-              className="w-full h-10 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
+              className="w-full h-11 px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
             />
           </div>
         </div>
-
-        {fields.additionalPhones.length > 0 && (
-          <div className="space-y-2 pt-1">
-            <div className="text-[11px] font-semibold text-[#475569]">
-              Additional Phone Numbers (Printed on Memo &amp; selectable in WhatsApp)
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-              {fields.additionalPhones.map((ph, idx) => (
-                <div key={idx} className="flex items-center gap-1.5">
-                  <input
-                    type="tel"
-                    inputMode="tel"
-                    value={ph}
-                    onChange={(e) => {
-                      const clean = e.target.value.replace(/[^\d+\s-]/g, '');
-                      updateFields((prev) => {
-                        const nextList = prev.additionalPhones.map((item, i) =>
-                          i === idx ? clean : item
-                        );
-                        return {
-                          ...prev,
-                          additionalPhones: nextList,
-                          contacts: buildPartyContactsPayload(prev.whatsappNo, nextList, prev.accountsEmail),
-                        };
-                      });
-                    }}
-                    placeholder={`Contact Number #${idx + 2}`}
-                    className="flex-1 h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] font-mono text-[15px] text-[#0F172A] mas-focus-ring"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateFields((prev) => {
-                        const nextList = prev.additionalPhones.filter((_, i) => i !== idx);
-                        return {
-                          ...prev,
-                          additionalPhones: nextList,
-                          contacts: buildPartyContactsPayload(prev.whatsappNo, nextList, prev.accountsEmail),
-                        };
-                      })
-                    }
-                    className="h-10 w-10 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-red-50 hover:border-red-200 text-[#64748B] hover:text-[#DC2626] flex items-center justify-center cursor-pointer shrink-0"
-                    title="Remove number"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* SECTION 6: CREDIT, FOLLOW-UP & OPENING BALANCE */}
@@ -1674,7 +1697,7 @@ export default function PartyRegistrationForm({
                 </div>
                 <div>
                   <span className="text-[#475569] block text-[10px] uppercase">Trade Name</span>
-                  <strong>{verifiedGstinProfile?.tradeName || fields.displayName || '—'}</strong>
+                  <strong>{verifiedGstinProfile?.tradeName || fields.name || '—'}</strong>
                 </div>
                 <div>
                   <span className="text-[#475569] block text-[10px] uppercase">PAN</span>

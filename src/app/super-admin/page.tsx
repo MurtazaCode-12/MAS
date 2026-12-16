@@ -27,12 +27,16 @@ import {
   SlidersHorizontal,
   Trash2,
   Lock,
+  Ban,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { MasLogo } from '@/components/BrandLogo';
 import { rupeesToPaise } from '@/lib/money';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useAuth } from '@/context/AuthContext';
+import { STRICT_SUPER_ADMIN_EMAIL, isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import {
   useTenantConfig,
   TenantStore,
@@ -156,9 +160,39 @@ function SuperAdminConsoleContent() {
     refreshTenantConfig,
   } = useTenantConfig();
   const isStrictSuperAdmin = Boolean(
-    isSuperAdmin === true && user?.app_metadata?.is_super_admin === true
+    isSuperAdmin === true &&
+      user?.app_metadata?.is_super_admin === true &&
+      isStrictPlatformSuperAdmin(user)
   );
   const [isExitingToStore, setIsExitingToStore] = useState(false);
+
+  // Immediate fail-closed redirect for any user without strict murtaza@mcodes.tech + app_metadata.is_super_admin
+  useEffect(() => {
+    if (!isAuthInitialized || authLoading || isProfileLoading) return;
+    if (!isStrictSuperAdmin) {
+      router.replace(user ? '/' : '/login');
+    }
+  }, [isAuthInitialized, authLoading, isProfileLoading, isStrictSuperAdmin, user, router]);
+
+  // One-time in-memory Credentials Ready summary after provisioning (never persisted)
+  const [createdCredentials, setCreatedCredentials] = useState<{
+    companyName: string;
+    storeCode?: string;
+    email: string;
+    password: string;
+  } | null>(null);
+  const [copiedCredentials, setCopiedCredentials] = useState(false);
+
+  // Row-level 1-Click Suspend/Revoke & Delete confirmation modals
+  const [rowSuspendTarget, setRowSuspendTarget] = useState<{
+    store: TenantStore;
+    targetStatus: 'SUSPENDED' | 'REVOKED' | 'ACTIVE';
+  } | null>(null);
+  const [rowSuspendReason, setRowSuspendReason] = useState('');
+  const [isUpdatingRowStatus, setIsUpdatingRowStatus] = useState(false);
+  const [rowDeleteTarget, setRowDeleteTarget] = useState<TenantStore | null>(null);
+  const [rowDeleteConfirmName, setRowDeleteConfirmName] = useState('');
+  const [isDeletingRowStore, setIsDeletingRowStore] = useState(false);
 
   // Dedicated Super Admin Sign-In State
   const [superIdentifier, setSuperIdentifier] = useState('');
@@ -339,12 +373,10 @@ function SuperAdminConsoleContent() {
     }
 
     const resolvedEmail =
-      trimmedId.toLowerCase() === 'mcodes'
-        ? process.env.NEXT_PUBLIC_SUPER_ADMIN_EMAIL || 'superadmin@mcodes.tech'
-        : trimmedId.toLowerCase();
+      trimmedId.toLowerCase() === 'mcodes' ? STRICT_SUPER_ADMIN_EMAIL : trimmedId.toLowerCase();
 
     if (!resolvedEmail.includes('@')) {
-      setSuperAuthError('Enter a valid email address or Super Admin username (e.g., Mcodes).');
+      setSuperAuthError(`Enter a valid Super Admin email (${STRICT_SUPER_ADMIN_EMAIL}).`);
       return;
     }
 
@@ -359,7 +391,7 @@ function SuperAdminConsoleContent() {
         return;
       }
 
-      if (data.user.app_metadata?.is_super_admin !== true) {
+      if (!isStrictPlatformSuperAdmin(data.user)) {
         await supabase.auth.signOut({ scope: 'local' });
         setSuperPassword('');
         setSuperAuthError('Access denied: Super Admin privileges required');
@@ -490,13 +522,17 @@ function SuperAdminConsoleContent() {
       const maxUsers = Math.max(1, parseInt(onboardForm.max_users || '5', 10) || 5);
 
       if (isSupabaseConfigured() && supabase) {
+        const cleanEmail = onboardForm.owner_email.trim().toLowerCase();
+        const plainPassword = onboardForm.owner_password;
+        const cleanCompanyName = onboardForm.company_name.trim();
+
         const { data, error } = await supabase.functions.invoke('admin-provision-tenant', {
           body: {
-            company_name: onboardForm.company_name.trim(),
-            legal_name: onboardForm.legal_name.trim() || onboardForm.company_name.trim(),
+            company_name: cleanCompanyName,
+            legal_name: onboardForm.legal_name.trim() || cleanCompanyName,
             owner_name: onboardForm.owner_name.trim() || 'Company Owner',
-            owner_email: onboardForm.owner_email.trim().toLowerCase(),
-            owner_password: onboardForm.owner_password,
+            owner_email: cleanEmail,
+            owner_password: plainPassword,
             owner_phone: onboardForm.owner_phone.trim(),
             gstin: onboardForm.gstin.trim().toUpperCase() || null,
             state_code: onboardForm.state_code.trim() || '27',
@@ -521,13 +557,32 @@ function SuperAdminConsoleContent() {
           throw new Error(await extractEdgeFunctionError(error, data, 'Edge Function invocation failed.'));
         }
 
+        setCreatedCredentials({
+          companyName: cleanCompanyName,
+          storeCode: data?.store?.code || undefined,
+          email: cleanEmail,
+          password: plainPassword,
+        });
+        setCopiedCredentials(false);
+
         showFlash(
-          `✓ Company "${onboardForm.company_name}" provisioned (${data?.attached_existing_user ? 'linked existing auth user' : 'owner account created'}).`
+          `✓ Company "${cleanCompanyName}" provisioned (${data?.attached_existing_user ? 'linked existing auth user' : 'owner account created'}).`
         );
       }
 
       setShowOnboardDrawer(false);
       setOnboardError(null);
+      setOnboardForm((prev) => ({
+        ...prev,
+        company_name: '',
+        legal_name: '',
+        gstin: '',
+        full_address: '',
+        owner_name: '',
+        owner_email: '',
+        owner_password: '',
+        owner_phone: '',
+      }));
       await refreshTenantConfig();
       await loadTenants();
     } catch (err: any) {
@@ -697,6 +752,83 @@ function SuperAdminConsoleContent() {
     }
   };
 
+  const handleCopyCreatedCredentials = async () => {
+    if (!createdCredentials) return;
+    const text = [
+      `Company Name: ${createdCredentials.companyName}${createdCredentials.storeCode ? ` (${createdCredentials.storeCode})` : ''}`,
+      `Login Email: ${createdCredentials.email}`,
+      `Password: ${createdCredentials.password}`,
+      `Portal URL: https://mas.mcodes.tech`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCredentials(true);
+      setTimeout(() => setCopiedCredentials(false), 3000);
+      showFlash('✓ Login credentials copied to clipboard.');
+    } catch {
+      showFlash('Clipboard unavailable — please copy the credentials manually.', 'error');
+    }
+  };
+
+  const handleConfirmRowStatusChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rowSuspendTarget || !isSupabaseConfigured() || !supabase) return;
+    const reason =
+      rowSuspendReason.trim() ||
+      `Super Admin quick action: set status to ${rowSuspendTarget.targetStatus}`;
+    setIsUpdatingRowStatus(true);
+    try {
+      const t = rowSuspendTarget.store;
+      const { error } = await supabase.rpc('admin_update_store_license', {
+        p_store_id: t.id,
+        p_license_status: rowSuspendTarget.targetStatus,
+        p_plan_code: (t.plan_code || 'STANDARD') as PlanCode,
+        p_billing_cycle: (t.billing_cycle || 'YEARLY') as BillingCycle,
+        p_subscription_expires_at: t.subscription_expires_at || null,
+        p_grace_until: t.grace_until || null,
+        p_max_users: typeof t.max_users === 'number' ? t.max_users : 5,
+        p_reason: reason,
+      });
+      if (error) throw error;
+      showFlash(`✓ "${t.trade_name || t.name}" updated to ${rowSuspendTarget.targetStatus}.`);
+      setRowSuspendTarget(null);
+      setRowSuspendReason('');
+      await refreshTenantConfig();
+      await loadTenants();
+    } catch (err: any) {
+      showFlash(`Status update failed: ${err.message}`, 'error');
+    } finally {
+      setIsUpdatingRowStatus(false);
+    }
+  };
+
+  const handleConfirmRowDeleteStore = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rowDeleteTarget || !isSupabaseConfigured() || !supabase) return;
+    if (rowDeleteConfirmName.trim().toLowerCase() !== rowDeleteTarget.name.trim().toLowerCase()) {
+      showFlash(`Type the exact store name "${rowDeleteTarget.name}" to permanently delete.`, 'error');
+      return;
+    }
+    setIsDeletingRowStore(true);
+    try {
+      const { error } = await supabase.rpc('admin_delete_store_permanently', {
+        p_target_store_id: rowDeleteTarget.id,
+        p_confirm_store_name: rowDeleteConfirmName.trim(),
+      });
+      if (error) throw error;
+      const deletedName = rowDeleteTarget.name;
+      setRowDeleteTarget(null);
+      setRowDeleteConfirmName('');
+      showFlash(`✓ Permanently deleted "${deletedName}".`);
+      await refreshTenantConfig();
+      await loadTenants();
+    } catch (err: any) {
+      showFlash(`Delete failed: ${err.message}`, 'error');
+    } finally {
+      setIsDeletingRowStore(false);
+    }
+  };
+
   // Start Time-Bound Read-Only Support Session (capped <= 60m, logs SUPPORT_SESSION_STARTED)
   const handleConfirmStartSupportSession = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -767,109 +899,9 @@ function SuperAdminConsoleContent() {
     );
   }
 
-  // 2. Dedicated Platform Super Admin Sign-In View (Unauthenticated or Non-Super-Admin)
+  // 2. Strict Super-Admin Gate: Zero flash & zero leakage for unauthorized/other users
   if (!isStrictSuperAdmin) {
-    return (
-      <div className="flex-1 min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center p-4 select-none">
-        <div className="w-full max-w-md bg-white border border-[#E2E8F0] rounded-[6px] p-6 space-y-5">
-          <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-4">
-            <MasLogo variant="light" />
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[#E2E8F0] bg-[#F8FAFC] text-[11px] font-semibold text-[#475569]">
-              <Lock className="w-3 h-3 text-[#2563EB]" />
-              <span>Platform Control</span>
-            </span>
-          </div>
-
-          <div className="space-y-1">
-            <h1 className="text-[18px] font-bold text-[#0F172A] tracking-tight">
-              Platform Super Admin Sign-In
-            </h1>
-            <p className="text-[13px] text-[#475569]">
-              Authenticate with a Supabase account holding server-signed Super Admin authority.
-            </p>
-          </div>
-
-          {user && (
-            <div className="bg-amber-50 border border-amber-200 rounded-[6px] p-3 text-[12px] text-amber-900 space-y-1">
-              <div className="font-semibold">
-                Currently signed in as <span className="font-mono">{user.email}</span> (standard workspace user).
-              </div>
-              <p className="text-[11px] text-amber-800">
-                Sign in below with Platform Super Admin credentials to switch into `/super-admin`, or return to your store workspace.
-              </p>
-            </div>
-          )}
-
-          {superAuthError && (
-            <div className="bg-rose-50 border border-rose-200 rounded-[6px] p-3 text-[12px] text-rose-900 flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span>{superAuthError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleSuperAdminSignIn} className="space-y-3.5">
-            <div>
-              <label className="block text-[12px] font-semibold text-[#0F172A] mb-1">
-                Username or Email
-              </label>
-              <input
-                type="text"
-                required
-                autoFocus
-                autoComplete="username"
-                value={superIdentifier}
-                onChange={(e) => setSuperIdentifier(e.target.value)}
-                placeholder="Mcodes or superadmin@mcodes.tech"
-                className="w-full h-10 px-3 bg-white border border-[#CBD5E1] rounded-[6px] text-[15px] text-[#0F172A] focus:outline-none focus:border-2 focus:border-[#2563EB] focus:ring-[3px] focus:ring-[#2563EB]/20"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[12px] font-semibold text-[#0F172A] mb-1">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                autoComplete="current-password"
-                value={superPassword}
-                onChange={(e) => setSuperPassword(e.target.value)}
-                placeholder="Enter password"
-                className="w-full h-10 px-3 bg-white border border-[#CBD5E1] rounded-[6px] text-[15px] text-[#0F172A] focus:outline-none focus:border-2 focus:border-[#2563EB] focus:ring-[3px] focus:ring-[#2563EB]/20"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={isSigningInSuper}
-              className="w-full h-10 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white rounded-[6px] font-semibold text-[14px] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              {isSigningInSuper && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{isSigningInSuper ? 'Verifying Credentials...' : 'Sign In to Super Admin'}</span>
-            </button>
-          </form>
-
-          <div className="pt-3 border-t border-[#E2E8F0] flex items-center justify-between text-[12px]">
-            <Link
-              href={user ? '/' : '/login'}
-              className="text-[#475569] hover:text-[#0F172A] font-semibold inline-flex items-center gap-1"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>{user ? 'Return to Store Workspace' : 'Standard User Login'}</span>
-            </Link>
-            {user && (
-              <button
-                type="button"
-                onClick={() => void signOut()}
-                className="text-rose-700 hover:underline font-semibold cursor-pointer"
-              >
-                Sign Out
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-    );
+    return null;
   }
 
   // 3. TOTP 2FA Verification Gate for enrolled Super-Admin
@@ -1239,7 +1271,54 @@ function SuperAdminConsoleContent() {
                           className="bg-[#0F172A] hover:bg-[#1E293B] text-white px-2.5 py-1 rounded-[5px] font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
                         >
                           <Eye className="w-3 h-3" />
-                          <span>Read-Only Support View</span>
+                          <span>Support View</span>
+                        </button>
+                        {life.effectiveStatus === 'SUSPENDED' || life.effectiveStatus === 'REVOKED' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRowSuspendReason('');
+                              setRowSuspendTarget({ store: t, targetStatus: 'ACTIVE' });
+                            }}
+                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 px-2.5 py-1 rounded-[5px] font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Activate</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRowSuspendReason('');
+                              setRowSuspendTarget({ store: t, targetStatus: 'SUSPENDED' });
+                            }}
+                            className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-1 rounded-[5px] font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
+                          >
+                            <Ban className="w-3 h-3" />
+                            <span>Suspend</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRowSuspendReason('');
+                            setRowSuspendTarget({ store: t, targetStatus: 'REVOKED' });
+                          }}
+                          className="bg-white hover:bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1 rounded-[5px] font-semibold text-[11px] transition cursor-pointer"
+                        >
+                          Revoke
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRowDeleteConfirmName('');
+                            setRowDeleteTarget(t);
+                          }}
+                          title="Permanently Delete Company"
+                          className="bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 px-2.5 py-1 rounded-[5px] font-semibold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
                         </button>
                       </div>
                     </td>
@@ -2020,6 +2099,206 @@ function SuperAdminConsoleContent() {
               >
                 {isStartingSupport ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
                 <span>{isStartingSupport ? 'Starting Session...' : 'Enter Read-Only View'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 4: ONE-TIME IN-MEMORY CREDENTIALS READY SUMMARY */}
+      {createdCredentials && (
+        <div className="fixed inset-0 bg-slate-900/45 z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md border border-[#E2E8F0] rounded-[8px] shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#E2E8F0] bg-[#ECFDF5] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#047857]" />
+                <h3 className="text-[14px] font-bold text-[#0F172A]">Credentials Ready</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreatedCredentials(null)}
+                className="text-[#475569] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-[13px]">
+              <p className="text-[12px] text-[#475569] leading-relaxed">
+                Copy and hand over these credentials now. For security, passwords are kept strictly in memory and never stored in plaintext.
+              </p>
+
+              <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-3.5 space-y-2.5">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Company Name</div>
+                  <div className="font-bold text-[#0F172A]">
+                    {createdCredentials.companyName}
+                    {createdCredentials.storeCode ? ` (${createdCredentials.storeCode})` : ''}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Login Username / Email</div>
+                  <div className="font-mono font-semibold text-[#0F172A] select-all">{createdCredentials.email}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Password</div>
+                  <div className="font-mono font-semibold text-[#2563EB] select-all">{createdCredentials.password}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyCreatedCredentials()}
+                className="h-10 px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {copiedCredentials ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedCredentials ? 'Copied!' : 'Copy Login Details'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatedCredentials(null)}
+                className="h-10 px-4 rounded-[6px] bg-white border border-[#CBD5E1] text-[#334155] font-semibold text-xs cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 5: ROW-LEVEL SUSPEND / REVOKE / ACTIVATE CONFIRMATION */}
+      {rowSuspendTarget && (
+        <div className="fixed inset-0 bg-slate-900/45 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmRowStatusChange}
+            className="bg-white w-full max-w-md border border-[#E2E8F0] rounded-[8px] shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Ban className="w-4 h-4 text-amber-700" />
+                <h3 className="text-[14px] font-bold text-[#0F172A]">
+                  {rowSuspendTarget.targetStatus === 'ACTIVE'
+                    ? 'Reactivate Company Access'
+                    : rowSuspendTarget.targetStatus === 'REVOKED'
+                    ? 'Revoke Company Access'
+                    : 'Suspend Company Access'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRowSuspendTarget(null)}
+                className="text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <p className="text-[12px] text-[#334155] leading-relaxed">
+                Transition <strong>{rowSuspendTarget.store.trade_name || rowSuspendTarget.store.name}</strong> to{' '}
+                <strong className="font-mono">{rowSuspendTarget.targetStatus}</strong>. All existing invoices, ledgers, and masters remain safely preserved.
+              </p>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                  Audit Note (Optional)
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={rowSuspendReason}
+                  onChange={(e) => setRowSuspendReason(e.target.value)}
+                  placeholder="e.g. AMC overdue / Client request..."
+                  className="w-full h-10 border border-[#CBD5E1] bg-white rounded-[6px] px-3 text-xs text-[#0F172A]"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRowSuspendTarget(null)}
+                className="h-9 px-4 rounded-[6px] bg-white border border-[#CBD5E1] text-[#334155] font-semibold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isUpdatingRowStatus}
+                className={`h-9 px-4 rounded-[6px] font-semibold text-xs text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                  rowSuspendTarget.targetStatus === 'ACTIVE'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {isUpdatingRowStatus && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm {rowSuspendTarget.targetStatus}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 6: ROW-LEVEL PERMANENT DELETE CONFIRMATION */}
+      {rowDeleteTarget && (
+        <div className="fixed inset-0 bg-slate-900/45 z-50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmRowDeleteStore}
+            className="bg-white w-full max-w-md border border-rose-300 rounded-[8px] shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-rose-200 bg-rose-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-rose-700" />
+                <h3 className="text-[14px] font-bold text-rose-950">Permanently Delete Company</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRowDeleteTarget(null)}
+                className="text-rose-700 hover:text-rose-950 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <p className="text-[12px] text-rose-950 leading-relaxed">
+                This will permanently purge <strong>{rowDeleteTarget.name}</strong> and all its invoices, items, parties, and ledgers, while writing <code className="font-mono">STORE_PERMANENTLY_DELETED</code> to <code className="font-mono">audit_logs</code>.
+              </p>
+              <div>
+                <label className="block text-[11px] font-semibold text-[#334155] mb-1">
+                  Type exact store name &quot;{rowDeleteTarget.name}&quot; to confirm:
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={rowDeleteConfirmName}
+                  onChange={(e) => setRowDeleteConfirmName(e.target.value)}
+                  placeholder={rowDeleteTarget.name}
+                  className="w-full h-10 border border-rose-300 bg-white rounded-[6px] px-3 text-xs text-[#0F172A]"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRowDeleteTarget(null)}
+                className="h-9 px-4 rounded-[6px] bg-white border border-[#CBD5E1] text-[#334155] font-semibold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  isDeletingRowStore ||
+                  rowDeleteConfirmName.trim().toLowerCase() !== rowDeleteTarget.name.trim().toLowerCase()
+                }
+                className="h-9 px-4 rounded-[6px] bg-rose-700 hover:bg-rose-800 disabled:bg-rose-300 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                {isDeletingRowStore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Delete Permanently</span>
               </button>
             </div>
           </form>

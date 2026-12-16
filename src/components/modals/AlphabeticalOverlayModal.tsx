@@ -246,11 +246,10 @@ const ParentProductTile = React.memo(function ParentProductTile({
         </div>
       </div>
 
-      {/* Middle row: Item Code + HSN + Prev Rate Pill */}
+      {/* Middle row: HSN / Category + Prev Rate Pill */}
       <div className="flex items-center justify-between gap-2 min-w-0 text-[11px] text-[#475569]">
         <span className="font-mono truncate">
-          {group.item_code || '—'}
-          {group.hsn_code ? ` • HSN ${group.hsn_code}` : ''}
+          {group.hsn_code ? `HSN ${group.hsn_code}` : (group.category_name || '—')}
         </span>
         {hasPrevRate && (
           <span className="shrink-0 bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold px-2 py-0.5 rounded-full font-mono tabular-nums">
@@ -312,11 +311,6 @@ const ParentProductListRow = React.memo(function ParentProductListRow({
           : 'bg-white hover:bg-[#F1F5F9] text-[#0F172A]'
       }`}
     >
-      {/* Item Code */}
-      <div className="w-28 shrink-0 font-mono text-xs font-semibold text-[#475569] truncate tabular-nums">
-        {group.item_code || '—'}
-      </div>
-
       {/* Main Product Name + Variant Count Pill + Prev Rate Indicator */}
       <div className="flex-1 min-w-0 flex items-center gap-2 flex-wrap sm:flex-nowrap">
         <span className="font-semibold text-[14px] text-[#0F172A] truncate">
@@ -431,11 +425,6 @@ const VariantPickerRow = React.memo(function VariantPickerRow({
           : 'bg-white hover:bg-[#F1F5F9] text-[#0F172A]'
       }`}
     >
-      {/* Var Code */}
-      <div className="w-32 shrink-0 font-mono text-xs font-semibold text-[#475569] truncate tabular-nums">
-        {variant.variant_code || variant.sku || variant.item_code || '—'}
-      </div>
-
       {/* Type */}
       <div className="w-40 shrink-0 text-[13px] font-medium text-[#0F172A] truncate">
         {typeLabel}
@@ -536,7 +525,7 @@ const VariantPickerMobileCard = React.memo(function VariantPickerMobileCard({
             <span className="text-[#2563EB]">{sizeLabel}</span>
           </div>
           <div className="text-[11px] font-mono text-[#475569] truncate">
-            {variant.variant_code || variant.sku || variant.item_code || '—'} &bull; {variant.uom_code || 'PCS'}
+            {variant.uom_code || 'PCS'}{variant.hsn_code ? ` • HSN ${variant.hsn_code}` : ''}
           </div>
         </div>
 
@@ -1620,7 +1609,7 @@ export default function AlphabeticalOverlayModal({
               </div>
               <p className="text-[11px] text-slate-400">
                 {isStep2Variants
-                  ? `Parent ${activeParentGroup.item_code || 'Product'}${activeParentGroup.hsn_code ? ` • HSN ${activeParentGroup.hsn_code}` : ''} • Enter to add item, Esc to go back`
+                  ? `Select Type & Size${activeParentGroup.hsn_code ? ` • HSN ${activeParentGroup.hsn_code}` : ''} • Enter to add item, Esc to go back`
                   : '100% Keyboard & Touch Browser • 2-Step Parent → Type/Size Selection'}
               </p>
             </div>
@@ -1730,11 +1719,6 @@ export default function AlphabeticalOverlayModal({
                       <span className="font-bold text-[15px] text-[#0F172A] truncate">
                         {activeParentGroup.product_name}
                       </span>
-                      {activeParentGroup.item_code && (
-                        <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-[#E2E8F0] text-[#475569]">
-                          {activeParentGroup.item_code}
-                        </span>
-                      )}
                       {activeParentGroup.hsn_code && (
                         <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-[#E2E8F0] text-[#475569]">
                           HSN {activeParentGroup.hsn_code}
@@ -1845,7 +1829,6 @@ export default function AlphabeticalOverlayModal({
               {/* Desktop Column Header */}
               {displayedVariants.length > 0 && (
                 <div className="hidden md:flex bg-[#F8FAFC] border-b border-[#E2E8F0] px-4 py-2 items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-[#475569] shrink-0">
-                  <div className="w-32 shrink-0">Var Code</div>
                   <div className="w-40 shrink-0">Type</div>
                   <div className="flex-1 min-w-0">Size</div>
                   <div className="w-16 shrink-0 text-center">Unit</div>
@@ -2073,7 +2056,6 @@ export default function AlphabeticalOverlayModal({
             <div className="flex-1 overflow-hidden relative flex flex-col bg-[#F8FAFC]">
               {isItemListView && displayedList.length > 0 && (
                 <div className="bg-[#F8FAFC] border-b border-[#E2E8F0] px-4 py-2 pr-9 md:pr-4 flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-[#475569] shrink-0">
-                  <div className="w-28 shrink-0">Item Code</div>
                   <div className="flex-1 min-w-0">Main Product Name &amp; Variant Summary</div>
                   <div className="hidden lg:block w-32 shrink-0">Category</div>
                   <div className="hidden sm:block w-24 shrink-0">HSN / SAC</div>

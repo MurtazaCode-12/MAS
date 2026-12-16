@@ -358,6 +358,8 @@ export interface CachedParty {
   recovery_remark?: string;
   pricing_tier?: 'SUPER_STOCKIST' | 'WHOLESALER' | 'SEMI_WHOLESALER' | 'RETAILER' | 'SPECIAL';
   default_salesman_id?: string;
+  salesperson_id?: string;
+  salesperson_name?: string;
   contacts_json?: PartyContactsJson;
   bank_details?: PartyBankDetails;
   logistics_details?: PartyLogisticsDetails;
@@ -1062,6 +1064,9 @@ export function sanitizePartyPayload(
     booking_station:
       party?.booking_station || party?.logistics_details?.booking_station || null,
     transport_name: resolvedTransportName,
+    salesperson_id: isValidUUID(party?.salesperson_id) ? party.salesperson_id : (isValidUUID(party?.default_salesman_id) ? party.default_salesman_id : null),
+    salesperson_name: String(party?.salesperson_name || '').trim() || null,
+    default_salesman_id: isValidUUID(party?.default_salesman_id) ? party.default_salesman_id : (isValidUUID(party?.salesperson_id) ? party.salesperson_id : null),
     opening_balance_paise: signedOpeningPaise,
     opening_balance_type: party?.opening_balance_type || 'DR',
     credit_limit_paise: creditLimitPaise,
@@ -2411,6 +2416,8 @@ export async function syncMasterDataFromSupabase(
           blacklist_reason: row.blacklist_reason || undefined,
           pricing_tier: row.pricing_tier || 'RETAILER',
           default_salesman_id: row.default_salesman_id || undefined,
+          salesperson_id: row.salesperson_id || row.default_salesman_id || undefined,
+          salesperson_name: row.salesperson_name || undefined,
           contacts_json: row.contacts_json || undefined,
           bank_details: row.bank_details || undefined,
           logistics_details: row.logistics_details || undefined,

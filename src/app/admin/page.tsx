@@ -24,6 +24,7 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { CheckCircle2 } from 'lucide-react';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { useAuth } from '@/context/AuthContext';
+import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import CompanyBackupManager from '@/components/admin/CompanyBackupManager';
 import SecurityPinManager from '@/components/admin/SecurityPinManager';
 import McaAuditTrailViewer from '@/components/admin/McaAuditTrailViewer';
@@ -43,8 +44,8 @@ function AdminPageContent() {
     isReadOnlySupportMode,
   } = useTenantConfig();
   const { activeStaff, isCompanyAdmin: staffIsCompanyAdmin } = useStaffRole();
-  const { isSuperAdmin } = useAuth();
-  const isOwner = activeStaff?.role === 'OWNER' || isSuperAdmin;
+  const { user, isSuperAdmin } = useAuth();
+  const isOwner = activeStaff?.role === 'OWNER' || (isSuperAdmin && isStrictPlatformSuperAdmin(user));
   const isCompanyAdmin =
     isOwner ||
     staffIsCompanyAdmin ||
