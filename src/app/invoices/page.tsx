@@ -63,9 +63,12 @@ import ScanBillModal from '@/components/ScanBillModal';
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 import {
   isValidUUID,
+  isNetworkOfflineError,
   getAllOfflineInvoices,
   getCachedParties,
   getCachedProducts,
+  cacheServerInvoicesForOffline,
+  getCachedServerInvoicesForOffline,
   retrySyncOfflineInvoice,
   discardOfflineInvoice,
   repairAndRetryAllOfflineInvoices,
@@ -439,8 +442,10 @@ function InvoicesPageContent() {
         console.warn('Could not read cached parties:', cpErr);
       }
 
-      // 1. Fetch from Supabase if configured
-      if (isSupabaseConfigured() && supabase) {
+      // 1. Fetch from Supabase if online & configured; otherwise load from IndexedDB cached_invoices
+      const isOnlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+      let loadedCloudSuccessfully = false;
+      if (isOnlineNow && isSupabaseConfigured() && supabase) {
         try {
           let query = supabase
             .from('invoices')
@@ -468,23 +473,35 @@ function InvoicesPageContent() {
 
           const { data, error } = invRes;
           if (error) {
-            console.warn('Primary query failed, trying resilient fallback without embedded party:', error);
-            let fallbackQuery = supabase
-              .from('invoices')
-              .select('*, invoice_items(*), bill_payments(*)')
-              .order('invoice_date', { ascending: false })
-              .order('created_at', { ascending: false });
-            if (activeStore?.id) fallbackQuery = fallbackQuery.eq('store_id', activeStore.id);
-            if (fromDate) fallbackQuery = fallbackQuery.gte('invoice_date', fromDate);
-            if (toDate) fallbackQuery = fallbackQuery.lte('invoice_date', toDate);
-            const fbRes = await fallbackQuery;
-            if (fbRes.error) {
-              console.warn('Fallback query notice:', fbRes.error);
-            } else {
-              cloudInvoices = (fbRes.data || []).map((row: any) => mapRowToMasterInvoice(row, partyMap));
+            if (!isNetworkOfflineError(error)) {
+              console.warn('Primary query failed, trying resilient fallback without embedded party:', error);
+              let fallbackQuery = supabase
+                .from('invoices')
+                .select('*, invoice_items(*), bill_payments(*)')
+                .order('invoice_date', { ascending: false })
+                .order('created_at', { ascending: false });
+              if (activeStore?.id) fallbackQuery = fallbackQuery.eq('store_id', activeStore.id);
+              if (fromDate) fallbackQuery = fallbackQuery.gte('invoice_date', fromDate);
+              if (toDate) fallbackQuery = fallbackQuery.lte('invoice_date', toDate);
+              const fbRes = await fallbackQuery;
+              if (fbRes.error) {
+                console.warn('Fallback query notice:', fbRes.error);
+              } else {
+                loadedCloudSuccessfully = true;
+                const fbRows = fbRes.data || [];
+                cloudInvoices = fbRows.map((row: any) => mapRowToMasterInvoice(row, partyMap));
+                if (activeStore?.id && fbRows.length > 0) {
+                  void cacheServerInvoicesForOffline(activeStore.id, fbRows);
+                }
+              }
             }
           } else {
-            cloudInvoices = (data || []).map((row: any) => mapRowToMasterInvoice(row, partyMap));
+            loadedCloudSuccessfully = true;
+            const rows = data || [];
+            cloudInvoices = rows.map((row: any) => mapRowToMasterInvoice(row, partyMap));
+            if (activeStore?.id && rows.length > 0) {
+              void cacheServerInvoicesForOffline(activeStore.id, rows);
+            }
           }
 
           // Map open historical party_opening_bills for Today's Follow-Up Queue
@@ -553,6 +570,21 @@ function InvoicesPageContent() {
         } catch (dbErr: any) {
           console.warn('Supabase fetch notice:', dbErr);
           // Non-blocking warning so offline records still display cleanly
+        }
+      }
+
+      if (!loadedCloudSuccessfully && activeStore?.id) {
+        try {
+          const cachedRows = await getCachedServerInvoicesForOffline(activeStore.id);
+          const filteredCached = cachedRows.filter((r: any) => {
+            const invDate = String(r?.invoice_date || '').slice(0, 10);
+            if (fromDate && invDate && invDate < fromDate) return false;
+            if (toDate && invDate && invDate > toDate) return false;
+            return true;
+          });
+          cloudInvoices = filteredCached.map((row: any) => mapRowToMasterInvoice(row, partyMap));
+        } catch (cacheErr) {
+          console.warn('Could not read cached server invoices offline:', cacheErr);
         }
       }
 

@@ -6,6 +6,14 @@ import { useRouter, usePathname } from 'next/navigation';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { toSupabaseStaffPassword, type ProfileAuthMode } from '@/lib/staff-auth';
 import { STRICT_SUPER_ADMIN_EMAIL, isStrictPlatformSuperAdmin } from '@/lib/super-admin';
+import {
+  clearOfflineSessionSnapshot,
+  getOfflineSessionSnapshot,
+  isNetworkOfflineError,
+  isOfflineSnapshotValid,
+  saveOfflineSessionSnapshot,
+} from '@/lib/offline-store';
+import { formatUserError } from '@/lib/format-user-error';
 
 export interface UserProfile {
   id: string;
@@ -27,6 +35,8 @@ interface AuthContextValue {
   isLoading: boolean;
   isProfileLoading: boolean;
   isAuthInitialized: boolean;
+  isOfflineSession: boolean;
+  offlineReverifyNeeded: boolean;
   isSuperAdmin: boolean;
   isMfaVerified: boolean;
   mfaFactorId: string | null;
@@ -52,6 +62,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
   const [isProfileLoading, setIsProfileLoading] = useState(false);
   const [isAuthInitialized, setIsAuthInitialized] = useState(false);
+  const [isOfflineSession, setIsOfflineSession] = useState(false);
+  const [offlineReverifyNeeded, setOfflineReverifyNeeded] = useState(false);
   const [isMfaVerified, setIsMfaVerified] = useState(false);
   const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
 
@@ -91,62 +103,102 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         let staffData: any = null;
         let userStoreRows: any[] = [];
         let storeOwnerData: any = null;
+        let encounteredOfflineErr = typeof navigator !== 'undefined' && !navigator.onLine;
 
-        try {
-          const { data, error } = await supabase
-            .from('profiles')
-            .select('id, email, full_name, phone, username, auth_mode, is_super_admin, onboarding_completed')
-            .eq('id', currentUser.id)
-            .maybeSingle();
-          if (error) {
-            const fb = await supabase
+        if (!encounteredOfflineErr) {
+          try {
+            const { data, error } = await supabase
               .from('profiles')
-              .select('id, email, full_name, phone, is_super_admin')
+              .select('id, email, full_name, phone, username, auth_mode, is_super_admin, onboarding_completed')
               .eq('id', currentUser.id)
               .maybeSingle();
-            profileRow = fb.data ?? null;
-          } else {
-            profileRow = data;
+            if (error) {
+              if (isNetworkOfflineError(error)) {
+                encounteredOfflineErr = true;
+              } else {
+                const fb = await supabase
+                  .from('profiles')
+                  .select('id, email, full_name, phone, is_super_admin')
+                  .eq('id', currentUser.id)
+                  .maybeSingle();
+                profileRow = fb.data ?? null;
+              }
+            } else {
+              profileRow = data;
+            }
+          } catch (e: any) {
+            if (isNetworkOfflineError(e)) encounteredOfflineErr = true;
+            console.warn('[MAS Auth] Notice: profiles lookup failed:', e.message);
           }
-        } catch (e: any) {
-          console.warn('[MAS Auth] Notice: profiles lookup failed:', e.message);
+
+          if (!encounteredOfflineErr) {
+            try {
+              const { data, error } = await supabase
+                .from('staff_members')
+                .select('*')
+                .eq('email', currentUser.email)
+                .limit(5);
+              if (error && isNetworkOfflineError(error)) encounteredOfflineErr = true;
+              else if (error) console.warn('[MAS Auth] Notice: staff_members lookup warning:', error.message);
+              staffData = Array.isArray(data) && data.length > 0 ? data[0] : null;
+            } catch (e: any) {
+              if (isNetworkOfflineError(e)) encounteredOfflineErr = true;
+              console.warn('[MAS Auth] Notice: staff_members lookup failed:', e.message);
+            }
+
+            try {
+              const { data, error } = await supabase
+                .from('user_stores')
+                .select('*')
+                .eq('user_id', currentUser.id)
+                .eq('is_active', true)
+                .limit(20);
+              if (error && isNetworkOfflineError(error)) encounteredOfflineErr = true;
+              else if (error) console.warn('[MAS Auth] Notice: user_stores lookup warning:', error.message);
+              userStoreRows = Array.isArray(data) ? data : [];
+            } catch (e: any) {
+              if (isNetworkOfflineError(e)) encounteredOfflineErr = true;
+              console.warn('[MAS Auth] Notice: user_stores lookup failed:', e.message);
+            }
+
+            try {
+              const { data, error } = await supabase
+                .from('stores')
+                .select('id, name, license_status, onboarding_completed')
+                .eq('owner_email', currentUser.email)
+                .limit(5);
+              if (error && isNetworkOfflineError(error)) encounteredOfflineErr = true;
+              else if (error) console.warn('[MAS Auth] Notice: stores lookup warning:', error.message);
+              storeOwnerData = Array.isArray(data) && data.length > 0 ? data[0] : null;
+            } catch (e: any) {
+              if (isNetworkOfflineError(e)) encounteredOfflineErr = true;
+              console.warn('[MAS Auth] Notice: stores lookup failed:', e.message);
+            }
+          }
         }
 
-        try {
-          const { data, error } = await supabase
-            .from('staff_members')
-            .select('*')
-            .eq('email', currentUser.email)
-            .limit(5);
-          if (error) console.warn('[MAS Auth] Notice: staff_members lookup warning:', error.message);
-          staffData = Array.isArray(data) && data.length > 0 ? data[0] : null;
-        } catch (e: any) {
-          console.warn('[MAS Auth] Notice: staff_members lookup failed:', e.message);
-        }
-
-        try {
-          const { data, error } = await supabase
-            .from('user_stores')
-            .select('*')
-            .eq('user_id', currentUser.id)
-            .eq('is_active', true)
-            .limit(20);
-          if (error) console.warn('[MAS Auth] Notice: user_stores lookup warning:', error.message);
-          userStoreRows = Array.isArray(data) ? data : [];
-        } catch (e: any) {
-          console.warn('[MAS Auth] Notice: user_stores lookup failed:', e.message);
-        }
-
-        try {
-          const { data, error } = await supabase
-            .from('stores')
-            .select('id, name, license_status, onboarding_completed')
-            .eq('owner_email', currentUser.email)
-            .limit(5);
-          if (error) console.warn('[MAS Auth] Notice: stores lookup warning:', error.message);
-          storeOwnerData = Array.isArray(data) && data.length > 0 ? data[0] : null;
-        } catch (e: any) {
-          console.warn('[MAS Auth] Notice: stores lookup failed:', e.message);
+        if (encounteredOfflineErr) {
+          const snap = await getOfflineSessionSnapshot();
+          if (snap && isOfflineSnapshotValid(snap) && snap.user_id === currentUser.id) {
+            const offlineProfile: UserProfile = {
+              id: snap.user_id,
+              email: snap.email || currentUser.email || '',
+              full_name: snap.full_name || currentUser.user_metadata?.full_name || 'Authorized User',
+              phone: snap.phone || currentUser.user_metadata?.phone || '',
+              username: snap.username,
+              auth_mode: snap.auth_mode || 'STANDARD',
+              role: snap.role || 'OWNER',
+              store_id: snap.active_store_id,
+              is_super_admin: Boolean(snap.app_metadata?.is_super_admin && isStrictPlatformSuperAdmin(currentUser)),
+              has_completed_onboarding: snap.onboarding_completed,
+            };
+            setProfile(offlineProfile);
+            setIsOfflineSession(true);
+            hasLoadedProfileForUserIdRef.current = currentUser.id;
+            setMfaFactorId(null);
+            setIsMfaVerified(true);
+            return offlineProfile;
+          }
         }
 
         // Strict Super-Admin evaluation (JWT app_metadata.is_super_admin + murtaza@mcodes.tech ONLY)
@@ -195,16 +247,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           has_completed_onboarding: completedOnboarding,
         };
         setProfile(nextProfile);
+        setIsOfflineSession(false);
         hasLoadedProfileForUserIdRef.current = currentUser.id;
 
         // Check MFA enrollment & assurance status cleanly
+        let mfaPassed = true;
         try {
           const { data: factors } = await supabase.auth.mfa.listFactors();
           const totpFactor = factors?.totp?.find((f) => f.status === 'verified');
           if (totpFactor) {
             setMfaFactorId(totpFactor.id);
             const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-            setIsMfaVerified(aal?.currentLevel === 'aal2');
+            mfaPassed = aal?.currentLevel === 'aal2';
+            setIsMfaVerified(mfaPassed);
           } else {
             setMfaFactorId(null);
             setIsMfaVerified(true); // No MFA factor enrolled yet
@@ -213,6 +268,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           console.warn('[MAS Auth] MFA check notice:', mfaErr.message);
           setMfaFactorId(null);
           setIsMfaVerified(true);
+        }
+
+        // Persist non-secret 14-day offline snapshot once verified (never stores passwords/tokens)
+        if (!encounteredOfflineErr && mfaPassed) {
+          await saveOfflineSessionSnapshot({
+            user_id: currentUser.id,
+            email: nextProfile.email,
+            full_name: nextProfile.full_name,
+            phone: nextProfile.phone,
+            username: nextProfile.username,
+            role: nextProfile.role,
+            auth_mode: nextProfile.auth_mode,
+            app_metadata: { is_super_admin: Boolean(currentUser.app_metadata?.is_super_admin) },
+            active_store_id: storeId,
+            onboarding_completed: completedOnboarding,
+            verified_at: new Date().toISOString(),
+          });
         }
         return nextProfile;
       } catch (err: any) {
@@ -263,11 +335,59 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (mounted) {
-          setSession(data?.session ?? null);
-          setUser(data?.session?.user ?? null);
           if (data?.session?.user) {
+            setSession(data.session);
+            setUser(data.session.user);
+            setIsOfflineSession(false);
+            setOfflineReverifyNeeded(false);
             lastActivityRef.current = Date.now();
             await fetchUserProfile(data.session.user);
+          } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            const snap = await getOfflineSessionSnapshot();
+            if (snap && isOfflineSnapshotValid(snap)) {
+              const syntheticUser = {
+                id: snap.user_id,
+                email: snap.email,
+                aud: 'authenticated',
+                role: 'authenticated',
+                created_at: snap.verified_at,
+                app_metadata: snap.app_metadata || {},
+                user_metadata: {
+                  full_name: snap.full_name,
+                  phone: snap.phone,
+                  username: snap.username,
+                  auth_mode: snap.auth_mode,
+                  onboarding_completed: snap.onboarding_completed,
+                },
+              } as unknown as User;
+              setUser(syntheticUser);
+              setSession(null);
+              setProfile({
+                id: snap.user_id,
+                email: snap.email,
+                full_name: snap.full_name,
+                phone: snap.phone,
+                username: snap.username,
+                auth_mode: snap.auth_mode || 'STANDARD',
+                role: snap.role || 'OWNER',
+                store_id: snap.active_store_id,
+                is_super_admin: Boolean(
+                  snap.app_metadata?.is_super_admin && isStrictPlatformSuperAdmin(syntheticUser)
+                ),
+                has_completed_onboarding: snap.onboarding_completed,
+              });
+              setIsOfflineSession(true);
+              setOfflineReverifyNeeded(false);
+              setMfaFactorId(null);
+              setIsMfaVerified(true);
+              hasLoadedProfileForUserIdRef.current = snap.user_id;
+            } else {
+              setSession(null);
+              setUser(null);
+            }
+          } else {
+            setSession(null);
+            setUser(null);
           }
         }
       } catch (err: any) {
@@ -282,21 +402,61 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     initAuth();
 
+    const handleOnlineReverify = async () => {
+      if (!mounted || !isSupabaseConfigured() || !supabase) return;
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (data?.session?.user) {
+          setSession(data.session);
+          setUser(data.session.user);
+          setIsOfflineSession(false);
+          setOfflineReverifyNeeded(false);
+          await fetchUserProfile(data.session.user, { silent: true });
+        } else {
+          const snap = await getOfflineSessionSnapshot();
+          if (snap && isOfflineSnapshotValid(snap)) {
+            setOfflineReverifyNeeded(true);
+          }
+        }
+      } catch {
+        // Ignore transient reconnect check errors
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnlineReverify);
+    }
+
     // Listen to Supabase auth state transitions
     const { data: authListener } = supabase.auth.onAuthStateChange(async (event, newSession) => {
       if (!mounted) return;
 
       if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
         lastActivityRef.current = Date.now();
+        setIsOfflineSession(false);
+        setOfflineReverifyNeeded(false);
       }
 
-      setSession(newSession);
-      setUser(newSession?.user ?? null);
+      if (event === 'SIGNED_OUT') {
+        setSession(null);
+        setUser(null);
+        hasLoadedProfileForUserIdRef.current = null;
+        setProfile(null);
+        setIsOfflineSession(false);
+        setOfflineReverifyNeeded(false);
+        setIsMfaVerified(false);
+        setIsAuthInitialized(true);
+        setIsLoading(false);
+        return;
+      }
 
       if (newSession?.user) {
+        setSession(newSession);
+        setUser(newSession.user);
         const silent = event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED';
         await fetchUserProfile(newSession.user, { silent });
-      } else {
+      } else if (typeof navigator === 'undefined' || navigator.onLine) {
+        setSession(null);
+        setUser(null);
         hasLoadedProfileForUserIdRef.current = null;
         setProfile(null);
         setIsMfaVerified(false);
@@ -308,6 +468,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       mounted = false;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnlineReverify);
+      }
       authListener?.subscription?.unsubscribe();
     };
   }, [fetchUserProfile]);
@@ -321,6 +484,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err: any) {
       console.warn('[MAS Auth] Sign out warning:', err.message);
     } finally {
+      await clearOfflineSessionSnapshot();
       if (typeof window !== 'undefined') {
         window.sessionStorage.clear();
         window.localStorage.removeItem('mas_active_store_id');
@@ -329,6 +493,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
       setSession(null);
       setProfile(null);
+      setIsOfflineSession(false);
+      setOfflineReverifyNeeded(false);
       setIsMfaVerified(false);
       router.push('/login');
     }
@@ -455,7 +621,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       return { success: true };
     } catch (err: any) {
-      return { success: false, error: err.message || 'Authentication error occurred.' };
+      if (isNetworkOfflineError(err) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        return {
+          success: false,
+          error: 'Offline: connect to the internet for initial sign-in.',
+        };
+      }
+      return { success: false, error: formatUserError(err).message || err.message || 'Authentication error occurred.' };
     }
   };
 
@@ -484,6 +656,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       lastActivityRef.current = Date.now();
       setIsMfaVerified(true);
+      if (user) {
+        await fetchUserProfile(user, { silent: true });
+      }
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message || 'MFA verification failed' };
@@ -539,6 +714,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         isProfileLoading,
         isAuthInitialized,
+        isOfflineSession,
+        offlineReverifyNeeded,
         isSuperAdmin,
         isMfaVerified,
         mfaFactorId,

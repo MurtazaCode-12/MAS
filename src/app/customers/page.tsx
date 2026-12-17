@@ -415,8 +415,8 @@ function CustomersPageContent() {
               .select('id, invoice_number, invoice_date, due_date, invoice_type, total_paise, grand_total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise, payment_status, is_converted, status')
               .eq('store_id', activeStoreId)
               .eq('party_id', selectedParty.id)
-              .is('deleted_at', null)
               .neq('status', 'VOIDED')
+              .neq('status', 'CANCELLED')
               .or('is_converted.is.null,is_converted.eq.false')
               .in('payment_status', ['UNPAID', 'PARTIAL'])
               .order('invoice_date', { ascending: true }),

@@ -2539,7 +2539,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
 
     // Structural checks on Billing guard & Header Sync Pill
     const offlineSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'lib', 'offline-store.ts'), 'utf8');
-    assert.equal(offlineSrc.includes('const DB_VERSION = 2;'), true);
+    assert.equal(offlineSrc.includes('const DB_VERSION = 3;'), true);
     assert.equal(offlineSrc.includes("pending_sync_queue"), true);
     assert.equal(offlineSrc.includes('.abortSignal('), true);
 
@@ -3968,6 +3968,13 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     assert.equal(htmlPaid.includes('No: 12'), true);
     assert.equal(htmlPaid.includes('Date: 2026-12-16'), true);
     assert.equal(htmlPaid.includes('Time: 04:35 PM'), true);
+    assert.equal(htmlPaid.includes('Apex Hardware'), true);
+    assert.equal(htmlPaid.includes('Shop 4, Pune'), false, 'A5 Memo biller header must NOT print store address');
+    assert.equal(htmlPaid.includes('9000011111'), false, 'A5 Memo biller header must NOT print store phone');
+    assert.equal(htmlPaid.includes('-webkit-print-color-adjust: exact !important'), true);
+    assert.equal(htmlPaid.includes('background: #f5f5f5 !important'), true);
+    assert.equal(htmlPaid.includes('background: #eaeaea !important'), true);
+    assert.equal(htmlPaid.includes('background: #efefef !important'), true);
     assert.equal(htmlPaid.includes('Shree Traders'), true);
     assert.equal(htmlPaid.includes('Area:</span> Raviwar Peth, Pune'), true);
     assert.equal(htmlPaid.includes('9820011223 / 9820099887'), true);
@@ -4101,7 +4108,7 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
       tabIndex: 0,
       getAttribute: (n) => (n === 'data-enter-skip' ? 'true' : null),
     };
-    const ctrlB = { tagName: 'SELECT', disabled: false, hidden: false, tabIndex: 0 };
+    const ctrlB = { tagName: 'INPUT', type: 'text', disabled: false, readOnly: false, hidden: false, tabIndex: 0 };
     const ctrlC = { tagName: 'TEXTAREA', disabled: false, readOnly: false, hidden: false, tabIndex: 0 };
 
     assert.equal(nav.isEligibleEnterControl(ctrlA), true);
@@ -4118,11 +4125,12 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
 
     for (const rel of [
       'src/components/customers/PartyRegistrationForm.tsx',
+      'src/components/customers/PartyMasterEditor.tsx',
       'src/components/products/ItemEditorWorkspace.tsx',
       'src/components/billing/BillingScreen.tsx',
     ]) {
       const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
-      assert.equal(src.includes('handleFormEnterKey'), true, `${rel} must wire handleFormEnterKey`);
+      assert.equal(src.includes('handleFormEnterNavigation'), true, `${rel} must wire handleFormEnterNavigation`);
     }
   });
 
@@ -4270,5 +4278,549 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     assert.equal(mig1025.includes('is_platform_super_admin'), true);
     assert.equal(mig1025.includes("murtaza@mcodes.tech"), true);
     assert.equal(mig1025.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
+
+  test('55. 3-Copy Rolling Local Backups Scoped Per Store & Weekly Super-Admin Overdue Logic', () => {
+    const backupMod = loadTsModule('src/lib/local-backup.ts');
+
+    const storeA = '11111111-1111-4111-8111-111111111111';
+    const storeB = '22222222-2222-4222-8222-222222222222';
+
+    const recsA = [
+      { backup_id: 'a-1', created_at: '2026-12-10T10:00:00Z' },
+      { backup_id: 'a-2', created_at: '2026-12-11T10:00:00Z' },
+      { backup_id: 'a-3', created_at: '2026-12-12T10:00:00Z' },
+      { backup_id: 'a-4', created_at: '2026-12-13T10:00:00Z' },
+    ];
+    const rotated = backupMod.pruneRollingBackups(recsA, 3);
+    assert.deepEqual(
+      rotated.keep.map((r) => r.backup_id),
+      ['a-4', 'a-3', 'a-2']
+    );
+    assert.deepEqual(
+      rotated.drop.map((r) => r.backup_id),
+      ['a-1']
+    );
+
+    const mixedFilenames = [
+      backupMod.buildBackupFilename(storeA, '2026-12-10'),
+      backupMod.buildBackupFilename(storeA, '2026-12-11'),
+      backupMod.buildBackupFilename(storeA, '2026-12-12'),
+      backupMod.buildBackupFilename(storeA, '2026-12-13'),
+      backupMod.buildBackupFilename(storeB, '2026-12-08'),
+      backupMod.buildBackupFilename(storeB, '2026-12-09'),
+    ];
+    const prunedFilesA = backupMod.pruneBackupFilenamesForStore(mixedFilenames, storeA, 3);
+    assert.equal(prunedFilesA.keep.length, 3);
+    assert.equal(prunedFilesA.drop.length, 1);
+    assert.equal(prunedFilesA.drop[0], backupMod.buildBackupFilename(storeA, '2026-12-10'));
+    assert.equal(
+      prunedFilesA.drop.some((f) => f.includes(backupMod.getStoreShortId(storeB))),
+      false,
+      'Pruning Store A must NEVER drop Store B backup files'
+    );
+
+    assert.throws(
+      () =>
+        backupMod.parseAndValidateLocalBackup(
+          JSON.stringify({ schema_version: 1, store_id: storeA, store_name: 'Store A', data: {} }),
+          storeB
+        ),
+      /Store mismatch/i
+    );
+
+    const nowMs = Date.parse('2026-12-16T12:00:00Z');
+    assert.equal(backupMod.isWeeklyBackupOverdue(null, nowMs), true);
+    assert.equal(backupMod.isWeeklyBackupOverdue('2026-12-12T12:00:00Z', nowMs), false);
+    assert.equal(backupMod.isWeeklyBackupOverdue('2026-12-01T12:00:00Z', nowMs), true);
+  });
+
+  test('56. Pending Sync Queue Orders Party -> Opening Bill -> Product -> Variant -> Invoice Chronologically', () => {
+    const offlineMod = loadTsModule('src/lib/offline-store.ts');
+
+    assert.equal(offlineMod.SYNC_DEPENDENCY_ORDER.party < offlineMod.SYNC_DEPENDENCY_ORDER.party_opening_bill, true);
+    assert.equal(offlineMod.SYNC_DEPENDENCY_ORDER.party_opening_bill < offlineMod.SYNC_DEPENDENCY_ORDER.product, true);
+    assert.equal(offlineMod.SYNC_DEPENDENCY_ORDER.product < offlineMod.SYNC_DEPENDENCY_ORDER.product_variant, true);
+    assert.equal(offlineMod.SYNC_DEPENDENCY_ORDER.product_size, offlineMod.SYNC_DEPENDENCY_ORDER.product_variant);
+    assert.equal(offlineMod.SYNC_DEPENDENCY_ORDER.product_variant < offlineMod.SYNC_DEPENDENCY_ORDER.invoice, true);
+
+    const shuffled = [
+      { queue_id: 'inv-2', store_id: 's1', entity_type: 'invoice', entity_id: 'i2', created_at: '2026-12-16T10:02:00Z' },
+      { queue_id: 'var-1', store_id: 's1', entity_type: 'product_variant', entity_id: 'v1', created_at: '2026-12-16T10:01:00Z' },
+      { queue_id: 'inv-1', store_id: 's1', entity_type: 'invoice', entity_id: 'i1', created_at: '2026-12-16T10:01:30Z' },
+      { queue_id: 'prod-1', store_id: 's1', entity_type: 'product', entity_id: 'pr1', created_at: '2026-12-16T10:00:30Z' },
+      { queue_id: 'bill-1', store_id: 's1', entity_type: 'party_opening_bill', entity_id: 'ob1', created_at: '2026-12-16T10:00:20Z' },
+      { queue_id: 'party-1', store_id: 's1', entity_type: 'party', entity_id: 'pa1', created_at: '2026-12-16T10:00:10Z' },
+      { queue_id: 'size-1', store_id: 's1', entity_type: 'product_size', entity_id: 'sz1', created_at: '2026-12-16T10:01:05Z' },
+    ];
+
+    const sorted = offlineMod.sortQueueItemsByDependency(shuffled);
+    assert.deepEqual(
+      sorted.map((x) => x.queue_id),
+      ['party-1', 'bill-1', 'prod-1', 'var-1', 'size-1', 'inv-1', 'inv-2']
+    );
+
+    const cleaned = offlineMod.sanitizeSupabaseUpsertPayload({
+      id: 'inv-uuid',
+      queue_id: 'invoice:inv-uuid',
+      local_invoice: { local_id: 'OFFLINE-INV-001' },
+      status: 'pending',
+      store_id: 's1',
+    });
+    assert.equal('queue_id' in cleaned, false);
+    assert.equal('local_invoice' in cleaned, false);
+    assert.equal(cleaned.store_id, 's1');
+  });
+
+  test('57. PWA Service Worker Bypasses Supabase & Non-GET Requests and Guard Blocks Tauri / Localhost', () => {
+    const sw = require(path.resolve(process.cwd(), 'public/sw.js'));
+    const pwa = loadTsModule('src/lib/pwa-register.ts');
+
+    const origin = 'https://mas.mcodes.tech';
+    assert.equal(sw.shouldBypassRequest('https://argrcyheufsotpchrldn.supabase.co/rest/v1/invoices', 'GET', origin), true);
+    assert.equal(sw.shouldBypassRequest('https://argrcyheufsotpchrldn.supabase.co/auth/v1/token', 'POST', origin), true);
+    assert.equal(sw.shouldBypassRequest('https://mas.mcodes.tech/invoices/', 'POST', origin), true);
+    assert.equal(sw.shouldBypassRequest('http://localhost:3000/_next/static/css/app/layout.css', 'GET', 'http://localhost:3000'), true);
+    assert.equal(sw.shouldBypassRequest('https://mas.mcodes.tech/_next/static/chunks/main.js', 'GET', origin), false);
+    assert.equal(sw.shouldBypassRequest('https://mas.mcodes.tech/ledgers/customer/', 'GET', origin), false);
+
+    assert.equal(pwa.shouldRegisterServiceWorker({ isTauri: true, protocol: 'https:', hostname: 'mas.mcodes.tech' }), false);
+    assert.equal(pwa.shouldRegisterServiceWorker({ isTauri: false, protocol: 'http:', hostname: 'localhost' }), false);
+    assert.equal(pwa.shouldRegisterServiceWorker({ isTauri: false, protocol: 'http:', hostname: 'mas.mcodes.tech' }), false);
+    assert.equal(pwa.shouldRegisterServiceWorker({ isTauri: false, protocol: 'https:', hostname: 'mas.mcodes.tech' }), true);
+  });
+
+  test('58. Offline Auth Snapshot 14-Day TTL & Cached License Locks Remain Enforced Offline', () => {
+    const offlineMod = loadTsModule('src/lib/offline-store.ts');
+    const rbac = loadTsModule('src/lib/rbac.ts');
+
+    const nowMs = Date.parse('2026-12-16T12:00:00Z');
+    assert.equal(
+      offlineMod.isOfflineSnapshotValid({ user_id: 'u-1', verified_at: '2026-12-10T12:00:00Z' }, nowMs),
+      true
+    );
+    assert.equal(
+      offlineMod.isOfflineSnapshotValid({ user_id: 'u-1', verified_at: '2026-12-01T11:59:59Z' }, nowMs),
+      false,
+      'Snapshots older than 14 days must require online re-authentication'
+    );
+    assert.equal(offlineMod.isOfflineSnapshotValid({ verified_at: '2026-12-10T12:00:00Z' }, nowMs), false);
+
+    const suspendedState = rbac.evaluateLifecycleState({ license_status: 'SUSPENDED' }, new Date(nowMs));
+    assert.equal(suspendedState.isLocked, true);
+    const revokedState = rbac.evaluateLifecycleState({ license_status: 'REVOKED' }, new Date(nowMs));
+    assert.equal(revokedState.isLocked, true);
+    const restrictedState = rbac.evaluateLifecycleState({ license_status: 'RESTRICTED' }, new Date(nowMs));
+    assert.equal(restrictedState.isRestricted, true);
+
+    const mig1026 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1026_offline_idempotency_and_sync_hardening.sql'),
+      'utf8'
+    );
+    assert.equal(mig1026.includes('idx_invoices_store_idempotency'), true);
+    assert.equal(mig1026.includes('p_idempotency_key uuid DEFAULT NULL'), true);
+    assert.equal(mig1026.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
+
+  test('59. Ledger Schema Filters, Billing Esc/Enter->Discount Chain, Flat Transporter & Calm Master Enter', () => {
+    const ledgerFiles = [
+      'src/app/ledgers/customer/page.tsx',
+      'src/app/ledgers/area/page.tsx',
+      'src/app/ledgers/salesperson/page.tsx',
+      'src/app/customers/page.tsx',
+      'src/app/aging/page.tsx',
+      'src/app/credit-notes/page.tsx',
+      'src/components/modals/BillSettlementModal.tsx',
+      'src/lib/offline-store.ts',
+    ];
+    for (const rel of ledgerFiles) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      const invoiceQueries = [...src.matchAll(/\.from\(['"]invoices['"]\)[\s\S]{0,650}?\.(order|limit|maybeSingle|single)\(/g)];
+      for (const m of invoiceQueries) {
+        assert.equal(
+          m[0].includes("deleted_at") || m[0].includes("is_deleted"),
+          false,
+          `${rel} must never query nonexistent invoices.deleted_at or invoices.is_deleted`
+        );
+      }
+    }
+
+    for (const rel of [
+      'src/app/ledgers/customer/page.tsx',
+      'src/app/ledgers/area/page.tsx',
+      'src/app/ledgers/salesperson/page.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(src.includes("neq('status', 'VOIDED')"), true);
+      assert.equal(src.includes("neq('status', 'CANCELLED')"), true);
+      assert.equal(src.includes("or('is_converted.is.null,is_converted.eq.false')"), true);
+    }
+
+    const billingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'billing', 'BillingScreen.tsx'),
+      'utf8'
+    );
+    assert.equal(billingSrc.includes('showLogisticsDrawer'), false, 'Expandable Logistics drawer removed');
+    assert.equal(billingSrc.includes('Logistics & Transport (F3)'), false, 'Collapsible Transport drawer header removed');
+    assert.equal(billingSrc.includes('id="billing-transporter-name"'), true, 'Flat Transporter Name input present');
+    assert.equal(billingSrc.includes('focusPaidAmountOrNext'), true);
+
+    const nav = loadTsModule('src/lib/enter-navigation.ts');
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'INPUT', type: 'text', disabled: false, readOnly: false, hidden: false, tabIndex: 0 }),
+      true
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'INPUT', type: 'number', disabled: false, readOnly: false, hidden: false, tabIndex: 0 }),
+      true
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'TEXTAREA', disabled: false, readOnly: false, hidden: false, tabIndex: 0 }),
+      true
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'SELECT', disabled: false, hidden: false, tabIndex: 0 }),
+      false
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({
+        tagName: 'INPUT',
+        type: 'text',
+        disabled: false,
+        readOnly: false,
+        hidden: false,
+        tabIndex: 0,
+        getAttribute: (k) => (k === 'data-enter-field' ? 'true' : null),
+      }),
+      true
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'BUTTON', disabled: false, hidden: false, tabIndex: 0 }),
+      false
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({ tagName: 'INPUT', type: 'checkbox', disabled: false, readOnly: false, hidden: false, tabIndex: 0 }),
+      false
+    );
+    assert.equal(
+      nav.isEligibleEnterControl({
+        tagName: 'INPUT',
+        type: 'text',
+        disabled: false,
+        readOnly: false,
+        hidden: false,
+        tabIndex: 0,
+        getAttribute: (k) => (k === 'data-enter-skip' ? 'true' : null),
+      }),
+      false
+    );
+
+    for (const rel of [
+      'src/components/customers/PartyRegistrationForm.tsx',
+      'src/components/customers/PartyMasterEditor.tsx',
+      'src/components/products/ItemEditorWorkspace.tsx',
+      'src/components/billing/BillingScreen.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(src.includes('handleFormEnterNavigation'), true, `${rel} must use unified handleFormEnterNavigation`);
+      assert.equal(src.includes('data-enter-skip="true"'), true, `${rel} must mark helper buttons data-enter-skip="true"`);
+    }
+    assert.equal(fs.existsSync(path.resolve(process.cwd(), 'src/lib/enter-nav.ts')), false, 'No duplicate enter-nav.ts');
+  });
+
+  test('60. A5 Memo Biller Header Stripping, Highlighted Print Hierarchy & Unified Enter Focus Simulation', () => {
+    const pdfBlob = loadTsModule('src/lib/pdf-blob-generator.ts');
+    const memoNorm = pdfBlob.normalizeBillPrintData(
+      {
+        invoiceType: 'KACCHA_ESTIMATE',
+        invoiceNumber: '7',
+        invoiceDate: '2026-12-17',
+        totalPaise: 50000,
+        items: [],
+      },
+      {
+        name: 'Apex Hardware',
+        address_line1: 'Shop 4, Raviwar Peth',
+        city: 'Pune',
+        phone: '9822001100',
+        gstin: '27AABCU9603R1ZM',
+      }
+    );
+    assert.equal(memoNorm.storeMeta.name, 'Apex Hardware');
+    assert.equal(memoNorm.storeMeta.address, '');
+    assert.equal(memoNorm.storeMeta.phone, undefined);
+    assert.equal(memoNorm.storeMeta.gstin, undefined);
+
+    const taxNorm = pdfBlob.normalizeBillPrintData(
+      {
+        invoiceType: 'PAKKA_GST',
+        invoiceNumber: 'INV/26-27/001',
+        invoiceDate: '2026-12-17',
+        totalPaise: 118000,
+        items: [],
+      },
+      {
+        name: 'Apex Hardware',
+        address_line1: 'Shop 4, Raviwar Peth',
+        city: 'Pune',
+        phone: '9822001100',
+        gstin: '27AABCU9603R1ZM',
+      }
+    );
+    assert.equal(taxNorm.storeMeta.address.includes('Shop 4'), true);
+    assert.equal(taxNorm.storeMeta.phone, '9822001100');
+    assert.equal(taxNorm.storeMeta.gstin, '27AABCU9603R1ZM');
+
+    const nav = loadTsModule('src/lib/enter-navigation.ts');
+    const makeEl = (tagName, extra = {}) => {
+      let focused = 0;
+      let selected = 0;
+      const attrs = extra.attrs || {};
+      return {
+        tagName,
+        type: extra.type || 'text',
+        disabled: Boolean(extra.disabled),
+        readOnly: Boolean(extra.readOnly),
+        hidden: Boolean(extra.hidden),
+        tabIndex: extra.tabIndex ?? 0,
+        offsetParent: {},
+        getAttribute: (k) => (k in attrs ? attrs[k] : null),
+        closest: () => null,
+        focus: () => {
+          focused += 1;
+        },
+        select: () => {
+          selected += 1;
+        },
+        get focusedCount() {
+          return focused;
+        },
+        get selectedCount() {
+          return selected;
+        },
+      };
+    };
+
+    const nameInput = makeEl('INPUT');
+    const areaAutoInput = makeEl('INPUT', { attrs: { 'data-enter-field': 'true' } });
+    const addAreaBtn = makeEl('BUTTON', { tabIndex: -1, attrs: { 'data-enter-skip': 'true' } });
+    const addrTextarea = makeEl('TEXTAREA');
+    const pincodeInput = makeEl('INPUT');
+    const expandedTrigger = makeEl('INPUT', {
+      attrs: { 'data-enter-field': 'true', 'data-dropdown-open': 'true' },
+    });
+
+    const container = {
+      querySelector: () => null,
+      querySelectorAll: () => [nameInput, areaAutoInput, addAreaBtn, addrTextarea, pincodeInput, expandedTrigger],
+    };
+
+    // 1. Plain Enter on text input advances onto AutoCompleteInput (Area)
+    let prevented = 0;
+    const r1 = nav.handleFormEnterNavigation(
+      { key: 'Enter', target: nameInput, preventDefault: () => { prevented += 1; }, stopPropagation: () => {} },
+      container
+    );
+    assert.equal(r1, true);
+    assert.equal(prevented, 1);
+    assert.equal(areaAutoInput.focusedCount, 1);
+    assert.equal(addAreaBtn.focusedCount, 0);
+
+    // 2. Plain Enter on Area skips +Add Area button and lands on <textarea>
+    prevented = 0;
+    const r2 = nav.handleFormEnterNavigation(
+      { key: 'Enter', target: areaAutoInput, preventDefault: () => { prevented += 1; }, stopPropagation: () => {} },
+      container
+    );
+    assert.equal(r2, true);
+    assert.equal(prevented, 1);
+    assert.equal(addAreaBtn.focusedCount, 0);
+    assert.equal(addrTextarea.focusedCount, 1);
+
+    // 3. Shift+Enter inside <textarea> yields so browser inserts newline
+    prevented = 0;
+    const r3 = nav.handleFormEnterNavigation(
+      { key: 'Enter', shiftKey: true, target: addrTextarea, preventDefault: () => { prevented += 1; }, stopPropagation: () => {} },
+      container
+    );
+    assert.equal(r3, false);
+    assert.equal(prevented, 0);
+    assert.equal(pincodeInput.focusedCount, 0);
+
+    // 4. Plain Enter inside <textarea> advances smoothly to next field (pincodeInput)
+    prevented = 0;
+    const r4 = nav.handleFormEnterNavigation(
+      { key: 'Enter', shiftKey: false, target: addrTextarea, preventDefault: () => { prevented += 1; }, stopPropagation: () => {} },
+      container
+    );
+    assert.equal(r4, true);
+    assert.equal(prevented, 1);
+    assert.equal(pincodeInput.focusedCount, 1);
+    assert.equal(pincodeInput.selectedCount, 1);
+
+    // 5. Open AutoCompleteInput (data-dropdown-open="true") yields cleanly
+    prevented = 0;
+    const r5 = nav.handleFormEnterNavigation(
+      { key: 'Enter', target: expandedTrigger, preventDefault: () => { prevented += 1; }, stopPropagation: () => {} },
+      container
+    );
+    assert.equal(r5, false);
+    assert.equal(prevented, 0);
+  });
+
+  test('61. Tally AutoCompleteInput Ranking, 40-Row Cap, Enter Select+Advance, Esc Isolation & Strict Blur Revert', () => {
+    const ac = loadTsModule('src/lib/autocomplete-logic.ts');
+
+    // 1. 1,600-item catalog: prefix rank outranks substring, list capped strictly to maxVisible (40)
+    const largeCatalog = [];
+    for (let i = 0; i < 1598; i++) {
+      largeCatalog.push({
+        value: `p-${i}`,
+        label: `Anchor Bolt ${i} (Contains K Series)`,
+        keywords: `k series ${i}`,
+      });
+    }
+    largeCatalog.push({ value: 'area-ak', label: 'Akurdi Chowk' });
+    largeCatalog.push({ value: 'area-kon', label: 'Kondhwa' });
+
+    const rankedK = ac.filterAndRankAutoCompleteOptions(largeCatalog, 'K', 40);
+    assert.equal(rankedK.length, 40, 'Must cap rendered options to maxVisible (40) for 60fps performance');
+    assert.equal(rankedK[0].label, 'Kondhwa', 'Prefix match (Kondhwa) must rank first on query "K"');
+
+    // State lookup by 2-digit code or state name
+    const stateOpts = [
+      { value: '07', label: '07 — Delhi', keywords: '07 Delhi' },
+      { value: '27', label: '27 — Maharashtra', keywords: '27 Maharashtra' },
+    ];
+    assert.equal(ac.filterAndRankAutoCompleteOptions(stateOpts, '27', 40)[0].value, '27');
+    assert.equal(ac.filterAndRankAutoCompleteOptions(stateOpts, 'mah', 40)[0].value, '27');
+
+    // 2. Single-keystroke Enter commit + advance vs Billing empty-row double-Enter vs custom text
+    const commitDecision = ac.resolveAutoCompleteEnterAction({
+      inputText: 'K',
+      value: '',
+      options: largeCatalog,
+      visibleOptions: rankedK,
+      highlightedIndex: 0,
+      isOpen: true,
+      hasTypedSinceFocus: true,
+      userNavigatedList: false,
+      allowCustom: true,
+      hasOnEmptyEnter: false,
+    });
+    assert.equal(commitDecision.kind, 'COMMIT_AND_ADVANCE');
+    assert.equal(commitDecision.committedValue, 'area-kon');
+
+    const emptyBillingEnter = ac.resolveAutoCompleteEnterAction({
+      inputText: '',
+      value: '',
+      options: largeCatalog,
+      visibleOptions: largeCatalog.slice(0, 40),
+      highlightedIndex: 0,
+      isOpen: true,
+      hasTypedSinceFocus: false,
+      userNavigatedList: false,
+      allowCustom: false,
+      hasOnEmptyEnter: true,
+    });
+    assert.equal(emptyBillingEnter.kind, 'EMPTY_ENTER', 'Empty Billing Product row must trigger onEmptyEnter, never auto-pick index 0');
+
+    const customAreaDecision = ac.resolveAutoCompleteEnterAction({
+      inputText: 'Wagholi New Phase',
+      value: '',
+      options: largeCatalog,
+      visibleOptions: [],
+      highlightedIndex: 0,
+      isOpen: true,
+      hasTypedSinceFocus: true,
+      userNavigatedList: false,
+      allowCustom: true,
+      hasOnEmptyEnter: false,
+    });
+    assert.equal(customAreaDecision.kind, 'COMMIT_AND_ADVANCE');
+    assert.equal(customAreaDecision.committedValue, 'Wagholi New Phase');
+
+    const strictNoMatch = ac.resolveAutoCompleteEnterAction({
+      inputText: 'ZZZZ_INVALID',
+      value: '27',
+      options: stateOpts,
+      visibleOptions: [],
+      highlightedIndex: 0,
+      isOpen: true,
+      hasTypedSinceFocus: true,
+      userNavigatedList: false,
+      allowCustom: false,
+      hasOnEmptyEnter: false,
+    });
+    assert.equal(strictNoMatch.kind, 'NO_MATCH_KEEP_OPEN');
+
+    // 3. Strict vs allowCustom blur sync behavior
+    const strictBlurRevert = ac.resolveAutoCompleteBlur({
+      inputText: 'Mah',
+      value: '27',
+      options: stateOpts,
+      allowCustom: false,
+    });
+    assert.equal(strictBlurRevert.nextText, '27 — Maharashtra');
+    assert.equal(strictBlurRevert.shouldEmitChange, false);
+
+    const customBlurPreserve = ac.resolveAutoCompleteBlur({
+      inputText: 'Baner Bypass',
+      value: 'Kondhwa',
+      options: [{ value: 'Kondhwa', label: 'Kondhwa' }],
+      allowCustom: true,
+    });
+    assert.equal(customBlurPreserve.nextText, 'Baner Bypass');
+    assert.equal(customBlurPreserve.shouldEmitChange, true);
+    assert.equal(customBlurPreserve.emittedValue, 'Baner Bypass');
+
+    // 4. Component & module integration invariants
+    const acCompSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'AutoCompleteInput.tsx'),
+      'utf8'
+    );
+    assert.equal(acCompSrc.includes('createPortal('), true, 'Dropdown must render via Portal to escape overflow clipping');
+    assert.equal(acCompSrc.includes('onMouseDown={(e) => {'), true);
+    assert.equal(acCompSrc.includes('e.preventDefault();'), true);
+    assert.equal(acCompSrc.includes('e.stopPropagation();'), true);
+    assert.equal(acCompSrc.includes("if (e.key === 'Escape')"), true);
+    assert.equal(acCompSrc.includes('onSelectAndAdvance(committedVal, opt)'), true);
+
+    for (const rel of [
+      'src/components/customers/PartyRegistrationForm.tsx',
+      'src/components/customers/PartyMasterEditor.tsx',
+      'src/components/products/ItemEditorWorkspace.tsx',
+      'src/components/modals/QuickCreateProductModal.tsx',
+      'src/components/billing/BillingScreen.tsx',
+    ]) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(src.includes('<select'), false, `${rel} must replace native <select> with AutoCompleteInput`);
+      assert.equal(src.includes('AutoCompleteInput'), true, `${rel} must use AutoCompleteInput`);
+    }
+    const billingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'billing', 'BillingScreen.tsx'),
+      'utf8'
+    );
+    // Surgical Billing restore: previous Customer Selector & 2-Step Item Selector + Horizontal Summary & Action Bars
+    assert.equal(billingSrc.includes('<BillingCustomerSelector'), true, 'Billing must use restored Customer Selector overlay');
+    assert.equal(billingSrc.includes('<AlphabeticalOverlayModal'), true, 'Billing must use restored 2-step Item Selector overlay');
+    assert.equal(billingSrc.includes('data-final-billing-panel="true"'), true);
+    assert.equal(billingSrc.includes('handleSaveOnly'), true, 'Billing Horizontal Bar 2 must wire Save button');
+    assert.equal(billingSrc.includes('handleOpenPreview'), true, 'Billing Horizontal Bar 2 must wire Preview button');
+    assert.equal(billingSrc.includes('Additional Discount'), false, 'Billing Discount label must not include Additional');
+    assert.equal(billingSrc.includes('Round Off'), false, 'Billing must omit Round Off');
+    assert.equal(billingSrc.includes('cashTenderedPaise > 0 &&'), true, 'Balance Due must hide cleanly when unpaid');
+
+    const checkoutModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'modals', 'CheckoutBillModal.tsx'),
+      'utf8'
+    );
+    assert.equal(
+      checkoutModalSrc.includes("invoiceType === 'PAKKA_GST'"),
+      true,
+      'Final Preview must gate GST summary rows strictly to PAKKA_GST'
+    );
+    assert.equal(checkoutModalSrc.includes('Round Off'), false, 'Final Preview must omit Round Off');
+    assert.equal(checkoutModalSrc.includes('e.stopPropagation()'), true);
   });
 });

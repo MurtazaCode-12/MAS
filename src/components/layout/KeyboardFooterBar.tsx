@@ -4,9 +4,8 @@ import React from 'react';
 
 const SHORTCUTS = [
   { key: 'Enter', label: 'Select / Next' },
-  { key: 'Double-Enter', label: 'Totals' },
+  { key: 'Esc / 2x Enter', label: 'Discount -> Pay -> Save' },
   { key: 'F2', label: 'Billing / All Bills' },
-  { key: 'F3', label: 'Logistics' },
   { key: 'F4', label: 'Parties' },
   { key: 'F6', label: 'Discount' },
   { key: 'F8 / Shift+F8', label: 'Tax / Memo' },

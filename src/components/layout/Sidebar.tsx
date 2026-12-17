@@ -169,9 +169,10 @@ export default function Sidebar({ tabletOpen, onCloseTablet }: SidebarProps) {
       label: 'Settings',
       href: isCompanyAdmin ? '/admin' : '/settings/profile',
       icon: Settings,
-      matchPaths: ['/settings/printing', '/banking', '/admin', '/staff', '/settings/staff', '/settings/profile', '/recycle-bin', '/super-admin'],
+      matchPaths: ['/settings/printing', '/settings/backups', '/banking', '/admin', '/staff', '/settings/staff', '/settings/profile', '/recycle-bin', '/super-admin'],
       subItems: [
         { href: '/settings/printing', label: 'Printer & Receipt Setup' },
+        { href: '/settings/backups', label: 'Local Backups (3-Copy)' },
         { href: '/banking#tally-export', label: 'Tally XML & Bank Reconciliation', featureKey: 'tally_export', permissionKey: 'exports.run' },
         { href: '/admin', label: 'Company Admin', companyAdminOnly: true },
         { href: '/staff', label: 'Staff & PIN Access', companyAdminOnly: true },

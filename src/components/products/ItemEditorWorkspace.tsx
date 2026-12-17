@@ -13,7 +13,8 @@ import {
   ArrowLeft,
   Save,
 } from 'lucide-react';
-import { handleFormEnterKey } from '@/lib/enter-navigation';
+import { handleFormEnterNavigation } from '@/lib/enter-navigation';
+import AutoCompleteInput, { AutoCompleteOption } from '@/components/AutoCompleteInput';
 import {
   CachedProduct,
   CachedProductVariant,
@@ -35,8 +36,14 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
 import { formatUserError } from '@/lib/format-user-error';
 
-export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'NOS', 'MTR', 'KG', 'PKT', 'ROLL', 'LTR'] as const;
+export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'ROLL', 'KG', 'MTR', 'PKT', 'DOZ', 'NOS', 'LTR'] as const;
 export const ITEM_GST_SLABS = [0, 5, 12, 18, 28] as const;
+
+const GST_SLAB_OPTIONS: AutoCompleteOption[] = ITEM_GST_SLABS.map((slab) => ({
+  value: String(slab),
+  label: `${slab}%`,
+  keywords: `${slab} ${slab}%`,
+}));
 
 interface EditableVariantRow {
   id: string;
@@ -244,26 +251,39 @@ export default function ItemEditorWorkspace({
     }
   };
 
-  const handleMatrixCellKeyDown = (
-    e: React.KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
+  const advanceMatrixCell = (
     scope: 'desktop' | 'mobile',
-    rIdx: number
+    rIdx: number,
+    shiftKey: boolean,
+    explicitTarget?: HTMLElement | null
   ) => {
-    if (e.key !== 'Enter' || e.shiftKey) return;
-    e.preventDefault();
-    e.stopPropagation();
     const container = scope === 'desktop' ? matrixTableRef.current : mobileCardListRef.current;
     if (!container) return;
     const focusables = Array.from(
-      container.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
-        'input[data-enter-cell="true"]:not([disabled]), select[data-enter-cell="true"]:not([disabled])'
+      container.querySelectorAll<HTMLInputElement>(
+        'input[data-enter-cell="true"]:not([disabled])'
       )
     ).filter((el) => el.offsetParent !== null);
-    const currentIdx = focusables.indexOf(e.currentTarget);
+    const activeTarget = explicitTarget || (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null);
+    const currentIdx = focusables.indexOf(activeTarget as HTMLInputElement);
+    if (shiftKey) {
+      if (currentIdx > 0) {
+        const prevEl = focusables[currentIdx - 1];
+        prevEl.focus();
+        prevEl.select();
+      } else if (marathiEnabled && marathiInputRef.current) {
+        marathiInputRef.current.focus();
+        marathiInputRef.current.select();
+      } else {
+        nameInputRef.current?.focus();
+        nameInputRef.current?.select();
+      }
+      return;
+    }
     if (currentIdx >= 0 && currentIdx + 1 < focusables.length) {
       const nextEl = focusables[currentIdx + 1];
       nextEl.focus();
-      if (nextEl instanceof HTMLInputElement) nextEl.select();
+      nextEl.select();
       return;
     }
     const prevRow = rows[rIdx];
@@ -272,16 +292,27 @@ export default function ItemEditorWorkspace({
       const updated = scope === 'desktop' ? matrixTableRef.current : mobileCardListRef.current;
       if (!updated) return;
       const allCells = Array.from(
-        updated.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
-          'input[data-enter-cell="true"]:not([disabled]), select[data-enter-cell="true"]:not([disabled])'
+        updated.querySelectorAll<HTMLInputElement>(
+          'input[data-enter-cell="true"]:not([disabled])'
         )
       ).filter((el) => el.offsetParent !== null);
       const newlyAddedFirst = allCells[focusables.length];
       if (newlyAddedFirst) {
         newlyAddedFirst.focus();
-        if (newlyAddedFirst instanceof HTMLInputElement) newlyAddedFirst.select();
+        newlyAddedFirst.select();
       }
     }, 35);
+  };
+
+  const handleMatrixCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    scope: 'desktop' | 'mobile',
+    rIdx: number
+  ) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    e.stopPropagation();
+    advanceMatrixCell(scope, rIdx, Boolean(e.shiftKey), e.currentTarget);
   };
 
   useEffect(() => {
@@ -572,6 +603,7 @@ export default function ItemEditorWorkspace({
   return (
     <div
       ref={workspaceRootRef}
+      data-enter-container="true"
       className="mas-editor-surface w-full flex-1 min-h-0 flex flex-col bg-[#F8FAFC] select-none"
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
@@ -581,7 +613,7 @@ export default function ItemEditorWorkspace({
           e.preventDefault();
           handleSaveItem();
         } else {
-          handleFormEnterKey(e, workspaceRootRef.current);
+          handleFormEnterNavigation(e, workspaceRootRef.current);
         }
       }}
     >
@@ -591,6 +623,8 @@ export default function ItemEditorWorkspace({
           <div className="flex items-center space-x-3 min-w-0">
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={onClose}
               className="min-h-[40px] px-3 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
@@ -697,6 +731,8 @@ export default function ItemEditorWorkspace({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => setShowHiddenTypes((prev) => !prev)}
                 className={`min-h-[44px] lg:h-10 px-3 rounded-[6px] border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                   showHiddenTypes
@@ -710,6 +746,8 @@ export default function ItemEditorWorkspace({
 
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => appendNewRow(rows[rows.length - 1])}
                 className="min-h-[44px] lg:h-10 bg-[#EFF6FF] hover:bg-blue-100 text-[#1E40AF] border border-blue-200 px-3.5 py-1.5 rounded-[6px] font-bold text-xs inline-flex items-center space-x-1.5 cursor-pointer transition-colors duration-150"
               >
@@ -748,6 +786,8 @@ export default function ItemEditorWorkspace({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
                       onClick={() => updateRowField(rIdx, 'is_hidden', !row.is_hidden)}
                       className={`min-h-[44px] px-2.5 rounded-[6px] border text-xs font-semibold inline-flex items-center gap-1 cursor-pointer ${
                         row.is_hidden
@@ -760,6 +800,8 @@ export default function ItemEditorWorkspace({
                     </button>
                     <button
                       type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
                       onClick={() => removeRow(rIdx)}
                       className="min-h-[44px] min-w-[44px] rounded-[6px] border border-red-200 bg-[#FEF2F2] text-[#B91C1C] flex items-center justify-center cursor-pointer"
                       title="Remove Variant"
@@ -796,20 +838,23 @@ export default function ItemEditorWorkspace({
                   </div>
                   <div>
                     <label className="block mas-label mb-1">3. Unit</label>
-                    <select
+                    <AutoCompleteInput
+                      ariaLabel="Variant Unit"
                       data-enter-cell="true"
                       value={row.uom}
-                      onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
-                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
-                      className="w-full h-[48px] px-2.5 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
-                    >
-                      {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
-                        <option value={row.uom}>{row.uom}</option>
-                      )}
-                      {ITEM_UOM_OPTIONS.map((u) => (
-                        <option key={u} value={u}>{u}</option>
-                      ))}
-                    </select>
+                      allowCustom={true}
+                      minDropdownWidth={120}
+                      options={[
+                        ...(!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom
+                          ? [{ value: row.uom, label: row.uom }]
+                          : []),
+                        ...ITEM_UOM_OPTIONS.map((u) => ({ value: u, label: u })),
+                      ]}
+                      onChange={(val) => updateRowField(rIdx, 'uom', (val || 'PCS').toUpperCase())}
+                      onSelectAndAdvance={() => requestAnimationFrame(() => advanceMatrixCell('mobile', rIdx, false))}
+                      onShiftEnter={() => requestAnimationFrame(() => advanceMatrixCell('mobile', rIdx, true))}
+                      className="w-full h-[48px] px-2.5 text-[16px] font-semibold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring uppercase"
+                    />
                   </div>
                   <div>
                     <label className="block mas-label mb-1">4. HSN / SAC</label>
@@ -827,17 +872,18 @@ export default function ItemEditorWorkspace({
                   </div>
                   <div>
                     <label className="block mas-label mb-1">5. GST %</label>
-                    <select
+                    <AutoCompleteInput
+                      ariaLabel="Variant GST Percentage"
                       data-enter-cell="true"
-                      value={row.gst_rate}
-                      onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
-                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
+                      value={String(row.gst_rate)}
+                      allowCustom={false}
+                      minDropdownWidth={110}
+                      options={GST_SLAB_OPTIONS}
+                      onChange={(val) => updateRowField(rIdx, 'gst_rate', parseFloat(val) || 0)}
+                      onSelectAndAdvance={() => requestAnimationFrame(() => advanceMatrixCell('mobile', rIdx, false))}
+                      onShiftEnter={() => requestAnimationFrame(() => advanceMatrixCell('mobile', rIdx, true))}
                       className="w-full h-[48px] px-2.5 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
-                    >
-                      {ITEM_GST_SLABS.map((slab) => (
-                        <option key={slab} value={slab}>{slab}%</option>
-                      ))}
-                    </select>
+                    />
                   </div>
                   <div>
                     <label className="block mas-label mb-1">6. MRP (₹)</label>
@@ -1023,22 +1069,23 @@ export default function ItemEditorWorkspace({
 
                     {/* 3. Unit (UOM) */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
-                      <select
+                      <AutoCompleteInput
+                        ariaLabel="Variant Unit"
                         data-enter-cell="true"
                         value={row.uom}
-                        onChange={(e) => updateRowField(rIdx, 'uom', e.target.value)}
-                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
-                        className="w-full h-10 px-2 text-[15px] font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
-                      >
-                        {!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom && (
-                          <option value={row.uom}>{row.uom}</option>
-                        )}
-                        {ITEM_UOM_OPTIONS.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
-                      </select>
+                        allowCustom={true}
+                        minDropdownWidth={120}
+                        options={[
+                          ...(!ITEM_UOM_OPTIONS.includes(row.uom as any) && row.uom
+                            ? [{ value: row.uom, label: row.uom }]
+                            : []),
+                          ...ITEM_UOM_OPTIONS.map((u) => ({ value: u, label: u })),
+                        ]}
+                        onChange={(val) => updateRowField(rIdx, 'uom', (val || 'PCS').toUpperCase())}
+                        onSelectAndAdvance={() => requestAnimationFrame(() => advanceMatrixCell('desktop', rIdx, false))}
+                        onShiftEnter={() => requestAnimationFrame(() => advanceMatrixCell('desktop', rIdx, true))}
+                        className="w-full h-10 px-2 text-[15px] font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring uppercase"
+                      />
                     </td>
 
                     {/* 4. HSN / SAC Code */}
@@ -1058,19 +1105,18 @@ export default function ItemEditorWorkspace({
 
                     {/* 5. GST % */}
                     <td className="p-1.5 border-r border-[#E2E8F0]">
-                      <select
+                      <AutoCompleteInput
+                        ariaLabel="Variant GST Percentage"
                         data-enter-cell="true"
-                        value={row.gst_rate}
-                        onChange={(e) => updateRowField(rIdx, 'gst_rate', parseFloat(e.target.value))}
-                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
-                        className="w-full h-10 px-1.5 text-[15px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring cursor-pointer"
-                      >
-                        {ITEM_GST_SLABS.map((slab) => (
-                          <option key={slab} value={slab}>
-                            {slab}%
-                          </option>
-                        ))}
-                      </select>
+                        value={String(row.gst_rate)}
+                        allowCustom={false}
+                        minDropdownWidth={110}
+                        options={GST_SLAB_OPTIONS}
+                        onChange={(val) => updateRowField(rIdx, 'gst_rate', parseFloat(val) || 0)}
+                        onSelectAndAdvance={() => requestAnimationFrame(() => advanceMatrixCell('desktop', rIdx, false))}
+                        onShiftEnter={() => requestAnimationFrame(() => advanceMatrixCell('desktop', rIdx, true))}
+                        className="w-full h-10 px-1.5 text-[15px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                      />
                     </td>
 
                     {/* MRP (₹) */}
@@ -1171,6 +1217,7 @@ export default function ItemEditorWorkspace({
                       <button
                         type="button"
                         tabIndex={-1}
+                        data-enter-skip="true"
                         role="switch"
                         aria-checked={!row.is_hidden}
                         onClick={() => updateRowField(rIdx, 'is_hidden', !row.is_hidden)}
@@ -1191,6 +1238,7 @@ export default function ItemEditorWorkspace({
                       <button
                         type="button"
                         tabIndex={-1}
+                        data-enter-skip="true"
                         onClick={() => removeRow(rIdx)}
                         className="min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] inline-flex items-center justify-center text-slate-400 hover:text-[#B91C1C] rounded-lg hover:bg-[#FEF2F2] transition-colors cursor-pointer"
                         title="Remove Variant Row"
@@ -1221,6 +1269,8 @@ export default function ItemEditorWorkspace({
 
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleResetToNew}
               className="min-h-[44px] lg:h-[42px] px-4 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
@@ -1231,6 +1281,8 @@ export default function ItemEditorWorkspace({
             {mode === 'EDIT' && initialProduct && onDelete && (
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => onDelete(initialProduct)}
                 className="min-h-[44px] lg:h-[42px] px-4 border border-red-200 bg-[#FEF2F2] text-[#B91C1C] hover:bg-red-100 rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
@@ -1241,6 +1293,8 @@ export default function ItemEditorWorkspace({
 
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={onClose}
               className="min-h-[44px] lg:h-[42px] px-4 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#475569] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >

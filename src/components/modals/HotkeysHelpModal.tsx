@@ -24,8 +24,7 @@ export default function HotkeysHelpModal({ onClose }: HotkeysHelpModalProps) {
     { key: 'Ctrl+A / Ctrl+S', description: 'Instant Save & Finalize Bill' },
     { key: 'Ctrl+P', description: 'Instant Print (A4 / Thermal based on layout)' },
     { key: 'Ctrl+K', description: 'Universal Command Bar (Ledgers, Items, Docs)' },
-    { key: 'F2', description: 'Focus Bill Date input' },
-    { key: 'F3', description: 'Toggle Logistics, Transporter & Extra Charges' },
+    { key: 'F2', description: 'Billing / All Bills Register' },
     { key: 'F4', description: 'Open Customer / Party Search' },
     { key: 'F5', description: 'Load Unfulfilled Sales Order into Bill' },
     { key: 'F6', description: 'Focus Bill-Level Trade Discount' },
@@ -35,7 +34,7 @@ export default function HotkeysHelpModal({ onClose }: HotkeysHelpModalProps) {
     { key: 'Alt+V', description: 'Toggle Customer Selector List / Tiles View' },
     { key: 'Alt+C', description: 'Quick-Create Customer or Product on the fly' },
     { key: 'Alt+2', description: 'One-Key Bill Duplication (Clone recent bill)' },
-    { key: 'Esc', description: 'Close active modal / Discard in-progress bill' },
+    { key: 'Esc', description: 'Close active modal or jump to Bill Discount' },
   ];
 
   return (

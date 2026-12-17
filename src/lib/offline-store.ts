@@ -7,6 +7,7 @@ import {
   isAuthExpiredError,
   isNetworkOfflineError,
 } from './format-user-error';
+export { isNetworkOfflineError };
 
 export const UOM_MAP: Record<string, string> = {
   PCS: 'e0000000-0000-0000-0000-000000000001',
@@ -394,9 +395,55 @@ export type SyncQueueEntityType =
   | 'party'
   | 'party_opening_bill'
   | 'product'
-  | 'product_variant';
+  | 'product_size'
+  | 'product_variant'
+  | 'invoice';
 
 export type SyncQueueStatus = 'pending' | 'failed';
+
+export interface OfflineSessionSnapshot {
+  id: 'session_snapshot';
+  user_id: string;
+  email: string;
+  full_name?: string;
+  phone?: string;
+  username?: string;
+  role?: string;
+  auth_mode?: 'STANDARD' | 'STAFF_SIMPLE';
+  app_metadata?: { is_super_admin?: boolean };
+  active_store_id?: string;
+  store?: any;
+  stores_list?: any[];
+  entitlement_overrides?: any[];
+  store_settings?: any;
+  onboarding_completed: boolean;
+  is_read_only_support_mode?: boolean;
+  active_support_session?: any;
+  verified_at: string;
+}
+
+export interface LocalBackupRecord {
+  backup_id: string;
+  store_id: string;
+  store_name: string;
+  trigger: 'DAILY_AUTO' | 'PRE_BULK_IMPORT' | 'MANUAL';
+  created_at: string;
+  backup_date: string;
+  file_name?: string;
+  byte_size?: number;
+  counts: {
+    parties: number;
+    party_opening_bills: number;
+    areas: number;
+    products: number;
+    product_sizes: number;
+    invoices: number;
+    invoice_items: number;
+    payments: number;
+    pending_sync_queue: number;
+  };
+  snapshot_json: string;
+}
 
 export interface PendingSyncQueueRecord {
   queue_id: string;
@@ -415,12 +462,15 @@ export interface PendingSyncQueueRecord {
   local_product?: CachedProduct;
   local_variant?: CachedProductVariant;
   local_opening_bill?: PartyOpeningBill;
+  local_invoice?: OfflineInvoiceRecord;
 }
 
 export interface FlushQueueResult {
   synced: number;
   syncedParties: number;
   syncedProducts: number;
+  syncedInvoices?: number;
+  syncedInvoiceSummaries?: SyncedInvoiceSummary[];
   pending: number;
   failed: number;
   offline: boolean;
@@ -452,10 +502,38 @@ interface MASDatabase extends DBSchema {
     value: PendingSyncQueueRecord;
     indexes: { 'by-store': string; 'by-status': string; 'by-created': string };
   };
+  offline_auth: {
+    key: string;
+    value: OfflineSessionSnapshot;
+  };
+  cached_invoices: {
+    key: string;
+    value: any;
+    indexes: { 'by-store': string; 'by-date': string };
+  };
+  cached_payments: {
+    key: string;
+    value: any;
+    indexes: { 'by-store': string; 'by-invoice': string };
+  };
+  cached_areas: {
+    key: string;
+    value: CachedArea;
+    indexes: { 'by-store': string };
+  };
+  cached_store_settings: {
+    key: string;
+    value: { store_id: string; updated_at: string; settings: any };
+  };
+  local_backups: {
+    key: string;
+    value: LocalBackupRecord;
+    indexes: { 'by-store': string; 'by-created': string };
+  };
 }
 
 const DB_NAME = 'mas_accounting_offline_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 let dbPromise: Promise<IDBPDatabase<MASDatabase>> | null = null;
 
@@ -502,6 +580,43 @@ export async function getDB(): Promise<IDBPDatabase<MASDatabase>> {
           qStore.createIndex('by-status', 'status');
           qStore.createIndex('by-created', 'created_at');
         }
+
+        // v3: Non-secret 14-day offline session snapshot (never stores tokens/passwords)
+        if (!db.objectStoreNames.contains('offline_auth')) {
+          db.createObjectStore('offline_auth', { keyPath: 'id' });
+        }
+
+        // v3: Cached server invoices for true offline Register, 3 Ledgers & Backups
+        if (!db.objectStoreNames.contains('cached_invoices')) {
+          const ciStore = db.createObjectStore('cached_invoices', { keyPath: 'id' });
+          ciStore.createIndex('by-store', 'store_id');
+          ciStore.createIndex('by-date', 'invoice_date');
+        }
+
+        // v3: Cached payments for offline Customer/Area/Salesperson Ledgers & Backups
+        if (!db.objectStoreNames.contains('cached_payments')) {
+          const cpStore = db.createObjectStore('cached_payments', { keyPath: 'id' });
+          cpStore.createIndex('by-store', 'store_id');
+          cpStore.createIndex('by-invoice', 'invoice_id');
+        }
+
+        // v3: Cached areas for offline Area Ledger & Party forms
+        if (!db.objectStoreNames.contains('cached_areas')) {
+          const caStore = db.createObjectStore('cached_areas', { keyPath: 'id' });
+          caStore.createIndex('by-store', 'store_id');
+        }
+
+        // v3: Cached store settings
+        if (!db.objectStoreNames.contains('cached_store_settings')) {
+          db.createObjectStore('cached_store_settings', { keyPath: 'store_id' });
+        }
+
+        // v3: Rolling 3-copy local store backup snapshots (Web IndexedDB mirror)
+        if (!db.objectStoreNames.contains('local_backups')) {
+          const lbStore = db.createObjectStore('local_backups', { keyPath: 'backup_id' });
+          lbStore.createIndex('by-store', 'store_id');
+          lbStore.createIndex('by-created', 'created_at');
+        }
       },
     });
   }
@@ -541,8 +656,373 @@ export const SYNC_DEPENDENCY_ORDER: Record<SyncQueueEntityType, number> = {
   party: 1,
   party_opening_bill: 2,
   product: 3,
+  product_size: 4,
   product_variant: 4,
+  invoice: 5,
 };
+
+export const OFFLINE_AUTH_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+
+export function isOfflineSnapshotValid(
+  snap: Partial<OfflineSessionSnapshot> | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!snap || !snap.user_id || !snap.verified_at) return false;
+  const verifiedMs = Date.parse(snap.verified_at);
+  if (!Number.isFinite(verifiedMs)) return false;
+  const ageMs = nowMs - verifiedMs;
+  return ageMs >= 0 && ageMs <= OFFLINE_AUTH_MAX_AGE_MS;
+}
+
+export async function saveOfflineSessionSnapshot(
+  snap: Omit<OfflineSessionSnapshot, 'id'>
+): Promise<void> {
+  if (typeof window === 'undefined' || !snap.user_id) return;
+  try {
+    const db = await getDB();
+    const existing = await db.get('offline_auth', 'session_snapshot');
+    const cleanSnap: OfflineSessionSnapshot = {
+      ...(existing || {}),
+      ...snap,
+      id: 'session_snapshot',
+      app_metadata: snap.app_metadata
+        ? { is_super_admin: Boolean(snap.app_metadata.is_super_admin) }
+        : existing?.app_metadata,
+      verified_at: snap.verified_at || new Date().toISOString(),
+    };
+    await db.put('offline_auth', cleanSnap);
+  } catch (err) {
+    console.warn('[MAS OfflineAuth] Could not save offline snapshot:', err);
+  }
+}
+
+export async function mergeOfflineSessionStoreSnapshot(patch: {
+  user_id?: string;
+  active_store_id?: string;
+  store?: any;
+  stores_list?: any[];
+  entitlement_overrides?: any[];
+  store_settings?: any;
+  is_read_only_support_mode?: boolean;
+  active_support_session?: any;
+  onboarding_completed?: boolean;
+}): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    const existing = await db.get('offline_auth', 'session_snapshot');
+    if (!existing && !patch.user_id) return;
+    const nextSnap: OfflineSessionSnapshot = {
+      ...(existing || {
+        id: 'session_snapshot',
+        user_id: patch.user_id || '',
+        email: '',
+        onboarding_completed: true,
+        verified_at: new Date().toISOString(),
+      }),
+      ...patch,
+      id: 'session_snapshot',
+      onboarding_completed:
+        typeof patch.onboarding_completed === 'boolean'
+          ? patch.onboarding_completed
+          : existing?.onboarding_completed ?? true,
+    };
+    await db.put('offline_auth', nextSnap);
+  } catch {
+    // Non-blocking snapshot merge
+  }
+}
+
+export async function getOfflineSessionSnapshot(): Promise<OfflineSessionSnapshot | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const db = await getDB();
+    const snap = await db.get('offline_auth', 'session_snapshot');
+    return snap || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearOfflineSessionSnapshot(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    await db.delete('offline_auth', 'session_snapshot');
+  } catch {
+    // Ignore storage delete errors on signout
+  }
+}
+
+export async function cacheServerInvoicesForOffline(
+  storeId: string,
+  invoices: any[]
+): Promise<void> {
+  if (!storeId || !Array.isArray(invoices) || typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    const tx = db.transaction('cached_invoices', 'readwrite');
+    for (const inv of invoices) {
+      if (!inv?.id) continue;
+      await tx.store.put({
+        ...inv,
+        store_id: inv.store_id || storeId,
+      });
+    }
+    await tx.done;
+  } catch {
+    // Non-blocking cache warm
+  }
+}
+
+export async function getCachedServerInvoicesForOffline(storeId?: string): Promise<any[]> {
+  if (typeof window === 'undefined') return [];
+  try {
+    const db = await getDB();
+    if (storeId) {
+      return await db.getAllFromIndex('cached_invoices', 'by-store', storeId);
+    }
+    return await db.getAll('cached_invoices');
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertCachedInvoiceAfterSync(params: {
+  storeId: string;
+  localId: string;
+  idempotencyKey?: string;
+  serverInvoiceId?: string;
+  serverInvoiceNumber: string;
+  payload: any;
+}): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    const tx = db.transaction('cached_invoices', 'readwrite');
+    // Remove stale local_id or temporary OFFLINE-* records matching this invoice
+    await tx.store.delete(params.localId).catch(() => undefined);
+    if (params.idempotencyKey) {
+      await tx.store.delete(params.idempotencyKey).catch(() => undefined);
+    }
+    const existingAll = await tx.store.index('by-store').getAll(params.storeId);
+    for (const row of existingAll) {
+      if (
+        (params.idempotencyKey && row.idempotency_key === params.idempotencyKey) ||
+        row.local_id === params.localId ||
+        row.client_bill_id === params.localId ||
+        (params.payload?.invoice_number &&
+          String(row.invoice_number || '').startsWith('OFFLINE-') &&
+          row.invoice_number === params.payload.invoice_number)
+      ) {
+        await tx.store.delete(row.id);
+      }
+    }
+
+    const finalId = params.serverInvoiceId && isValidUUID(params.serverInvoiceId)
+      ? params.serverInvoiceId
+      : params.localId;
+    await tx.store.put({
+      ...params.payload,
+      id: finalId,
+      store_id: params.storeId,
+      invoice_number: params.serverInvoiceNumber,
+      idempotency_key: params.idempotencyKey || params.payload?.idempotency_key,
+      status: 'ACTIVE',
+      is_pending_sync: false,
+      sync_status: 'SYNCED',
+      created_at: params.payload?.created_at || new Date().toISOString(),
+    });
+    await tx.done;
+  } catch {
+    // Non-blocking cache update
+  }
+}
+
+export async function cacheServerPaymentsForOffline(
+  storeId: string,
+  payments: any[]
+): Promise<void> {
+  if (!storeId || !Array.isArray(payments) || typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    const tx = db.transaction('cached_payments', 'readwrite');
+    for (const p of payments) {
+      if (!p?.id) continue;
+      await tx.store.put({
+        ...p,
+        store_id: p.store_id || storeId,
+      });
+    }
+    await tx.done;
+  } catch {
+    // Non-blocking cache warm
+  }
+}
+
+export async function getCachedServerPaymentsForOffline(storeId?: string): Promise<any[]> {
+  if (typeof window === 'undefined') return [];
+  try {
+    const db = await getDB();
+    if (storeId) {
+      return await db.getAllFromIndex('cached_payments', 'by-store', storeId);
+    }
+    return await db.getAll('cached_payments');
+  } catch {
+    return [];
+  }
+}
+
+export async function cacheServerAreasForOffline(
+  storeId: string,
+  areas: CachedArea[]
+): Promise<void> {
+  if (!storeId || !Array.isArray(areas) || typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    const tx = db.transaction('cached_areas', 'readwrite');
+    for (const a of areas) {
+      if (!a?.id) continue;
+      await tx.store.put({
+        ...a,
+        store_id: a.store_id || storeId,
+      });
+    }
+    await tx.done;
+  } catch {
+    // Non-blocking cache warm
+  }
+}
+
+export async function getCachedServerAreasForOffline(storeId?: string): Promise<CachedArea[]> {
+  if (typeof window === 'undefined') return [];
+  try {
+    const db = await getDB();
+    if (storeId) {
+      return await db.getAllFromIndex('cached_areas', 'by-store', storeId);
+    }
+    return await db.getAll('cached_areas');
+  } catch {
+    return [];
+  }
+}
+
+export function mapOfflineInvoiceToLedgerRow(off: OfflineInvoiceRecord): any {
+  const p = off.payload || {};
+  const totalPaise = Number(p.grand_total_paise ?? p.total_paise ?? 0);
+  const isCredit = p.payment_mode === 'CREDIT';
+  const rawPaid = Number(p.paid_amount_paise ?? (isCredit ? 0 : totalPaise));
+  const paidPaise = Math.min(Math.max(0, rawPaid), totalPaise);
+  const balPaise = Math.max(0, totalPaise - paidPaise);
+  const payStatus = p.payment_status || (balPaise <= 0 ? 'PAID' : paidPaise > 0 ? 'PARTIAL' : 'UNPAID');
+
+  return {
+    id: off.local_id,
+    idempotency_key: p.idempotency_key || null,
+    invoice_number: p.invoice_number || off.local_id,
+    invoice_type: p.invoice_type === 'PAKKA_GST' ? 'PAKKA_GST' : 'KACCHA_ESTIMATE',
+    invoice_date: p.invoice_date || (off.created_at ? off.created_at.slice(0, 10) : new Date().toISOString().slice(0, 10)),
+    due_date: p.due_date || null,
+    party_id: p.party_id || '',
+    party_name: p.party_name || null,
+    total_paise: totalPaise,
+    paid_amount_paise: paidPaise,
+    balance_amount_paise: balPaise,
+    payment_status: payStatus,
+    status: 'ACTIVE',
+    is_converted: false,
+    converted_invoice_id: null,
+    salesperson_id: p.salesperson_id || null,
+    salesperson_name: p.salesperson_name || null,
+    created_at: off.created_at || new Date().toISOString(),
+  };
+}
+
+export async function mergePendingOfflineInvoicesForLedger(
+  storeId: string,
+  baseInvoices: any[]
+): Promise<any[]> {
+  try {
+    const offList = await getAllOfflineInvoices(storeId);
+    if (!offList || offList.length === 0) return baseInvoices;
+    const seenNums = new Set(baseInvoices.map((i) => String(i?.invoice_number || '').trim()).filter(Boolean));
+    const seenIdemp = new Set(baseInvoices.map((i) => String(i?.idempotency_key || '').trim()).filter(Boolean));
+    const extra: any[] = [];
+    for (const off of offList) {
+      const mapped = mapOfflineInvoiceToLedgerRow(off);
+      const idemp = String(mapped.idempotency_key || '').trim();
+      const invNo = String(mapped.invoice_number || '').trim();
+      if ((idemp && seenIdemp.has(idemp)) || (invNo && seenNums.has(invNo))) {
+        continue;
+      }
+      extra.push(mapped);
+    }
+    return [...baseInvoices, ...extra];
+  } catch {
+    return baseInvoices;
+  }
+}
+
+export async function getOfflineLedgerDataset(storeId: string): Promise<{
+  areas: Array<{ id: string; name: string }>;
+  rawParties: CachedParty[];
+  parties: any[];
+  invoices: any[];
+  payments: any[];
+}> {
+  const [allParties, cachedInvoices, cachedPayments, cachedAreas] = await Promise.all([
+    getCachedParties(),
+    getCachedServerInvoicesForOffline(storeId),
+    getCachedServerPaymentsForOffline(storeId),
+    getCachedServerAreasForOffline(storeId),
+  ]);
+
+  const activeCachedInvoices = (cachedInvoices || []).filter((inv: any) => {
+    const st = String(inv?.status || 'ACTIVE').toUpperCase();
+    if (st === 'VOIDED' || st === 'CANCELLED') return false;
+    if (inv?.invoice_type === 'KACCHA_ESTIMATE' && Boolean(inv?.is_converted)) return false;
+    return true;
+  });
+
+  const rawParties = allParties.filter((p) => !storeId || !p.store_id || p.store_id === storeId);
+  const invoices = await mergePendingOfflineInvoicesForLedger(storeId, activeCachedInvoices);
+
+  return {
+    areas: cachedAreas
+      .filter((a) => a.is_active !== false)
+      .map((a) => ({ id: a.id, name: a.name }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+    rawParties,
+    parties: rawParties,
+    invoices,
+    payments: cachedPayments,
+  };
+}
+
+export async function cacheStoreSettingsForOffline(storeId: string, settings: any): Promise<void> {
+  if (!storeId || !settings || typeof window === 'undefined') return;
+  try {
+    const db = await getDB();
+    await db.put('cached_store_settings', {
+      store_id: storeId,
+      updated_at: new Date().toISOString(),
+      settings,
+    });
+  } catch {
+    // Non-blocking cache warm
+  }
+}
+
+export async function getCachedStoreSettingsForOffline(storeId: string): Promise<any | null> {
+  if (!storeId || typeof window === 'undefined') return null;
+  try {
+    const db = await getDB();
+    const row = await db.get('cached_store_settings', storeId);
+    return row?.settings || null;
+  } catch {
+    return null;
+  }
+}
 
 const LOCAL_QUEUE_METADATA_KEYS = new Set([
   'queue_id',
@@ -554,6 +1034,7 @@ const LOCAL_QUEUE_METADATA_KEYS = new Set([
   'local_product',
   'local_variant',
   'local_opening_bill',
+  'local_invoice',
   'reconcile_bill_ids',
   'opening_bills',
   'variants',
@@ -1703,7 +2184,10 @@ export async function isEntityQueuedInSyncQueue(
       if (item.entity_type === 'product' && prodSet.has(item.entity_id)) {
         return true;
       }
-      if (item.entity_type === 'product_variant' && varSet.has(item.entity_id)) {
+      if (
+        (item.entity_type === 'product_variant' || item.entity_type === 'product_size') &&
+        varSet.has(item.entity_id)
+      ) {
         return true;
       }
       return false;
@@ -1724,10 +2208,201 @@ export async function isEntityQueuedInSyncQueue(
   }
 }
 
-async function upsertQueueItemToSupabase(item: PendingSyncQueueRecord): Promise<void> {
+export async function generateNextOfflineInvoiceNumber(
+  explicitStoreId?: string | null,
+  voucherType: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'TAX' | 'MEMO' = 'KACCHA_ESTIMATE'
+): Promise<string> {
+  const isTax = voucherType === 'PAKKA_GST' || voucherType === 'TAX';
+  const prefix = isTax ? 'OFFLINE-INV-' : 'OFFLINE-MEMO-';
+  const targetStoreId = getActiveStoreIdFallback(explicitStoreId || undefined);
+
+  let maxNum = 0;
+  try {
+    const db = await getDB();
+    const [offList, cachedList, qList] = await Promise.all([
+      db.getAll('offline_invoices'),
+      db.getAllFromIndex('cached_invoices', 'by-store', targetStoreId).catch(() => []),
+      db.getAllFromIndex('pending_sync_queue', 'by-store', targetStoreId).catch(() => []),
+    ]);
+
+    const inspectRef = (refVal: unknown) => {
+      const s = String(refVal || '').trim();
+      if (!s.startsWith(prefix)) return;
+      const tail = Number.parseInt(s.slice(prefix.length), 10);
+      if (Number.isFinite(tail) && tail > maxNum) {
+        maxNum = tail;
+      }
+    };
+
+    for (const r of offList) {
+      if (!targetStoreId || matchesOfflineInvoiceStore(r, targetStoreId)) {
+        inspectRef(r.payload?.invoice_number);
+        inspectRef(r.payload?.client_ref);
+      }
+    }
+    for (const c of cachedList) {
+      inspectRef(c?.invoice_number);
+      inspectRef(c?.client_ref);
+    }
+    for (const q of qList) {
+      if (q.entity_type === 'invoice') {
+        inspectRef(q.payload?.invoice_number);
+        inspectRef(q.entity_label);
+      }
+    }
+  } catch {
+    // Fallback to timestamp suffix only if IDB unavailable
+  }
+
+  const nextSeq = maxNum + 1;
+  return `${prefix}${String(nextSeq).padStart(3, '0')}`;
+}
+
+async function syncOfflineInvoicePayload(
+  targetStoreId: string,
+  rawPayload: any,
+  localId: string
+): Promise<SyncedInvoiceSummary & { idempotency_key: string }> {
   if (!supabase) throw new Error('Supabase client is unavailable.');
 
-  const timeout = createTimeoutSignal(10_000);
+  const db = await getDB();
+  const payload = { ...(rawPayload || {}) };
+  payload.store_id = payload.store_id || targetStoreId;
+
+  const idempotencyKey = isValidUUID(payload.idempotency_key)
+    ? payload.idempotency_key
+    : isValidUUID(localId)
+    ? localId
+    : generateUUID();
+  const clientBillId = payload.client_bill_id || localId;
+  const clientRef = payload.client_ref || payload.invoice_number || localId;
+
+  payload.idempotency_key = idempotencyKey;
+  payload.client_bill_id = clientBillId;
+  payload.client_ref = clientRef;
+
+  // 1. Ensure billed products belong to targetStoreId (skip redundant cross-store upsert)
+  if (Array.isArray(payload.items)) {
+    for (const it of payload.items) {
+      if (it.variant_id && !isValidUUID(it.variant_id)) it.variant_id = null;
+      if (it.size_id && !isValidUUID(it.size_id)) it.size_id = null;
+
+      if (isValidUUID(it.product_id)) {
+        const { data: prodExists } = await supabase
+          .from('products')
+          .select('id')
+          .eq('id', it.product_id)
+          .eq('store_id', targetStoreId)
+          .maybeSingle();
+
+        if (!prodExists) {
+          const localProd = await db.get('products', it.product_id);
+          if (
+            localProd &&
+            isValidUUID(localProd.id) &&
+            (!localProd.store_id || localProd.store_id === targetStoreId)
+          ) {
+            const cleanProd = sanitizeProductPayload(localProd, localProd.variants, targetStoreId);
+            const { error: prodSyncErr } = await supabase
+              .from('products')
+              .upsert(cleanProd, { onConflict: 'id' });
+            if (prodSyncErr) throw prodSyncErr;
+
+            const targetVarId = isValidUUID(it.variant_id)
+              ? it.variant_id
+              : isValidUUID(it.size_id)
+              ? it.size_id
+              : null;
+            if (targetVarId && localProd.variants) {
+              const localVar = localProd.variants.find((v) => v.id === targetVarId);
+              if (localVar && isValidUUID(localVar.id)) {
+                const cleanVar = sanitizeVariantPayload(localVar, localProd, targetStoreId);
+                const { error: varSyncErr } = await supabase
+                  .from('product_variants')
+                  .upsert(cleanVar, { onConflict: 'id' });
+                if (varSyncErr) throw varSyncErr;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Ensure customer party belongs to targetStoreId (repair cross-store Counter Cash placeholder if needed)
+  if (payload.party_id && isValidUUID(payload.party_id)) {
+    const isCounterCashHint =
+      payload.party_id === 'f0000000-0000-0000-0000-000000000003' ||
+      /^(CASH-COUNTER|CUST-CASH)$/i.test(String(payload.party_code || '')) ||
+      /^counter\s+cash(\s+customer)?$/i.test(String(payload.party_name || '').trim()) ||
+      /^walk-?in\s+counter\s+customer$/i.test(String(payload.party_name || '').trim());
+
+    const { data: existingPartyForStore } = await supabase
+      .from('parties')
+      .select('id')
+      .eq('id', payload.party_id)
+      .eq('store_id', targetStoreId)
+      .maybeSingle();
+
+    if (!existingPartyForStore) {
+      if (isCounterCashHint) {
+        const storeCashPartyId = await resolveStoreCounterCashPartyId(targetStoreId);
+        if (storeCashPartyId) {
+          payload.party_id = storeCashPartyId;
+          payload.party_code = payload.party_code || 'CASH-COUNTER';
+          payload.party_name = payload.party_name || 'Counter Cash Customer';
+        }
+      } else {
+        const localParty = await db.get('parties', payload.party_id);
+        if (localParty && (!localParty.store_id || localParty.store_id === targetStoreId)) {
+          const cleanParty = sanitizePartyPayload(localParty, targetStoreId);
+          const { error: partySyncErr } = await supabase
+            .from('parties')
+            .upsert(cleanParty, { onConflict: 'id' });
+          if (partySyncErr) throw partySyncErr;
+        }
+      }
+    }
+  }
+
+  // 3. Execute idempotent atomic invoice RPC (server deduplicates on store_id + p_idempotency_key)
+  const { data, error } = await supabase.rpc('create_invoice_atomic', {
+    p_payload: payload,
+    p_idempotency_key: idempotencyKey,
+  });
+
+  if (error) {
+    throw error;
+  }
+
+  const serverInvoiceId = data?.invoice_id;
+  const serverInvoiceNumber = data?.invoice_number || payload.invoice_number || localId;
+
+  await db.delete('offline_invoices', localId).catch(() => undefined);
+  await upsertCachedInvoiceAfterSync({
+    storeId: targetStoreId,
+    localId,
+    idempotencyKey,
+    serverInvoiceId,
+    serverInvoiceNumber,
+    payload,
+  });
+
+  return {
+    local_id: localId,
+    invoice_id: serverInvoiceId,
+    server_invoice_number: serverInvoiceNumber,
+    client_ref: clientRef,
+    idempotency_key: idempotencyKey,
+  };
+}
+
+async function upsertQueueItemToSupabase(
+  item: PendingSyncQueueRecord
+): Promise<(SyncedInvoiceSummary & { idempotency_key: string }) | void> {
+  if (!supabase) throw new Error('Supabase client is unavailable.');
+
+  const timeout = createTimeoutSignal(15_000);
 
   try {
     if (item.entity_type === 'party') {
@@ -1815,7 +2490,7 @@ async function upsertQueueItemToSupabase(item: PendingSyncQueueRecord): Promise<
       return;
     }
 
-    if (item.entity_type === 'product_variant') {
+    if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
       const db = await getDB();
       const parentProdId = item.payload?.product_id || item.local_variant?.product_id;
       const parentProd = parentProdId ? await db.get('products', parentProdId) : null;
@@ -1830,6 +2505,18 @@ async function upsertQueueItemToSupabase(item: PendingSyncQueueRecord): Promise<
         .abortSignal(timeout.signal);
       if (error) throw error;
       return;
+    }
+
+    if (item.entity_type === 'invoice') {
+      const localId =
+        item.local_invoice?.local_id ||
+        item.payload?.client_bill_id ||
+        item.entity_id;
+      return await syncOfflineInvoicePayload(
+        item.store_id,
+        item.payload || item.local_invoice?.payload || {},
+        localId
+      );
     }
   } finally {
     timeout.cleanup();
@@ -1846,7 +2533,15 @@ async function runFlushPendingSyncQueueInternal(
   );
 
   if (initialAll.length === 0) {
-    return { synced: 0, syncedParties: 0, syncedProducts: 0, pending: 0, failed: 0, offline: false };
+    return {
+      synced: 0,
+      syncedParties: 0,
+      syncedProducts: 0,
+      syncedInvoices: 0,
+      pending: 0,
+      failed: 0,
+      offline: false,
+    };
   }
 
   const writeLock = getStoreWriteLock(targetStoreId);
@@ -1855,6 +2550,7 @@ async function runFlushPendingSyncQueueInternal(
       synced: 0,
       syncedParties: 0,
       syncedProducts: 0,
+      syncedInvoices: 0,
       pending: initialAll.filter((i) => i.status === 'pending').length,
       failed: initialAll.filter((i) => i.status === 'failed').length,
       offline: false,
@@ -1867,6 +2563,7 @@ async function runFlushPendingSyncQueueInternal(
       synced: 0,
       syncedParties: 0,
       syncedProducts: 0,
+      syncedInvoices: 0,
       pending: initialAll.filter((i) => i.status === 'pending').length,
       failed: initialAll.filter((i) => i.status === 'failed').length,
       offline: true,
@@ -1887,6 +2584,7 @@ async function runFlushPendingSyncQueueInternal(
       synced: 0,
       syncedParties: 0,
       syncedProducts: 0,
+      syncedInvoices: 0,
       pending: pendingCnt,
       failed: initialAll.filter((i) => i.status === 'failed').length,
       offline: true,
@@ -1895,10 +2593,14 @@ async function runFlushPendingSyncQueueInternal(
 
   const failedPartyIds = new Set<string>();
   const failedProductIds = new Set<string>();
+  const failedVariantIds = new Set<string>();
   for (const row of initialAll) {
     if (row.status === 'failed' && !opts?.retryFailed) {
       if (row.entity_type === 'party') failedPartyIds.add(row.entity_id);
       if (row.entity_type === 'product') failedProductIds.add(row.entity_id);
+      if (row.entity_type === 'product_variant' || row.entity_type === 'product_size') {
+        failedVariantIds.add(row.entity_id);
+      }
     }
   }
 
@@ -1909,10 +2611,24 @@ async function runFlushPendingSyncQueueInternal(
   let synced = 0;
   let syncedParties = 0;
   let syncedProducts = 0;
+  let syncedInvoices = 0;
+  const syncedInvoiceSummaries: SyncedInvoiceSummary[] = [];
   let authRefreshedThisPass = false;
   let offlineDetected = false;
 
   const NETWORK_BACKOFF_MS = [1500, 4000];
+
+  const isInvoiceDependencyFailed = (item: PendingSyncQueueRecord): boolean => {
+    if (item.entity_type !== 'invoice') return false;
+    if (item.payload?.party_id && failedPartyIds.has(item.payload.party_id)) return true;
+    const lines = Array.isArray(item.payload?.items) ? item.payload.items : [];
+    for (const ln of lines) {
+      if (ln?.product_id && failedProductIds.has(ln.product_id)) return true;
+      if (ln?.variant_id && failedVariantIds.has(ln.variant_id)) return true;
+      if (ln?.size_id && failedVariantIds.has(ln.size_id)) return true;
+    }
+    return false;
+  };
 
   for (const item of candidates) {
     if (offlineDetected) break;
@@ -1920,21 +2636,34 @@ async function runFlushPendingSyncQueueInternal(
     if (item.entity_type === 'party_opening_bill' && failedPartyIds.has(item.payload?.party_id)) {
       continue;
     }
-    if (item.entity_type === 'product_variant' && failedProductIds.has(item.payload?.product_id)) {
+    if (
+      (item.entity_type === 'product_variant' || item.entity_type === 'product_size') &&
+      failedProductIds.has(item.payload?.product_id)
+    ) {
       continue;
     }
+    if (isInvoiceDependencyFailed(item)) {
+      continue;
+    }
+
+    const recordSuccess = (res: SyncedInvoiceSummary | void) => {
+      synced++;
+      if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
+        syncedParties++;
+      } else if (item.entity_type === 'invoice') {
+        syncedInvoices++;
+        if (res) syncedInvoiceSummaries.push(res);
+      } else {
+        syncedProducts++;
+      }
+    };
 
     let completed = false;
     for (let attempt = 0; attempt <= NETWORK_BACKOFF_MS.length; attempt++) {
       try {
-        await upsertQueueItemToSupabase(item);
+        const res = await upsertQueueItemToSupabase(item);
         await db.delete('pending_sync_queue', item.queue_id);
-        synced++;
-        if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
-          syncedParties++;
-        } else {
-          syncedProducts++;
-        }
+        recordSuccess(res);
         completed = true;
         break;
       } catch (err: any) {
@@ -1946,14 +2675,9 @@ async function runFlushPendingSyncQueueInternal(
               if (!refreshErr && refreshData?.session?.access_token) {
                 supabase.realtime?.setAuth?.(refreshData.session.access_token);
                 try {
-                  await upsertQueueItemToSupabase(item);
+                  const res = await upsertQueueItemToSupabase(item);
                   await db.delete('pending_sync_queue', item.queue_id);
-                  synced++;
-                  if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
-                    syncedParties++;
-                  } else {
-                    syncedProducts++;
-                  }
+                  recordSuccess(res);
                   completed = true;
                   break;
                 } catch (retryErr: any) {
@@ -2015,16 +2739,39 @@ async function runFlushPendingSyncQueueInternal(
           last_error: formatted.message,
           updated_at: new Date().toISOString(),
         });
+        if (item.entity_type === 'invoice') {
+          const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
+          const offRec = await db.get('offline_invoices', offId).catch(() => undefined);
+          if (offRec) {
+            await db.put('offline_invoices', {
+              ...offRec,
+              sync_status: 'FAILED',
+              error_message: formatted.message,
+              last_sync_error: {
+                code: err?.code || 'ERR_SYNC',
+                message: formatted.message,
+                details: err?.details,
+                hint: err?.hint,
+              },
+            });
+          }
+        }
         if (item.entity_type === 'party') failedPartyIds.add(item.entity_id);
         if (item.entity_type === 'product') failedProductIds.add(item.entity_id);
+        if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
+          failedVariantIds.add(item.entity_id);
+        }
         emitSyncToast('error', `${item.entity_label ? `${item.entity_label}: ` : ''}${formatted.message}`);
         break;
       }
     }
 
-    if (completed && (item.entity_type === 'party' || item.entity_type === 'product')) {
+    if (completed) {
       if (item.entity_type === 'party') failedPartyIds.delete(item.entity_id);
       if (item.entity_type === 'product') failedProductIds.delete(item.entity_id);
+      if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
+        failedVariantIds.delete(item.entity_id);
+      }
     }
   }
 
@@ -2033,6 +2780,8 @@ async function runFlushPendingSyncQueueInternal(
     synced,
     syncedParties,
     syncedProducts,
+    syncedInvoices,
+    syncedInvoiceSummaries,
     pending: remaining.filter((i) => i.status === 'pending').length,
     failed: remaining.filter((i) => i.status === 'failed').length,
     offline: offlineDetected,
@@ -2040,12 +2789,26 @@ async function runFlushPendingSyncQueueInternal(
 
   emitMasterQueueUpdated({ storeId: targetStoreId, ...result });
 
+  if (syncedInvoices > 0 && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('mas-sync-updated', {
+        detail: {
+          synced: syncedInvoices,
+          failed: 0,
+          errors: [],
+          syncedInvoices: syncedInvoiceSummaries,
+        },
+      })
+    );
+  }
+
   if (synced > 0 && typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent('mas-financial-invalidated', {
         detail: {
-          skipProducts: syncedProducts === 0,
-          skipParties: syncedParties === 0,
+          skipProducts: syncedProducts === 0 && syncedInvoices === 0,
+          skipParties: syncedParties === 0 && syncedInvoices === 0,
+          syncedInvoices: syncedInvoiceSummaries,
           source: 'OFFLINE_QUEUE_FLUSH',
           timestamp: Date.now(),
         },
@@ -2101,7 +2864,7 @@ export async function retryPendingSyncItem(queueId: string): Promise<FlushQueueR
     updated_at: nowIso,
   });
 
-  // Also reset failed parent in queue if user retries a child bill or variant
+  // Also reset failed parent in queue if user retries a child bill, variant, or invoice
   if (item.entity_type === 'party_opening_bill' && item.payload?.party_id) {
     const parentQ = await db.get('pending_sync_queue', `party:${item.payload.party_id}`);
     if (parentQ && parentQ.status === 'failed') {
@@ -2112,7 +2875,10 @@ export async function retryPendingSyncItem(queueId: string): Promise<FlushQueueR
         updated_at: nowIso,
       });
     }
-  } else if (item.entity_type === 'product_variant' && item.payload?.product_id) {
+  } else if (
+    (item.entity_type === 'product_variant' || item.entity_type === 'product_size') &&
+    item.payload?.product_id
+  ) {
     const parentQ = await db.get('pending_sync_queue', `product:${item.payload.product_id}`);
     if (parentQ && parentQ.status === 'failed') {
       await db.put('pending_sync_queue', {
@@ -2121,6 +2887,32 @@ export async function retryPendingSyncItem(queueId: string): Promise<FlushQueueR
         last_error: null,
         updated_at: nowIso,
       });
+    }
+  } else if (item.entity_type === 'invoice') {
+    const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
+    const offRec = await db.get('offline_invoices', offId).catch(() => undefined);
+    if (offRec) {
+      await db.put('offline_invoices', {
+        ...offRec,
+        sync_status: 'PENDING',
+        error_message: undefined,
+        last_sync_error: undefined,
+      });
+    }
+    if (item.payload?.party_id) {
+      const pQ = await db.get('pending_sync_queue', `party:${item.payload.party_id}`);
+      if (pQ && pQ.status === 'failed') {
+        await db.put('pending_sync_queue', { ...pQ, status: 'pending', last_error: null, updated_at: nowIso });
+      }
+    }
+    const itemsList = Array.isArray(item.payload?.items) ? item.payload.items : [];
+    for (const ln of itemsList) {
+      if (ln?.product_id) {
+        const prodQ = await db.get('pending_sync_queue', `product:${ln.product_id}`);
+        if (prodQ && prodQ.status === 'failed') {
+          await db.put('pending_sync_queue', { ...prodQ, status: 'pending', last_error: null, updated_at: nowIso });
+        }
+      }
     }
   }
 
@@ -2146,12 +2938,25 @@ export async function discardPendingSyncItem(queueId: string): Promise<void> {
     }
   } else if (item.entity_type === 'product') {
     for (const other of storeItems) {
-      if (other.entity_type === 'product_variant' && other.payload?.product_id === item.entity_id) {
+      if (
+        (other.entity_type === 'product_variant' || other.entity_type === 'product_size') &&
+        other.payload?.product_id === item.entity_id
+      ) {
         await tx.store.delete(other.queue_id);
       }
     }
   }
   await tx.done;
+
+  if (item.entity_type === 'invoice') {
+    const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
+    await db.delete('offline_invoices', offId).catch(() => undefined);
+    emitMasterQueueUpdated({ storeId: item.store_id, action: 'discarded' });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { local_id: offId, discarded: true } }));
+    }
+    return;
+  }
 
   // Refresh local IndexedDB from authoritative server state so discarded failed drafts never linger
   const scope: 'parties' | 'products' =
@@ -2512,6 +3317,9 @@ export async function syncMasterDataFromSupabase(
     const prodSynced =
       !syncProducts ||
       (!prodRes.error && Array.isArray(prodRes.data) && !variantRes.error && Array.isArray(variantRes.data));
+    if (partySynced || prodSynced) {
+      void warmOfflineLedgersAndAreasCache(targetStoreId);
+    }
     return { productsCount, partiesCount, synced: partySynced && prodSynced };
   } catch (err) {
     console.warn('Could not sync master data from Supabase:', err);
@@ -2524,6 +3332,76 @@ export async function syncMasterDataFromSupabase(
   });
   inFlightMasterSyncs.set(dedupeKey, promise);
   return promise;
+}
+
+const lastOfflineCacheWarmAt = new Map<string, number>();
+
+export async function warmOfflineLedgersAndAreasCache(
+  explicitStoreId?: string,
+  force: boolean = false
+): Promise<void> {
+  if (!isSupabaseConfigured() || !supabase || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return;
+  }
+  const targetStoreId = getActiveStoreIdFallback(explicitStoreId);
+  const now = Date.now();
+  const prev = lastOfflineCacheWarmAt.get(targetStoreId) || 0;
+  if (!force && now - prev < 60_000) return;
+  lastOfflineCacheWarmAt.set(targetStoreId, now);
+
+  try {
+    const [areasRes, invRes, payRes] = await Promise.all([
+      supabase
+        .from('areas')
+        .select('id, store_id, district_id, code, name, city, assigned_salesman, route_sequence, is_active')
+        .eq('store_id', targetStoreId)
+        .is('deleted_at', null)
+        .order('name', { ascending: true }),
+      supabase
+        .from('invoices')
+        .select('*, invoice_items(*), bill_payments(*)')
+        .eq('store_id', targetStoreId)
+        .neq('status', 'VOIDED')
+        .neq('status', 'CANCELLED')
+        .or('is_converted.is.null,is_converted.eq.false')
+        .order('invoice_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500),
+      supabase
+        .from('bill_payments')
+        .select('id, store_id, invoice_id, party_id, payment_number, payment_date, amount_paise, payment_mode, reference_number, notes, created_at')
+        .eq('store_id', targetStoreId)
+        .order('payment_date', { ascending: false })
+        .limit(1000),
+    ]);
+
+    if (!areasRes.error && Array.isArray(areasRes.data)) {
+      await cacheServerAreasForOffline(
+        targetStoreId,
+        areasRes.data.map((r: any) => ({
+          id: r.id,
+          store_id: r.store_id,
+          district_id: r.district_id || undefined,
+          code: r.code || '',
+          name: r.name,
+          city: r.city || undefined,
+          assigned_salesman: r.assigned_salesman || undefined,
+          route_sequence: r.route_sequence ?? 1,
+          is_active: r.is_active !== false,
+        }))
+      );
+    }
+
+    if (!invRes.error && Array.isArray(invRes.data)) {
+      await cacheServerInvoicesForOffline(targetStoreId, invRes.data);
+    }
+
+    if (!payRes.error && Array.isArray(payRes.data)) {
+      await cacheServerPaymentsForOffline(targetStoreId, payRes.data);
+    }
+  } catch {
+    // Non-blocking background offline warm
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -2857,20 +3735,50 @@ let syncQueueChain: Promise<void> = Promise.resolve();
 
 export async function queueOfflineInvoice(payload: any, autoSync: boolean = true): Promise<string> {
   const db = await getDB();
-  const local_id = 'OFFLINE-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
+  const targetStoreId = getActiveStoreIdFallback(payload?.store_id);
+  const local_id = payload?.client_bill_id && String(payload.client_bill_id).startsWith('OFFLINE-')
+    ? String(payload.client_bill_id)
+    : 'OFFLINE-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7);
+  const idempotencyKey = isValidUUID(payload?.idempotency_key)
+    ? payload.idempotency_key
+    : generateUUID();
+  const rawInvNo = String(payload?.invoice_number || '').trim();
+  const invoiceNumber = rawInvNo.startsWith('OFFLINE-')
+    ? rawInvNo
+    : await generateNextOfflineInvoiceNumber(targetStoreId, payload?.invoice_type || 'KACCHA_ESTIMATE');
+
+  const nowIso = new Date().toISOString();
   const enrichedPayload = {
     ...payload,
-    idempotency_key: payload?.idempotency_key || generateUUID(),
+    store_id: targetStoreId,
+    invoice_number: invoiceNumber,
+    idempotency_key: idempotencyKey,
     client_bill_id: payload?.client_bill_id || local_id,
-    client_ref: payload?.client_ref || payload?.invoice_number || local_id,
+    client_ref: payload?.client_ref || invoiceNumber || local_id,
   };
   const record: OfflineInvoiceRecord = {
     local_id,
-    created_at: new Date().toISOString(),
+    created_at: nowIso,
     sync_status: 'PENDING',
     payload: enrichedPayload,
   };
   await db.put('offline_invoices', record);
+  await db.put('pending_sync_queue', {
+    queue_id: `invoice:${idempotencyKey}`,
+    store_id: targetStoreId,
+    entity_type: 'invoice',
+    entity_id: idempotencyKey,
+    entity_label: `${invoiceNumber} (${enrichedPayload.party_name || 'Counter Cash'})`,
+    payload: enrichedPayload,
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+    local_invoice: record,
+  });
+
+  emitMasterQueueUpdated({ storeId: targetStoreId, action: 'enqueued_invoice' });
 
   // Notify header sync indicator immediately
   if (typeof window !== 'undefined') {
@@ -2880,7 +3788,7 @@ export async function queueOfflineInvoice(payload: any, autoSync: boolean = true
 
   // Trigger sync in background immediately if requested and online
   if (autoSync && typeof navigator !== 'undefined' && navigator.onLine) {
-    syncPendingInvoices().then(() => {
+    syncPendingInvoices(true, targetStoreId).then(() => {
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { local_id } }));
       }
@@ -2953,6 +3861,25 @@ async function runSyncPendingInvoicesInternal(
 
   const activeStoreFilter = storeId ?? (typeof window !== 'undefined' ? localStorage.getItem('mas_active_store_id') : null);
   const db = await getDB();
+
+  let synced = 0;
+  let failed = 0;
+  const errors: string[] = [];
+  const syncedInvoices: SyncedInvoiceSummary[] = [];
+
+  // 1. Flush dependency-ordered queue first (parties -> opening bills -> products -> variants -> invoices)
+  const queueStoreTarget = activeStoreFilter || getActiveStoreIdFallback();
+  const flushRes = await flushPendingSyncQueue(queueStoreTarget, {
+    retryFailed: false,
+    silentOfflineToast: true,
+  }).catch(() => null);
+
+  if (flushRes?.syncedInvoiceSummaries && flushRes.syncedInvoiceSummaries.length > 0) {
+    synced += flushRes.syncedInvoiceSummaries.length;
+    syncedInvoices.push(...flushRes.syncedInvoiceSummaries);
+  }
+
+  // 2. Sync any remaining offline_invoices not cleared by pending_sync_queue (legacy or manual retry)
   let pending = await db.getAllFromIndex('offline_invoices', 'by-status', 'PENDING');
   if (retryFailed) {
     try {
@@ -2960,7 +3887,7 @@ async function runSyncPendingInvoicesInternal(
       if (failedList.length > 0) {
         pending = [...pending, ...failedList];
       }
-    } catch (e) {
+    } catch {
       // index query fallback
     }
   }
@@ -2969,213 +3896,54 @@ async function runSyncPendingInvoicesInternal(
     pending = pending.filter((item) => matchesOfflineInvoiceStore(item, activeStoreFilter));
   }
 
-  if (pending.length === 0) return { synced: 0, failed: 0, errors: [], syncedInvoices: [] };
-
-  let synced = 0;
-  let failed = 0;
-  const errors: string[] = [];
-  const syncedInvoices: SyncedInvoiceSummary[] = [];
-
-  const flushedStoresForInvoices = new Set<string>();
+  if (pending.length === 0) {
+    if (synced > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { synced, failed, errors, syncedInvoices } }));
+      window.dispatchEvent(new CustomEvent('mas-financial-invalidated', { detail: { synced, syncedInvoices, timestamp: Date.now() } }));
+    }
+    return { synced, failed, errors, syncedInvoices };
+  }
 
   for (const item of pending) {
     const targetStoreId = item.payload?.store_id || INITIAL_MOCK_STORE.id;
+    const idempotencyKey = item.payload?.idempotency_key || item.local_id;
     try {
-      // Flush dependency-ordered pending master records (parties/items/variants) before invoice RPC
-      if (!flushedStoresForInvoices.has(targetStoreId)) {
-        flushedStoresForInvoices.add(targetStoreId);
-        await flushPendingSyncQueue(targetStoreId, { silentOfflineToast: true }).catch(() => undefined);
+      const summary = await syncOfflineInvoicePayload(targetStoreId, item.payload, item.local_id);
+      await db.delete('pending_sync_queue', `invoice:${summary.idempotency_key}`).catch(() => undefined);
+      if (isValidUUID(idempotencyKey)) {
+        await db.delete('pending_sync_queue', `invoice:${idempotencyKey}`).catch(() => undefined);
       }
-
-      // 0. Ensure stable idempotency keys & client_ref exist BEFORE calling RPC (protects retries)
-      const idempotencyKey = item.payload?.idempotency_key || item.local_id;
-      const clientBillId = item.payload?.client_bill_id || item.local_id;
-      const clientRef = item.payload?.client_ref || item.payload?.invoice_number || item.local_id;
-      if (
-        !item.payload?.idempotency_key ||
-        !item.payload?.client_bill_id ||
-        !item.payload?.client_ref
-      ) {
-        item.payload = {
-          ...item.payload,
-          idempotency_key: idempotencyKey,
-          client_bill_id: clientBillId,
-          client_ref: clientRef,
-        };
-        await db.put('offline_invoices', item);
-      }
-
-      // 1. Ensure billed products belong to targetStoreId (skip redundant cross-store upsert)
-      if (item.payload && Array.isArray(item.payload.items)) {
-        for (const it of item.payload.items) {
-          if (it.variant_id && !isValidUUID(it.variant_id)) it.variant_id = null;
-          if (it.size_id && !isValidUUID(it.size_id)) it.size_id = null;
-
-          if (isValidUUID(it.product_id)) {
-            const { data: prodExists } = await supabase
-              .from('products')
-              .select('id')
-              .eq('id', it.product_id)
-              .eq('store_id', targetStoreId)
-              .maybeSingle();
-
-            if (!prodExists) {
-              const localProd = await db.get('products', it.product_id);
-              if (
-                localProd &&
-                isValidUUID(localProd.id) &&
-                (!localProd.store_id || localProd.store_id === targetStoreId)
-              ) {
-                const { error: prodSyncErr } = await supabase.from('products').upsert({
-                  id: localProd.id,
-                  store_id: targetStoreId,
-                  item_code: localProd.item_code || localProd.sku || null,
-                  sku: localProd.item_code || localProd.sku,
-                  name: localProd.name,
-                  hsn_code: localProd.hsn_code || '85390000',
-                  gst_rate: localProd.gst_rate ?? 18,
-                  base_uom_id:
-                    localProd.base_uom_id && localProd.base_uom_id.length === 36
-                      ? localProd.base_uom_id
-                      : getUomIdByCode(localProd.base_uom_code),
-                  current_stock_base_qty: Math.max(0, localProd.current_stock_base_qty),
-                  is_active: true,
-                }, { onConflict: 'id' });
-                if (prodSyncErr) {
-                  throw new Error(`Offline invoice product sync failed: ${formatSupabaseError(prodSyncErr)}`);
-                }
-
-                const targetVarId = isValidUUID(it.variant_id)
-                  ? it.variant_id
-                  : isValidUUID(it.size_id)
-                  ? it.size_id
-                  : null;
-                if (targetVarId && localProd.variants) {
-                  const localVar = localProd.variants.find((v) => v.id === targetVarId);
-                  if (localVar && isValidUUID(localVar.id)) {
-                    const { error: varSyncErr } = await supabase.from('product_variants').upsert({
-                      id: localVar.id,
-                      store_id: targetStoreId,
-                      product_id: localProd.id,
-                      variant_code: localVar.variant_code || localVar.sku || null,
-                      variant_type: localVar.variant_type || 'Standard',
-                      size: localVar.size || 'Standard',
-                      uom: localVar.uom || localProd.base_uom_code || 'PCS',
-                      sku: localVar.variant_code || localVar.sku || null,
-                      hsn_code: localVar.hsn_code || localProd.hsn_code || '',
-                      gst_rate: localVar.gst_rate ?? localProd.gst_rate ?? 0,
-                      purchase_rate_paise: localVar.purchase_rate_paise || 0,
-                      taxable_rate_paise: localVar.taxable_rate_paise || 0,
-                      memo_rate_paise: localVar.memo_rate_paise || 0,
-                      current_stock_base_qty: Math.max(0, localVar.current_stock_base_qty),
-                    }, { onConflict: 'id' });
-                    if (varSyncErr) {
-                      throw new Error(`Offline invoice variant sync failed: ${formatSupabaseError(varSyncErr)}`);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // 2. Ensure customer party belongs to targetStoreId (repair cross-store Counter Cash placeholder if needed)
-      if (item.payload && item.payload.party_id && isValidUUID(item.payload.party_id)) {
-        const isCounterCashHint =
-          item.payload.party_id === 'f0000000-0000-0000-0000-000000000003' ||
-          /^(CASH-COUNTER|CUST-CASH)$/i.test(String(item.payload.party_code || '')) ||
-          /^counter\s+cash(\s+customer)?$/i.test(String(item.payload.party_name || '').trim()) ||
-          /^walk-?in\s+counter\s+customer$/i.test(String(item.payload.party_name || '').trim());
-
-        const { data: existingPartyForStore } = await supabase
-          .from('parties')
-          .select('id')
-          .eq('id', item.payload.party_id)
-          .eq('store_id', targetStoreId)
-          .maybeSingle();
-
-        if (!existingPartyForStore) {
-          if (isCounterCashHint) {
-            const storeCashPartyId = await resolveStoreCounterCashPartyId(targetStoreId);
-            if (storeCashPartyId) {
-              item.payload = {
-                ...item.payload,
-                party_id: storeCashPartyId,
-                party_code: item.payload.party_code || 'CASH-COUNTER',
-                party_name: item.payload.party_name || 'Counter Cash Customer',
-              };
-              await db.put('offline_invoices', item);
-            }
-          } else {
-            const localParty = await db.get('parties', item.payload.party_id);
-            if (localParty && (!localParty.store_id || localParty.store_id === targetStoreId)) {
-              const { error: partySyncErr } = await supabase.from('parties').upsert({
-                id: localParty.id,
-                store_id: targetStoreId,
-                code: localParty.code,
-                name: localParty.name,
-                trade_name: localParty.trade_name || localParty.name,
-                party_type: localParty.party_type || 'CUSTOMER',
-                phone: localParty.phone || null,
-                gstin: localParty.gstin || null,
-                district_id: isValidUUID(localParty.district_id) ? localParty.district_id : null,
-                district_name: localParty.district_name || null,
-                area_id: isValidUUID(localParty.area_id) ? localParty.area_id : null,
-                area_name: localParty.area_name || null,
-                credit_limit_days: localParty.credit_limit_days || 0,
-                credit_limit_paise: localParty.credit_limit_paise || 0,
-                current_balance_paise: localParty.current_balance_paise || 0,
-                state_code: localParty.state_code || '27',
-              }, { onConflict: 'id' });
-              if (partySyncErr) {
-                throw new Error(`Offline invoice party sync failed: ${formatSupabaseError(partySyncErr)}`);
-              }
-            }
-          }
-        }
-      }
-
-      // 3. Execute ACID atomic invoice stored procedure (server assigns authoritative sequential number)
-      const { data, error } = await supabase.rpc('create_invoice_atomic', {
-        p_payload: item.payload,
-      });
-
-      if (error) {
-        item.last_sync_error = {
-          code: error.code,
-          message: error.message || 'RPC invocation failed',
-          details: error.details,
-          hint: error.hint,
-        };
-        throw new Error(
-          `${error.code ? `[${error.code}] ` : ''}${error.message || error.details || error.hint || JSON.stringify(error)}`
-        );
-      }
-
-      // Immediately delete synced bill from IndexedDB so it never lingers with an outdated preview number
-      await db.delete('offline_invoices', item.local_id);
       synced++;
       syncedInvoices.push({
-        local_id: item.local_id,
-        invoice_id: data?.invoice_id,
-        server_invoice_number: data?.invoice_number || item.payload?.invoice_number || item.local_id,
-        client_ref: clientRef,
+        local_id: summary.local_id,
+        invoice_id: summary.invoice_id,
+        server_invoice_number: summary.server_invoice_number,
+        client_ref: summary.client_ref,
       });
     } catch (err: any) {
-      const errMsg = err?.message || err?.details || err?.hint || String(err);
+      const formatted = formatUserError(err);
+      const errMsg = formatted.message || err?.message || String(err);
       console.error(`Failed to sync invoice ${item.local_id}:`, errMsg);
       item.sync_status = 'FAILED';
       item.error_message = errMsg;
-      if (!item.last_sync_error) {
-        item.last_sync_error = {
-          code: err?.code || 'ERR_SYNC',
-          message: errMsg,
-          details: err?.details,
-          hint: err?.hint,
-        };
-      }
+      item.last_sync_error = {
+        code: err?.code || 'ERR_SYNC',
+        message: errMsg,
+        details: err?.details,
+        hint: err?.hint,
+      };
       await db.put('offline_invoices', item);
+      if (isValidUUID(idempotencyKey)) {
+        const qItem = await db.get('pending_sync_queue', `invoice:${idempotencyKey}`).catch(() => undefined);
+        if (qItem) {
+          await db.put('pending_sync_queue', {
+            ...qItem,
+            status: 'failed',
+            last_error: errMsg,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      }
       failed++;
       errors.push(`${item.payload?.invoice_number || item.local_id}: ${errMsg}`);
     }
@@ -3227,6 +3995,19 @@ export async function retrySyncOfflineInvoice(local_id: string): Promise<{ succe
     item.last_sync_error = undefined;
     await db.put('offline_invoices', item);
 
+    const idemKey = item.payload?.idempotency_key || item.local_id;
+    if (isValidUUID(idemKey)) {
+      const qRec = await db.get('pending_sync_queue', `invoice:${idemKey}`).catch(() => undefined);
+      if (qRec) {
+        await db.put('pending_sync_queue', {
+          ...qRec,
+          status: 'pending',
+          last_error: null,
+          updated_at: new Date().toISOString(),
+        });
+      }
+    }
+
     const result = await syncPendingInvoices(true, item.payload?.store_id || undefined);
     const matchedSuccess = result.syncedInvoices.find((s) => s.local_id === local_id);
     if (matchedSuccess) {
@@ -3270,6 +4051,20 @@ export async function repairAndRetryAllOfflineInvoices(storeId?: string | null):
         item.error_message = undefined;
         item.last_sync_error = undefined;
         await db.put('offline_invoices', item);
+
+        const idemKey = item.payload?.idempotency_key || item.local_id;
+        if (isValidUUID(idemKey)) {
+          const qRec = await db.get('pending_sync_queue', `invoice:${idemKey}`).catch(() => undefined);
+          if (qRec) {
+            await db.put('pending_sync_queue', {
+              ...qRec,
+              payload: item.payload,
+              status: 'pending',
+              last_error: null,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
       }
     }
 
@@ -3290,6 +4085,10 @@ export async function discardAllFailedOfflineInvoices(storeId?: string | null): 
       if (storeId && !matchesOfflineInvoiceStore(item, storeId)) continue;
       if (item.sync_status === 'FAILED') {
         await db.delete('offline_invoices', item.local_id);
+        const idemKey = item.payload?.idempotency_key || item.local_id;
+        if (isValidUUID(idemKey)) {
+          await db.delete('pending_sync_queue', `invoice:${idemKey}`).catch(() => undefined);
+        }
         discardedCount++;
       }
     }
@@ -3307,7 +4106,12 @@ export async function discardAllFailedOfflineInvoices(storeId?: string | null): 
 export async function discardOfflineInvoice(local_id: string): Promise<void> {
   try {
     const db = await getDB();
+    const existing = await db.get('offline_invoices', local_id).catch(() => undefined);
     await db.delete('offline_invoices', local_id);
+    const idemKey = existing?.payload?.idempotency_key || local_id;
+    if (isValidUUID(idemKey)) {
+      await db.delete('pending_sync_queue', `invoice:${idemKey}`).catch(() => undefined);
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { local_id, discarded: true } }));
     }

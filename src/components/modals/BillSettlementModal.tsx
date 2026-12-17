@@ -72,7 +72,9 @@ export default function BillSettlementModal({
               .select('id, invoice_number, invoice_date, due_date, invoice_type, grand_total_paise, total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise')
               .eq('store_id', activeStoreId)
               .eq('party_id', partyId)
-              .eq('is_deleted', false)
+              .neq('status', 'VOIDED')
+              .neq('status', 'CANCELLED')
+              .or('is_converted.is.null,is_converted.eq.false')
               .gt('balance_amount_paise', 0)
               .order('invoice_date', { ascending: true }),
             supabase

@@ -60,7 +60,8 @@ function CreditNotesPageContent() {
           .select('id, invoice_number, party_id')
           .eq('store_id', activeStoreId)
           .eq('invoice_type', 'PAKKA_GST')
-          .eq('is_deleted', false)
+          .neq('status', 'VOIDED')
+          .neq('status', 'CANCELLED')
           .order('invoice_date', { ascending: false })
           .limit(50),
       ]);

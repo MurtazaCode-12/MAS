@@ -10,6 +10,27 @@
     "core:window:allow-hide",
     "updater:default",
     "process:default",
-    "opener:default"
+    "opener:default",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [
+        { "path": "$APPLOCALDATA/backups" },
+        { "path": "$APPLOCALDATA/backups/**" }
+      ]
+    },
+    "fs:default",
+    "fs:allow-mkdir",
+    "fs:allow-read-dir",
+    "fs:allow-read-text-file",
+    "fs:allow-write-text-file",
+    "fs:allow-remove",
+    "fs:allow-exists",
+    {
+      "identifier": "fs:scope",
+      "allow": [
+        { "path": "$APPLOCALDATA/backups" },
+        { "path": "$APPLOCALDATA/backups/**" }
+      ]
+    }
   ]
 }

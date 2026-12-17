@@ -8,6 +8,7 @@ import { useVirtualList } from '@/hooks/useVirtualWindow';
 import { useMasterData } from '@/context/MasterDataContext';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { formatUserError, isNetworkOfflineError } from '@/lib/format-user-error';
+import { runLocalStoreBackup } from '@/lib/local-backup';
 import { itemSchema, bulkImportRowSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
@@ -1196,6 +1197,13 @@ function StockPageContent() {
     let committedSoFar = 0;
 
     try {
+      // Save automatic Pre-Bulk-Import safety snapshot before writing batches
+      await runLocalStoreBackup({
+        storeId: activeStore.id,
+        storeName: activeStore.trade_name || activeStore.name || 'MAS Store',
+        trigger: 'PRE_BULK_IMPORT',
+      }).catch(() => undefined);
+
       for (let bIdx = 0; bIdx < chunks.length; bIdx++) {
         const chunk = chunks[bIdx];
         setBulkImportProgress({

@@ -15,7 +15,13 @@ import { useStaffRole } from '@/context/StaffRoleContext';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
 import { formatUserError } from '@/lib/format-user-error';
-import { getCachedParties } from '@/lib/offline-store';
+import {
+  cacheServerAreasForOffline,
+  cacheServerInvoicesForOffline,
+  getOfflineLedgerDataset,
+  isNetworkOfflineError,
+  mergePendingOfflineInvoicesForLedger,
+} from '@/lib/offline-store';
 import {
   computeSalespersonLedgerSummary,
   isEffectiveLedgerVoucher,
@@ -68,43 +74,78 @@ function SalespersonLedgerContent() {
       parties: LedgerPartyInput[];
       invoices: LedgerInvoiceInput[];
     }> => {
-      const cachedParties = await getCachedParties();
-      if (!isSupabaseConfigured() || !supabase) {
+      const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (isOfflineNow || !isSupabaseConfigured() || !supabase) {
+        const offlineDs = await getOfflineLedgerDataset(storeId);
         return {
-          areas: [],
-          parties: cachedParties,
-          invoices: [],
+          areas: offlineDs.areas,
+          parties: offlineDs.parties as LedgerPartyInput[],
+          invoices: offlineDs.invoices as LedgerInvoiceInput[],
         };
       }
 
-      const [areasRes, partiesRes, invoicesRes] = await Promise.all([
-        supabase
-          .from('areas')
-          .select('id, name')
-          .eq('store_id', storeId),
-        supabase
-          .from('parties')
-          .select('id, name, code, ac_code, phone, whatsapp_no, area_id, area_name, district_name, salesperson_id, salesperson_name, opening_balance_paise, current_balance_paise')
-          .eq('store_id', storeId)
-          .eq('is_active', true)
-          .is('deleted_at', null),
-        supabase
-          .from('invoices')
-          .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at')
-          .eq('store_id', storeId)
-          .is('deleted_at', null)
-          .order('invoice_date', { ascending: false }),
-      ]);
+      try {
+        const [areasRes, partiesRes, invoicesRes] = await Promise.all([
+          supabase
+            .from('areas')
+            .select('id, store_id, code, name, is_active')
+            .eq('store_id', storeId),
+          supabase
+            .from('parties')
+            .select('id, name, code, ac_code, phone, whatsapp_no, area_id, area_name, district_name, salesperson_id, salesperson_name, opening_balance_paise, current_balance_paise')
+            .eq('store_id', storeId)
+            .eq('is_active', true)
+            .is('deleted_at', null),
+          supabase
+            .from('invoices')
+            .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at, idempotency_key')
+            .eq('store_id', storeId)
+            .neq('status', 'VOIDED')
+            .neq('status', 'CANCELLED')
+            .or('is_converted.is.null,is_converted.eq.false')
+            .order('invoice_date', { ascending: false }),
+        ]);
 
-      if (areasRes.error) throw areasRes.error;
-      if (partiesRes.error) throw partiesRes.error;
-      if (invoicesRes.error) throw invoicesRes.error;
+        if (areasRes.error) throw areasRes.error;
+        if (partiesRes.error) throw partiesRes.error;
+        if (invoicesRes.error) throw invoicesRes.error;
 
-      return {
-        areas: (areasRes.data || []) as AreaRow[],
-        parties: (partiesRes.data || []) as LedgerPartyInput[],
-        invoices: (invoicesRes.data || []) as LedgerInvoiceInput[],
-      };
+        const dbAreas = (areasRes.data || []) as AreaRow[];
+        const dbInvoices = (invoicesRes.data || []) as LedgerInvoiceInput[];
+
+        void cacheServerAreasForOffline(
+          storeId,
+          (areasRes.data || []).map((a: any) => ({
+            id: a.id,
+            store_id: a.store_id || storeId,
+            code: a.code || '',
+            name: a.name,
+            is_active: a.is_active !== false,
+          }))
+        );
+        void cacheServerInvoicesForOffline(storeId, dbInvoices);
+
+        const mergedInvoices = (await mergePendingOfflineInvoicesForLedger(
+          storeId,
+          dbInvoices
+        )) as LedgerInvoiceInput[];
+
+        return {
+          areas: dbAreas,
+          parties: (partiesRes.data || []) as LedgerPartyInput[],
+          invoices: mergedInvoices,
+        };
+      } catch (err) {
+        if (isNetworkOfflineError(err) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          const offlineDs = await getOfflineLedgerDataset(storeId);
+          return {
+            areas: offlineDs.areas,
+            parties: offlineDs.parties as LedgerPartyInput[],
+            invoices: offlineDs.invoices as LedgerInvoiceInput[],
+          };
+        }
+        throw err;
+      }
     },
     staleTime: 30_000,
   });

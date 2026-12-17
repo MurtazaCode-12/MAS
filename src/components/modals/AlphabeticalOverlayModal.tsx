@@ -1201,6 +1201,7 @@ export default function AlphabeticalOverlayModal({
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation?.();
           handleBackToParents();
           return;
         }
@@ -1297,6 +1298,7 @@ export default function AlphabeticalOverlayModal({
         if (e.key === 'Enter') {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation?.();
           const chosen = displayedVariants[variantActiveIndex];
           if (chosen) {
             onSelectItem?.(chosen);
@@ -1356,6 +1358,7 @@ export default function AlphabeticalOverlayModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         if (lockError) {
           setLockError(null);
           return;
@@ -1444,12 +1447,14 @@ export default function AlphabeticalOverlayModal({
       if (e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
 
         const now = Date.now();
         if (
           lastEmptyEnterTimeRef &&
           lastEmptyEnterTimeRef.current !== null &&
-          now - lastEmptyEnterTimeRef.current <= 400 &&
+          now - lastEmptyEnterTimeRef.current <= 700 &&
+          filterQuery.trim() === '' &&
           onDoubleEnterExit
         ) {
           lastEmptyEnterTimeRef.current = null;
@@ -1748,7 +1753,7 @@ export default function AlphabeticalOverlayModal({
                       setStep2FilterQuery(e.target.value);
                       setVariantActiveIndex(0);
                     }}
-                    placeholder="Filter type, size, var code..."
+                    placeholder="Filter by type or size..."
                     className="h-10 w-full pl-9 pr-14 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
                   />
                   {step2FilterQuery && (
@@ -1942,7 +1947,7 @@ export default function AlphabeticalOverlayModal({
                   placeholder={
                     type === 'CUSTOMER'
                       ? 'Type / click to filter customers or press A-Z anywhere to jump...'
-                      : 'Search parent product, variant code, type/size, HSN or SKU (press / to focus)...'
+                      : 'Search parent product, type/size or HSN (press / to focus)...'
                   }
                   className="w-full h-[46px] pl-10 pr-24 bg-white border border-slate-300 rounded-lg text-[16px] font-medium text-[#0F172A] mas-focus-ring"
                 />

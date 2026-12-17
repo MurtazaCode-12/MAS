@@ -80,6 +80,7 @@ const STATIC_PAGES = [
 
   // 6. Settings & Admin
   { title: 'Company Profile & Shop Settings', path: '/admin', subtitle: 'Legal branding, GSTIN, invoice prefixes & bank A/c', icon: Settings, hub: 'Settings & Admin' },
+  { title: 'Local Backups (3-Copy Rolling)', path: '/settings/backups', subtitle: 'Daily & pre-bulk offline snapshots + JSON restore', icon: Package, hub: 'Settings & Admin' },
   { title: 'Staff Logins & Role Permissions (RBAC)', path: '/staff', subtitle: 'Cashier logins, PIN override & permission toggles', icon: Users, hub: 'Settings & Admin' },
   { title: 'Full Company Backup (JSON & Excel)', path: '/admin#backup', subtitle: '1-click client-side export of entire organization', icon: Package, hub: 'Settings & Admin' },
   { title: 'Pending Approvals Queue', path: '/approvals', subtitle: 'Rate, discount & expense approval requests', icon: FileCheck, hub: 'Settings & Admin' },

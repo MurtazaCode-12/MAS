@@ -67,6 +67,15 @@ export default function CheckoutBillModal({
   }, [invoiceType]);
 
   useEffect(() => {
+    // Keep cash input synced cleanly unless manually edited/partial
+    if (initialCashTendered && Number(initialCashTendered) > 0) {
+      setCashTendered(initialCashTendered);
+    } else {
+      setCashTendered(toRupees(data.totalPaise).toString());
+    }
+  }, [initialCashTendered, data.totalPaise]);
+
+  useEffect(() => {
     // Focus cash input if cash mode, select text for immediate entry
     if (paymentMode === 'CASH') {
       cashInputRef.current?.focus();
@@ -74,7 +83,7 @@ export default function CheckoutBillModal({
     }
   }, [paymentMode]);
 
-  const handleConfirm = async () => {
+  const handleConfirm = React.useCallback(async () => {
     if (isProcessing) return;
     setIsProcessing(true);
     try {
@@ -82,16 +91,36 @@ export default function CheckoutBillModal({
     } finally {
       setIsProcessing(false);
     }
-  };
+  }, [isProcessing, onConfirmAndPrint, paymentMode, tenderedPaise, printTarget]);
+
+  useEffect(() => {
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        onClose();
+      } else if (e.key === 'Enter' && !isProcessing) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        void handleConfirm();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [onClose, isProcessing, handleConfirm]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
     } else if (e.key === 'Enter' && !isProcessing) {
       // If pressing Enter inside inputs, trigger checkout
       e.preventDefault();
-      handleConfirm();
+      e.stopPropagation();
+      void handleConfirm();
     }
   };
 
@@ -273,14 +302,24 @@ export default function CheckoutBillModal({
                   <span>+{formatINR(data.packingChargesPaise)}</span>
                 </div>
               ) : null}
-              <div className="flex justify-between text-slate-600">
-                <span>Taxable Value:</span>
-                <span>{formatINR(data.taxablePaise)}</span>
-              </div>
-              <div className="flex justify-between text-slate-500 text-[11px]">
-                <span>Taxes (CGST+SGST):</span>
-                <span>{formatINR((data.cgstPaise || 0) + (data.sgstPaise || 0) + (data.igstPaise || 0))}</span>
-              </div>
+              {invoiceType === 'PAKKA_GST' && (
+                <>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Taxable Value:</span>
+                    <span>{formatINR(data.taxablePaise)}</span>
+                  </div>
+                  <div className="flex justify-between text-slate-500 text-[11px]">
+                    <span>{data.igstPaise > 0 ? 'Taxes (IGST):' : 'Taxes (CGST+SGST):'}</span>
+                    <span>{formatINR((data.cgstPaise || 0) + (data.sgstPaise || 0) + (data.igstPaise || 0))}</span>
+                  </div>
+                </>
+              )}
+              {tenderedPaise > 0 && tenderedPaise < data.totalPaise && (
+                <div className="flex justify-between text-amber-700 font-semibold pt-1 border-t border-slate-100">
+                  <span>Balance Due:</span>
+                  <span>{formatINR(data.totalPaise - tenderedPaise)}</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -376,9 +415,17 @@ export default function CheckoutBillModal({
                     placeholder="0"
                   />
                   <div className="flex justify-between items-center pt-1 border-t border-slate-200">
-                    <span className="text-xs font-semibold text-slate-600">Return Change:</span>
-                    <span className="text-base font-bold font-mono text-emerald-700">
-                      {formatINR(changePaise)}
+                    <span className="text-xs font-semibold text-slate-600">
+                      {tenderedPaise > 0 && tenderedPaise < data.totalPaise ? 'Balance Due:' : 'Return Change:'}
+                    </span>
+                    <span
+                      className={`text-base font-bold font-mono ${
+                        tenderedPaise > 0 && tenderedPaise < data.totalPaise ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {tenderedPaise > 0 && tenderedPaise < data.totalPaise
+                        ? formatINR(data.totalPaise - tenderedPaise)
+                        : formatINR(changePaise)}
                     </span>
                   </div>
                 </div>

@@ -43,6 +43,7 @@ export default function WhatsAppMultiNumberModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         onClose();
       }
     };

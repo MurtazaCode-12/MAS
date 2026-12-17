@@ -116,7 +116,9 @@ function AgingAnalysisPageContent() {
             .from('invoices')
             .select('id, invoice_number, invoice_date, due_date, invoice_type, party_id, subtotal_paise, discount_paise, taxable_paise, cgst_paise, sgst_paise, igst_paise, round_off_paise, freight_charges_paise, packing_charges_paise, grand_total_paise, total_paise, paid_amount_paise, balance_amount_paise, balance_due_paise, payment_status, party:parties(id, name, legal_name, gstin, office_address, billing_address, address_line1, city, state, state_code, pincode, code, ac_code, phone, whatsapp_no, email, contacts_json, followup_days, credit_days, credit_limit_days), invoice_items(*)')
             .eq('store_id', activeStoreId)
-            .eq('is_deleted', false)
+            .neq('status', 'VOIDED')
+            .neq('status', 'CANCELLED')
+            .or('is_converted.is.null,is_converted.eq.false')
             .gt('balance_amount_paise', 0)
             .order('invoice_date', { ascending: true }),
           supabase

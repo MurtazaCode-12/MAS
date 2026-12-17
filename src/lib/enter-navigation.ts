@@ -1,170 +1,265 @@
-import type React from 'react';
+'use client';
 
 export interface EnterNavigationOptions {
   /** Explicit override indicating a modal/popover/dropdown is open */
   hasOpenOverlay?: boolean;
-  /** Called if Enter reaches the last focusable field before any submit button */
-  onReachEnd?: () => void;
+  /** Optional hook invoked right after moving focus to the next field */
+  onAfterFocus?: (nextEl: HTMLElement) => void;
 }
 
-const SKIP_INPUT_TYPES = new Set(['hidden', 'file', 'reset']);
-
-/**
- * Pure predicate deciding whether a DOM-like element can receive Enter-focus advance.
- * Exported for deterministic unit tests as well as runtime navigation.
- */
-export function isEligibleEnterControl(el: {
+export interface EnterNavigableElement {
   tagName?: string;
   type?: string;
   disabled?: boolean;
   readOnly?: boolean;
   hidden?: boolean;
   tabIndex?: number;
-  getAttribute?: (name: string) => string | null;
+  offsetParent?: Element | null;
   style?: { display?: string; visibility?: string };
-  closest?: (selector: string) => unknown;
-  offsetParent?: unknown;
+  getAttribute?: (name: string) => string | null;
+  closest?: (selector: string) => Element | null;
   getClientRects?: () => { length: number };
-}): boolean {
-  if (!el || el.disabled) return false;
-  if (typeof el.tabIndex === 'number' && el.tabIndex < 0) return false;
-  if (el.hidden) return false;
+  focus?: () => void;
+  select?: () => void;
+}
 
-  const tag = String(el.tagName || '').toUpperCase();
-  const type = String(el.type || '').toLowerCase();
+export const ORDERED_FIELD_SELECTOR =
+  'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([disabled]):not([readonly]), textarea:not([disabled]):not([readonly])';
 
-  if (tag === 'INPUT' && SKIP_INPUT_TYPES.has(type)) return false;
-  if ((tag === 'INPUT' || tag === 'TEXTAREA') && el.readOnly) {
-    if (el.getAttribute?.('data-enter-allow-readonly') !== 'true') return false;
-  }
+const SKIP_INPUT_TYPES = new Set([
+  'hidden',
+  'checkbox',
+  'radio',
+  'file',
+  'submit',
+  'button',
+  'reset',
+  'image',
+]);
 
-  if (el.getAttribute?.('aria-disabled') === 'true') return false;
-  if (el.getAttribute?.('data-enter-skip') === 'true') return false;
+function isVisibleControl(el: EnterNavigableElement | null | undefined): boolean {
+  if (!el || el.hidden) return false;
   if (el.style?.display === 'none' || el.style?.visibility === 'hidden') return false;
-
-  if (el.closest && el.closest('[hidden], [aria-hidden="true"], [data-enter-skip-group="true"]')) {
-    return false;
+  if (typeof HTMLElement !== 'undefined' && el instanceof HTMLElement) {
+    if (el.offsetParent === null && (!el.getClientRects || el.getClientRects().length === 0)) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computed = window.getComputedStyle(el);
+      if (computed.display === 'none' || computed.visibility === 'hidden') {
+        return false;
+      }
+    }
   }
-
-  // In real browsers, skip display:none ancestors cleanly when layout engine is present
-  if (typeof el.getClientRects === 'function' && el.offsetParent === null) {
-    // Allow position:fixed controls (like Bottom Action Bar buttons!) that still have rects
-    const rects = el.getClientRects();
-    if (!rects || rects.length === 0) return false;
-  }
-
   return true;
 }
 
 /**
- * Pure index resolver given ordered focusable controls and the current active element.
+ * Returns true for visible, enabled data-entry controls eligible for unified Enter navigation:
+ * - Text/number/date/tel/email/password inputs (including AutoCompleteInput fields; excluding hidden, checkbox, radio, file, readOnly)
+ * - <textarea> (plain Enter advances; Shift+Enter inserts newline)
+ * Strictly excludes helper buttons and elements marked [data-enter-skip="true"] or [data-enter-ignore="true"].
  */
-export function findNextEnterTarget<T>(controls: T[], current: T | null): T | null {
-  if (!controls || controls.length === 0) return null;
-  if (!current) return controls[0] ?? null;
-  const idx = controls.indexOf(current);
-  if (idx === -1) return controls[0] ?? null;
-  if (idx + 1 < controls.length) return controls[idx + 1] ?? null;
-  return null;
-}
+export function isEligibleEnterControl(el: EnterNavigableElement | null | undefined): boolean {
+  if (!el) return false;
+  if (el.disabled || el.hidden) return false;
+  if (typeof el.tabIndex === 'number' && el.tabIndex < 0) return false;
 
-/**
- * Returns true if any modal/dialog/listbox/dropdown popup is currently open on screen
- * or on the active control, meaning Enter must select/confirm instead of advancing focus.
- */
-export function hasActiveNavigationOverlay(
-  target: HTMLElement | null,
-  container?: HTMLElement | null,
-  explicitOpen?: boolean
-): boolean {
-  if (explicitOpen) return true;
-  if (target) {
-    if (target.getAttribute('aria-expanded') === 'true') return true;
-    if (target.closest('[role="listbox"], [role="menu"], [data-enter-dropdown-open="true"]')) {
-      return true;
-    }
+  if (
+    el.getAttribute?.('data-enter-skip') === 'true' ||
+    el.getAttribute?.('data-enter-ignore') === 'true' ||
+    Boolean(el.closest?.('[data-enter-skip="true"], [data-enter-ignore="true"]'))
+  ) {
+    return false;
   }
-  if (typeof document === 'undefined') return false;
-  const openNodes = document.querySelectorAll(
-    '[role="dialog"], [role="listbox"], [role="menu"], [data-enter-dropdown-open="true"]'
-  );
-  for (const node of Array.from(openNodes)) {
-    if (container && node === container) continue;
-    // Ignore hidden closed dialogs
-    const htmlNode = node as HTMLElement;
-    if (htmlNode.hidden || htmlNode.style?.display === 'none') continue;
-    if (typeof htmlNode.getClientRects === 'function' && htmlNode.getClientRects().length === 0) continue;
+
+  const tag = (el.tagName || '').toUpperCase();
+
+  if (tag === 'INPUT') {
+    const inputType = (el.type || 'text').toLowerCase();
+    if (SKIP_INPUT_TYPES.has(inputType)) return false;
+    if (el.readOnly) return false;
     return true;
   }
+
+  if (tag === 'TEXTAREA') {
+    return !el.readOnly;
+  }
+
   return false;
 }
 
 /**
- * Shared Keyboard Enter Navigator across MAS forms (Parties, Items, Billing).
- * - Plain Enter advances to the next enabled, visible, editable control in DOM order.
- * - Textarea: Shift+Enter inserts newline; plain Enter moves to next field.
- * - Immediately yields on submit buttons, links, data-enter-ignore, or open modals/dropdowns.
+ * Returns true if any modal/dialog or open searchable dropdown overlay is active so Enter
+ * yields cleanly to option selection or dialog handling instead of advancing fields behind it.
  */
-export function handleFormEnterKey(
-  e: React.KeyboardEvent<HTMLElement>,
+export function hasActiveNavigationOverlay(
+  target: EnterNavigableElement | null,
+  container?: HTMLElement | null
+): boolean {
+  if (target) {
+    if (
+      target.getAttribute?.('aria-expanded') === 'true' ||
+      target.getAttribute?.('data-dropdown-open') === 'true' ||
+      target.getAttribute?.('data-enter-dropdown-open') === 'true'
+    ) {
+      return true;
+    }
+    if (
+      target.closest?.(
+        '[role="dialog"], [aria-modal="true"], [role="listbox"], [role="menu"], [data-dropdown-open="true"], [data-enter-dropdown-open="true"]'
+      )
+    ) {
+      return true;
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    const activeDialog = document.querySelector('[role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])');
+    if (activeDialog) return true;
+  }
+
+  const scope: ParentNode | null = container || (typeof document !== 'undefined' ? document : null);
+  if (scope && typeof scope.querySelector === 'function') {
+    const openDropdown = scope.querySelector(
+      '[data-dropdown-open="true"], [data-enter-dropdown-open="true"], [data-enter-field="true"][aria-expanded="true"], [role="combobox"][aria-expanded="true"], [role="listbox"]:not([hidden]), [role="menu"]:not([hidden])'
+    );
+    if (openDropdown) return true;
+  }
+
+  return false;
+}
+
+export function getOrderedEnterControls(container?: HTMLElement | null): HTMLElement[] {
+  const scope: ParentNode | null = container || (typeof document !== 'undefined' ? document : null);
+  if (!scope || typeof scope.querySelectorAll !== 'function') return [];
+
+  return Array.from(scope.querySelectorAll<HTMLElement>(ORDERED_FIELD_SELECTOR)).filter(
+    (el) => isEligibleEnterControl(el) && isVisibleControl(el)
+  );
+}
+
+export function findNextEnterTarget<T>(elements: T[], current: T | null | undefined): T | null {
+  if (!current || elements.length === 0) return null;
+  const idx = elements.indexOf(current);
+  if (idx < 0 || idx + 1 >= elements.length) return null;
+  return elements[idx + 1] ?? null;
+}
+
+export function findPrevEnterTarget<T>(elements: T[], current: T | null | undefined): T | null {
+  if (!current || elements.length === 0) return null;
+  const idx = elements.indexOf(current);
+  if (idx <= 0) return null;
+  return elements[idx - 1] ?? null;
+}
+
+function focusControl(el: HTMLElement | null, options?: EnterNavigationOptions): HTMLElement | null {
+  if (!el || typeof el.focus !== 'function') return null;
+  el.focus();
+  if (el.tagName.toUpperCase() === 'INPUT') {
+    const input = el as HTMLInputElement;
+    if (typeof input.select === 'function') {
+      try {
+        input.select();
+      } catch {
+        // Some HTML5 input types (e.g., date/time) do not support selection ranges
+      }
+    }
+  }
+  options?.onAfterFocus?.(el);
+  return el;
+}
+
+/**
+ * Advances keyboard focus to the next visible, enabled data field inside containerEl (or closest form).
+ */
+export function focusNextEnterField(
+  currentEl: EnterNavigableElement | null | undefined,
   containerEl?: HTMLElement | null,
   options?: EnterNavigationOptions
-): void {
-  if (e.key !== 'Enter') return;
-  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
-  const nativeEvt = e.nativeEvent as KeyboardEvent | undefined;
-  if (nativeEvt?.isComposing) return;
+): HTMLElement | null {
+  if (!currentEl) return null;
+  const scope =
+    containerEl ||
+    ((currentEl.closest?.('[data-enter-container="true"], form') as HTMLElement | null) ?? null) ||
+    (typeof document !== 'undefined' ? document.body : null);
+  const controls = getOrderedEnterControls(scope);
+  const nextEl = findNextEnterTarget(controls, currentEl as HTMLElement);
+  return focusControl(nextEl, options);
+}
 
-  const target = e.target as HTMLElement | null;
-  if (!target) return;
+/**
+ * Moves keyboard focus to the previous visible, enabled data field inside containerEl (or closest form/container).
+ */
+export function focusPrevEnterField(
+  currentEl: EnterNavigableElement | null | undefined,
+  containerEl?: HTMLElement | null,
+  options?: EnterNavigationOptions
+): HTMLElement | null {
+  if (!currentEl) return null;
+  const scope =
+    containerEl ||
+    ((currentEl.closest?.('[data-enter-container="true"], form') as HTMLElement | null) ?? null) ||
+    (typeof document !== 'undefined' ? document.body : null);
+  const controls = getOrderedEnterControls(scope);
+  const prevEl = findPrevEnterTarget(controls, currentEl as HTMLElement);
+  return focusControl(prevEl, options);
+}
 
-  const tag = target.tagName.toUpperCase();
-  if (target.getAttribute('data-enter-ignore') === 'true' || target.closest('[data-enter-ignore="true"]')) {
-    return;
+/**
+ * Unified form Enter-key navigation handler across Party Master, Item Master, and Billing:
+ * - Guards at top for defaultPrevented or active modal/dialog/dropdown overlay.
+ * - Plain Enter advances sequentially through inputs (including AutoCompleteInput) and <textarea> fields.
+ * - Shift+Enter inside <textarea> inserts a newline naturally; Shift+Enter on other fields
+ *   steps focus back to the previous field.
+ * - Skips helper buttons and [data-enter-skip="true"] elements cleanly.
+ */
+export function handleFormEnterNavigation(
+  e: {
+    key: string;
+    shiftKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+    altKey?: boolean;
+    defaultPrevented?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean };
+    preventDefault: () => void;
+    stopPropagation?: () => void;
+    target: EventTarget | null;
+  },
+  containerEl?: HTMLElement | null,
+  options?: EnterNavigationOptions
+): boolean {
+  if (e.defaultPrevented) return false;
+  if (e.key !== 'Enter') return false;
+  if (e.nativeEvent?.isComposing || e.isComposing || e.keyCode === 229) return false;
+  if (e.ctrlKey || e.metaKey || e.altKey) return false;
+
+  const target = e.target as EnterNavigableElement | null;
+  if (options?.hasOpenOverlay || hasActiveNavigationOverlay(target, containerEl)) {
+    return false;
   }
 
-  // Let native submit/action buttons & links execute normally on Enter
-  if (tag === 'A' || tag === 'BUTTON') {
-    return;
-  }
-  if (tag === 'INPUT') {
-    const inputType = String((target as HTMLInputElement).type || '').toLowerCase();
-    if (inputType === 'submit' || inputType === 'button') return;
+  if (!target || !isEligibleEnterControl(target)) {
+    return false;
   }
 
-  // Textarea: Shift+Enter inserts newline; plain Enter moves forward
-  if (tag === 'TEXTAREA' && e.shiftKey) {
-    return;
+  // Allow Shift+Enter to insert a newline cleanly inside multiline textareas
+  if ((target.tagName || '').toUpperCase() === 'TEXTAREA' && e.shiftKey) {
+    return false;
   }
-
-  const root = containerEl || (e.currentTarget as HTMLElement | null);
-  if (!root) return;
-
-  if (hasActiveNavigationOverlay(target, root, options?.hasOpenOverlay)) {
-    return;
-  }
-
-  const rawControls = Array.from(
-    root.querySelectorAll<HTMLElement>(
-      'input, select, textarea, button:not([tabindex="-1"])'
-    )
-  );
-  const eligible = rawControls.filter((el) => isEligibleEnterControl(el));
-  const next = findNextEnterTarget(eligible, target);
 
   e.preventDefault();
-  if (next) {
-    next.focus();
-    if (
-      next instanceof HTMLInputElement &&
-      typeof next.select === 'function' &&
-      next.type !== 'checkbox' &&
-      next.type !== 'radio' &&
-      next.type !== 'date'
-    ) {
-      next.select();
-    }
-  } else if (options?.onReachEnd) {
-    options.onReachEnd();
+  e.stopPropagation?.();
+
+  if (e.shiftKey) {
+    return Boolean(focusPrevEnterField(target, containerEl, options));
   }
+
+  return Boolean(focusNextEnterField(target, containerEl, options));
 }
+
+/** Backwards-compatible export alias for handleFormEnterNavigation */
+export const handleFormEnterKey = handleFormEnterNavigation;

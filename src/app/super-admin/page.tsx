@@ -30,10 +30,12 @@ import {
   Ban,
   Copy,
   Check,
+  Download,
 } from 'lucide-react';
 import { MasLogo } from '@/components/BrandLogo';
 import { rupeesToPaise } from '@/lib/money';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
+import { isWeeklyBackupOverdue } from '@/lib/local-backup';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useAuth } from '@/context/AuthContext';
 import { STRICT_SUPER_ADMIN_EMAIL, isStrictPlatformSuperAdmin } from '@/lib/super-admin';
@@ -266,10 +268,114 @@ function SuperAdminConsoleContent() {
   const [isStartingSupport, setIsStartingSupport] = useState(false);
 
   const [flash, setFlash] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [lastPlatformBackupAt, setLastPlatformBackupAt] = useState<string | null>(null);
+  const [isExportingPlatformBackup, setIsExportingPlatformBackup] = useState(false);
+  const [platformBackupProgress, setPlatformBackupProgress] = useState<string | null>(null);
+
+  const weeklyBackupOverdue = useMemo(
+    () => isWeeklyBackupOverdue(lastPlatformBackupAt),
+    [lastPlatformBackupAt]
+  );
 
   const showFlash = (message: string, type: 'success' | 'error' = 'success') => {
     setFlash({ message, type });
     setTimeout(() => setFlash(null), 5000);
+  };
+
+  const refreshLastPlatformBackupMeta = async () => {
+    let latestIso: string | null =
+      typeof window !== 'undefined'
+        ? window.localStorage.getItem('mas_last_platform_backup_at')
+        : null;
+    if (isSupabaseConfigured() && supabase) {
+      try {
+        const { data } = await supabase
+          .from('audit_logs')
+          .select('created_at, timestamp')
+          .eq('action', 'PLATFORM_BACKUP_EXPORTED')
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        const dbIso = (data as any)?.created_at || (data as any)?.timestamp || null;
+        if (dbIso && (!latestIso || Date.parse(dbIso) > Date.parse(latestIso))) {
+          latestIso = dbIso;
+        }
+      } catch {
+        // Fallback to cached localStorage timestamp silently
+      }
+    }
+    setLastPlatformBackupAt(latestIso);
+  };
+
+  const handleDownloadFullPlatformBackup = async () => {
+    if (!isSupabaseConfigured() || !supabase) {
+      showFlash('Live Supabase connection required for platform backup export.', 'error');
+      return;
+    }
+    setIsExportingPlatformBackup(true);
+    setPlatformBackupProgress('Authenticating & paginating all company records...');
+    try {
+      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token;
+      if (sessionErr || !accessToken) {
+        throw new Error('Active Super Admin session required. Please sign in again.');
+      }
+
+      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+      if (!supabaseUrl) {
+        throw new Error('Supabase URL is missing in environment configuration.');
+      }
+
+      const res = await fetch(`${supabaseUrl}/functions/v1/admin-export-all-backup`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        let parsedErr = errText;
+        try {
+          const j = JSON.parse(errText);
+          parsedErr = j?.error || j?.message || errText;
+        } catch {
+          // keep text error
+        }
+        throw new Error(parsedErr || `Export failed (HTTP ${res.status})`);
+      }
+
+      setPlatformBackupProgress('Preparing downloadable JSON file...');
+      const blob = await res.blob();
+      const disp = res.headers.get('Content-Disposition') || '';
+      const fnMatch = disp.match(/filename="([^"]+)"/i);
+      const filename =
+        fnMatch?.[1] || `mas-platform-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const exportedAt =
+        res.headers.get('X-MAS-Backup-Exported-At') || new Date().toISOString();
+
+      const blobUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = blobUrl;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('mas_last_platform_backup_at', exportedAt);
+      }
+      setLastPlatformBackupAt(exportedAt);
+      showFlash(`✓ Downloaded ${filename} cleanly & recorded audit log.`);
+    } catch (err: any) {
+      showFlash(`Platform backup failed: ${err?.message || 'Unexpected error'}`, 'error');
+    } finally {
+      setIsExportingPlatformBackup(false);
+      setPlatformBackupProgress(null);
+    }
   };
 
   // Load Tenants via server-verified admin_list_stores_summary() RPC (only aggregate metrics)
@@ -355,6 +461,7 @@ function SuperAdminConsoleContent() {
     }
     if (!mfaFactorId || isMfaVerified) {
       loadTenants();
+      void refreshLastPlatformBackupMeta();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAuthInitialized, authLoading, isProfileLoading, user?.id, isStrictSuperAdmin, mfaFactorId, isMfaVerified]);
@@ -1036,6 +1143,47 @@ function SuperAdminConsoleContent() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {weeklyBackupOverdue ? (
+            <span
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[5px] bg-amber-50 text-amber-800 border border-amber-300 text-[11px] font-semibold"
+              title={
+                lastPlatformBackupAt
+                  ? `Last platform backup exported at ${new Date(lastPlatformBackupAt).toLocaleString()}`
+                  : 'No full platform backup recorded in audit logs yet.'
+              }
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              <span>Weekly Backup Overdue (&gt;7 days)</span>
+            </span>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[5px] bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-semibold tabular-nums"
+              title={lastPlatformBackupAt || undefined}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Backup: {String(lastPlatformBackupAt).slice(0, 10)}</span>
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={handleDownloadFullPlatformBackup}
+            disabled={isExportingPlatformBackup}
+            className="h-10 inline-flex items-center gap-1.5 bg-white hover:bg-[#EFF6FF] text-[#1D4ED8] px-3 rounded-[6px] font-semibold text-xs border border-blue-200 transition cursor-pointer disabled:opacity-60"
+            title={platformBackupProgress || 'Export all companies to a single JSON backup'}
+          >
+            {isExportingPlatformBackup ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isExportingPlatformBackup
+                ? platformBackupProgress || 'Exporting All Companies...'
+                : 'Download Full Platform Backup (All Companies)'}
+            </span>
+          </button>
+
           <button
             type="button"
             onClick={handleExitToStoreView}

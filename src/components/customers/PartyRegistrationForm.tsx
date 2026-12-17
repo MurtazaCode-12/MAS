@@ -55,7 +55,8 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
-import { handleFormEnterKey } from '@/lib/enter-navigation';
+import { handleFormEnterNavigation } from '@/lib/enter-navigation';
+import AutoCompleteInput, { AutoCompleteOption } from '@/components/AutoCompleteInput';
 
 export interface PartyRegistrationFields {
   accountType: 'CUSTOMER' | 'SUPPLIER' | 'BOTH';
@@ -949,7 +950,8 @@ export default function PartyRegistrationForm({
   const content = (
     <div
       ref={formBodyRef}
-      onKeyDown={(e) => handleFormEnterKey(e, formBodyRef.current)}
+      data-enter-container="true"
+      onKeyDown={(e) => handleFormEnterNavigation(e, formBodyRef.current)}
       className="space-y-4 w-full"
     >
       {formError && (
@@ -967,23 +969,37 @@ export default function PartyRegistrationForm({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div>
             <label className="block text-[11px] font-semibold text-[#475569] mb-1">Account Type</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="Account Type"
               value={fields.accountType}
-              onChange={(e) => handleAccountTypeChange(e.target.value as 'CUSTOMER' | 'SUPPLIER' | 'BOTH')}
+              allowCustom={false}
+              options={[
+                { value: 'CUSTOMER', label: 'Customer' },
+                { value: 'SUPPLIER', label: 'Supplier' },
+                { value: 'BOTH', label: 'Both (Customer & Supplier)' },
+              ]}
+              onChange={(val) =>
+                handleAccountTypeChange((val as 'CUSTOMER' | 'SUPPLIER' | 'BOTH') || 'CUSTOMER')
+              }
               className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
-            >
-              <option value="CUSTOMER">Customer</option>
-              <option value="SUPPLIER">Supplier</option>
-              <option value="BOTH">Both (Customer &amp; Supplier)</option>
-            </select>
+            />
           </div>
 
           <div>
             <label className="block text-[11px] font-semibold text-[#475569] mb-1">Status</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="Account Status"
               value={fields.accountStatus}
-              onChange={(e) =>
-                updateFields({ accountStatus: e.target.value as 'OPEN' | 'CLOSE' | 'BLACKLISTED' })
+              allowCustom={false}
+              options={[
+                { value: 'OPEN', label: 'OPEN' },
+                { value: 'CLOSE', label: 'CLOSE' },
+                { value: 'BLACKLISTED', label: 'BLACKLISTED' },
+              ]}
+              onChange={(val) =>
+                updateFields({
+                  accountStatus: ((val as 'OPEN' | 'CLOSE' | 'BLACKLISTED') || 'OPEN'),
+                })
               }
               className={`w-full h-10 px-2.5 border rounded-[6px] text-[15px] font-bold mas-focus-ring ${
                 fields.accountStatus === 'BLACKLISTED'
@@ -992,11 +1008,7 @@ export default function PartyRegistrationForm({
                   ? 'bg-slate-100 border-[#E2E8F0] text-[#475569]'
                   : 'bg-emerald-50 border-emerald-200 text-emerald-800'
               }`}
-            >
-              <option value="OPEN">OPEN</option>
-              <option value="CLOSE">CLOSE</option>
-              <option value="BLACKLISTED">BLACKLISTED</option>
-            </select>
+            />
           </div>
         </div>
       </div>
@@ -1013,6 +1025,8 @@ export default function PartyRegistrationForm({
             </span>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleToggleMarathi}
               className={`h-8 px-3 rounded-[6px] text-[11px] font-semibold border transition-colors cursor-pointer ${
                 fields.marathiEnabled
@@ -1049,6 +1063,8 @@ export default function PartyRegistrationForm({
                 </label>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => {
                     setMarnameManual(false);
                     updateFields({ marname: transliterateToMarathi(fields.name) });
@@ -1075,6 +1091,8 @@ export default function PartyRegistrationForm({
                 <label className="text-[11px] font-semibold text-orange-900">Mar Address (मराठी पत्ता)</label>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => {
                     setMarAddrManual(false);
                     updateFields({ marAddress: transliterateToMarathi(fields.officeAddress) });
@@ -1114,15 +1132,18 @@ export default function PartyRegistrationForm({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
           <div className="md:col-span-2">
             <label className="block text-[11px] font-semibold text-[#475569] mb-1">GST Type</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="GST Type"
               value={fields.gstType}
-              onChange={(e) => updateFields({ gstType: e.target.value })}
+              allowCustom={false}
+              options={[
+                { value: 'Regular', label: 'Regular' },
+                { value: 'Composition', label: 'Composition' },
+                { value: 'Unregistered', label: 'Unregistered' },
+              ]}
+              onChange={(val) => updateFields({ gstType: val || 'Regular' })}
               className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
-            >
-              <option value="Regular">Regular</option>
-              <option value="Composition">Composition</option>
-              <option value="Unregistered">Unregistered</option>
-            </select>
+            />
           </div>
 
           <div className="md:col-span-5">
@@ -1137,6 +1158,7 @@ export default function PartyRegistrationForm({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && fields.gstin.trim().length === 15) {
                     e.preventDefault();
+                    e.stopPropagation();
                     handleVerifyGstin(fields.gstin);
                   }
                 }}
@@ -1145,6 +1167,8 @@ export default function PartyRegistrationForm({
               />
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 disabled={isVerifyingGstin || !canLookupGstin}
                 onClick={() => handleVerifyGstin(fields.gstin)}
                 title={canLookupGstin ? 'Verify GSTIN & auto-fill party details' : 'GSTIN Auto-Fill disabled by Plan Entitlement'}
@@ -1159,6 +1183,8 @@ export default function PartyRegistrationForm({
               </button>
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => setShowGstViewModal(true)}
                 disabled={!fields.gstin.trim()}
                 className="h-10 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs inline-flex items-center space-x-1 cursor-pointer disabled:opacity-40 shrink-0"
@@ -1184,15 +1210,18 @@ export default function PartyRegistrationForm({
 
           <div className="md:col-span-3">
             <label className="block text-[11px] font-semibold text-[#475569] mb-1">TCS %</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="TCS Applicable"
               value={fields.tcsApplicable}
-              onChange={(e) => updateFields({ tcsApplicable: e.target.value })}
+              allowCustom={false}
+              options={[
+                { value: 'No', label: 'No' },
+                { value: 'Yes - 0.1% (206C(1H))', label: 'Yes - 0.1% (206C(1H))' },
+                { value: 'Yes - 1% (Scrap)', label: 'Yes - 1% (Scrap)' },
+              ]}
+              onChange={(val) => updateFields({ tcsApplicable: val || 'No' })}
               className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] text-[#0F172A] mas-focus-ring"
-            >
-              <option value="No">No</option>
-              <option value="Yes - 0.1% (206C(1H))">Yes - 0.1% (206C(1H))</option>
-              <option value="Yes - 1% (Scrap)">Yes - 1% (Scrap)</option>
-            </select>
+            />
           </div>
         </div>
 
@@ -1259,6 +1288,8 @@ export default function PartyRegistrationForm({
               <label className="block text-[12px] font-semibold text-[#334155]">Area</label>
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 disabled={isAddingArea}
                 onClick={() => {
                   const candidate = (suggestedUnlistedArea || '').trim();
@@ -1279,26 +1310,22 @@ export default function PartyRegistrationForm({
                 <span>Add Area</span>
               </button>
             </div>
-            <select
+            <AutoCompleteInput
+              ariaLabel="Area"
               value={fields.areaName}
-              onChange={(e) => {
+              allowCustom={true}
+              placeholder="Type or select Area..."
+              options={areaSuggestions.map((a): AutoCompleteOption => ({
+                value: a,
+                label: a,
+              }))}
+              onChange={(val) => {
                 setAreaSavedBanner(null);
                 setSuggestedUnlistedArea(null);
-                updateFields({ areaName: e.target.value });
+                updateFields({ areaName: val });
               }}
               className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            >
-              <option value="">Select Area</option>
-              {fields.areaName &&
-                !areaSuggestions.some((a) => a.toLowerCase() === fields.areaName.trim().toLowerCase()) && (
-                  <option value={fields.areaName}>{fields.areaName}</option>
-                )}
-              {areaSuggestions.map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </select>
+            />
             {showInlineAreaCreator && (
               <div className="mt-1.5 flex items-center gap-1.5">
                 <input
@@ -1324,6 +1351,8 @@ export default function PartyRegistrationForm({
                 />
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   disabled={isAddingArea || !inlineAreaInput.trim()}
                   onClick={() => void handleQuickAddAreaToMaster(inlineAreaInput.trim())}
                   className="h-9 px-3 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
@@ -1335,6 +1364,8 @@ export default function PartyRegistrationForm({
             {suggestedUnlistedArea && !showInlineAreaCreator && (
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 disabled={isAddingArea}
                 onClick={() => void handleQuickAddAreaToMaster(suggestedUnlistedArea)}
                 className="mt-1.5 inline-flex items-center space-x-1 px-2.5 py-1 rounded-[6px] bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
@@ -1373,10 +1404,25 @@ export default function PartyRegistrationForm({
 
           <div>
             <label className="block text-[12px] font-semibold text-[#334155] mb-1">Salesperson</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="Salesperson"
               value={fields.salespersonName}
-              onChange={(e) => {
-                const chosenName = e.target.value;
+              allowCustom={false}
+              placeholder="Unassigned / Type Salesperson..."
+              options={[
+                { value: '', label: 'Unassigned / None' },
+                ...(fields.salespersonName &&
+                !salesmenOptions.some(
+                  (s) => s.name.toLowerCase() === fields.salespersonName.trim().toLowerCase()
+                )
+                  ? [{ value: fields.salespersonName, label: fields.salespersonName }]
+                  : []),
+                ...salesmenOptions.map((sp) => ({
+                  value: sp.name,
+                  label: sp.name,
+                })),
+              ]}
+              onChange={(chosenName) => {
                 const matched = salesmenOptions.find(
                   (s) => s.name.toLowerCase() === chosenName.toLowerCase()
                 );
@@ -1386,24 +1432,13 @@ export default function PartyRegistrationForm({
                 });
               }}
               className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            >
-              <option value="">Unassigned / Select Salesperson</option>
-              {fields.salespersonName &&
-                !salesmenOptions.some(
-                  (s) => s.name.toLowerCase() === fields.salespersonName.trim().toLowerCase()
-                ) && <option value={fields.salespersonName}>{fields.salespersonName}</option>}
-              {salesmenOptions.map((sp) => (
-                <option key={sp.id || sp.name} value={sp.name}>
-                  {sp.name}
-                </option>
-              ))}
-            </select>
+            />
           </div>
         </div>
 
         <div>
           <label className="block text-[12px] font-semibold text-[#334155] mb-1">
-            Full Address <span className="text-[11px] font-normal text-[#64748B]">(Shift+Enter for new line)</span>
+            Full Address
           </label>
           <textarea
             rows={3}
@@ -1412,6 +1447,9 @@ export default function PartyRegistrationForm({
             placeholder="Shop / Gala No, Building Name, Market / Street, Landmark, City, Pincode..."
             className="w-full p-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
           />
+          <p className="mt-1 text-[11px] text-[#64748B]">
+            Shift + Enter for new line &bull; Enter moves to next field
+          </p>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
@@ -1427,20 +1465,21 @@ export default function PartyRegistrationForm({
           </div>
           <div>
             <label className="block text-[12px] font-semibold text-[#334155] mb-1">State &amp; Code</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="State & Code"
               value={fields.stateCode}
-              onChange={(e) => {
-                const code = e.target.value;
+              allowCustom={false}
+              placeholder="Type state name or code (e.g. 27 / Maharashtra)"
+              options={Object.entries(GST_STATE_MAP).map(([code, stName]): AutoCompleteOption => ({
+                value: code,
+                label: `${code} — ${stName}`,
+                keywords: `${code} ${stName}`,
+              }))}
+              onChange={(code) => {
                 updateFields({ stateCode: code, state: GST_STATE_MAP[code] || '' });
               }}
               className="w-full h-11 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-            >
-              {Object.entries(GST_STATE_MAP).map(([code, stName]) => (
-                <option key={code} value={code}>
-                  {code} — {stName}
-                </option>
-              ))}
-            </select>
+            />
           </div>
           <div>
             <label className="block text-[12px] font-semibold text-[#334155] mb-1">Pincode</label>
@@ -1625,30 +1664,42 @@ export default function PartyRegistrationForm({
                   openingBills.length > 0 ? 'bg-[#EFF6FF] text-[#1D4ED8]' : 'bg-white text-[#0F172A]'
                 }`}
               />
-              <select
-                value={fields.openingBalanceType}
-                disabled={openingBills.length > 0}
-                onChange={(e) => updateFields({ openingBalanceType: e.target.value as 'DR' | 'CR' })}
-                className="w-16 h-10 px-2 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
-              >
-                <option value="DR">Dr</option>
-                <option value="CR">Cr</option>
-              </select>
+              <div className="w-20 shrink-0">
+                <AutoCompleteInput
+                  ariaLabel="Opening Balance Dr/Cr"
+                  value={fields.openingBalanceType}
+                  disabled={openingBills.length > 0}
+                  allowCustom={false}
+                  options={[
+                    { value: 'DR', label: 'Dr' },
+                    { value: 'CR', label: 'Cr' },
+                  ]}
+                  onChange={(val) =>
+                    updateFields({ openingBalanceType: (val as 'DR' | 'CR') || 'DR' })
+                  }
+                  className="w-full h-10 px-2 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
+                />
+              </div>
             </div>
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-[#475569] mb-1">Rate Tier</label>
-            <select
+            <AutoCompleteInput
+              ariaLabel="Rate Tier"
               value={fields.pricingTier}
-              onChange={(e) => updateFields({ pricingTier: e.target.value as any })}
+              allowCustom={false}
+              options={[
+                { value: 'RETAILER', label: 'Retailer' },
+                { value: 'WHOLESALER', label: 'Wholesaler' },
+                { value: 'SEMI_WHOLESALER', label: 'Semi-Wholesaler' },
+                { value: 'SUPER_STOCKIST', label: 'Super Stockist' },
+                { value: 'SPECIAL', label: 'Special' },
+              ]}
+              onChange={(val) =>
+                updateFields({ pricingTier: (val as PartyRegistrationFields['pricingTier']) || 'RETAILER' })
+              }
               className="w-full h-10 px-2.5 border border-[#E2E8F0] rounded-[6px] bg-white text-[15px] font-semibold text-[#0F172A] mas-focus-ring"
-            >
-              <option value="RETAILER">Retailer</option>
-              <option value="WHOLESALER">Wholesaler</option>
-              <option value="SEMI_WHOLESALER">Semi-Wholesaler</option>
-              <option value="SUPER_STOCKIST">Super Stockist</option>
-              <option value="SPECIAL">Special</option>
-            </select>
+            />
           </div>
         </div>
 
@@ -1747,6 +1798,8 @@ export default function PartyRegistrationForm({
           {onCancel && (
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={onCancel}
               className="h-10 px-4 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] font-semibold text-xs cursor-pointer"
             >

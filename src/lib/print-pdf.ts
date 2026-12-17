@@ -448,41 +448,39 @@ export function generateVoucherPdfBytes(
 
   const drawDocumentHeader = (isContinuation: boolean) => {
     if (isA5Memo) {
-      const addrLines = wrapTextToWidth(storeAddress, cw * 0.56, fsSmall);
-      const headH = isContinuation ? 26 : Math.max(46, 28 + addrLines.slice(0, 2).length * (fsSmall + 2));
-      doc.drawLine(m, doc.y + headH, m + cw, doc.y + headH, 1.0);
+      const headH = isContinuation ? 26 : 38;
+      doc.drawLine(m, doc.y + headH, m + cw, doc.y + headH, 1.5);
 
-      doc.drawText(storeName, m, doc.y + 12, { fontSize: fsHeader, bold: true });
-      if (!isContinuation) {
-        let sy = doc.y + 12 + fsSmall + 4;
-        for (const al of addrLines.slice(0, 2)) {
-          doc.drawText(al, m, sy, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
-          sy += fsSmall + 2;
-        }
-        if (storePhone) {
-          doc.drawText(`Ph: ${storePhone}`, m, sy, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
-        }
-      }
+      doc.drawText(storeName.toUpperCase(), m, doc.y + (isContinuation ? 15 : 21), {
+        fontSize: isContinuation ? fsHeader : 16,
+        bold: true,
+        color: [0, 0, 0],
+      });
 
       doc.drawText(`No: ${data.invoiceNumber}`, m + cw - 150, doc.y + 12, {
-        fontSize: fsBase + 2,
+        fontSize: fsBase + 2.5,
         bold: true,
         align: 'RIGHT',
         boxWidth: 150,
+        color: [0, 0, 0],
       });
-      doc.drawText(`Date: ${data.invoiceDate}`, m + cw - 150, doc.y + 24, {
-        fontSize: fsSmall,
+      doc.drawText(`Date: ${data.invoiceDate}`, m + cw - 150, doc.y + 23, {
+        fontSize: fsBase,
+        bold: true,
         align: 'RIGHT',
         boxWidth: 150,
+        color: [0, 0, 0],
       });
       if (invoiceTime && !isContinuation) {
-        doc.drawText(`Time: ${invoiceTime}`, m + cw - 150, doc.y + 35, {
-          fontSize: fsSmall,
+        doc.drawText(`Time: ${invoiceTime}`, m + cw - 150, doc.y + 33, {
+          fontSize: fsBase,
+          bold: true,
           align: 'RIGHT',
           boxWidth: 150,
+          color: [0, 0, 0],
         });
       }
-      doc.y += headH + 5;
+      doc.y += headH + 6;
       if (isContinuation) return;
 
       const phoneLines = customerPhone ? wrapTextToWidth(`Contact: ${customerPhone}`, cw * 0.55, fsSmall) : [];
@@ -490,9 +488,13 @@ export function generateVoucherPdfBytes(
         42,
         22 + (customerArea ? fsSmall + 3 : 0) + phoneLines.slice(0, 2).length * (fsSmall + 2.5)
       );
-      doc.drawRect(m, doc.y, cw, partyBoxH, { stroke: [0.35, 0.4, 0.48], lineWidth: 0.6 });
+      doc.drawRect(m, doc.y, cw, partyBoxH, {
+        fill: [0.961, 0.961, 0.961],
+        stroke: [0, 0, 0],
+        lineWidth: 1.2,
+      });
       let py = doc.y + 12;
-      doc.drawText(customerName, m + 6, py, { fontSize: fsBase + 1, bold: true });
+      doc.drawText(customerName, m + 6, py, { fontSize: fsBase + 2, bold: true, color: [0, 0, 0] });
       py += fsBase + 3.5;
       if (customerArea) {
         doc.drawText(`Area: ${customerArea}`, m + 6, py, { fontSize: fsSmall, color: [0.15, 0.15, 0.15] });
@@ -704,20 +706,20 @@ export function generateVoucherPdfBytes(
   const drawTableHeader = () => {
     const thH = isA5 ? 16 : 18;
     doc.drawRect(m, doc.y, cw, thH, {
-      fill: [0.945, 0.961, 0.976],
-      stroke: [0.58, 0.64, 0.72],
-      lineWidth: 0.6,
+      fill: isA5Memo ? [0.918, 0.918, 0.918] : [0.945, 0.961, 0.976],
+      stroke: isA5Memo ? [0, 0, 0] : [0.58, 0.64, 0.72],
+      lineWidth: isA5Memo ? 1.2 : 0.6,
     });
     let cx = m;
     for (let i = 0; i < cols.length; i++) {
       const col = cols[i];
-      if (i > 0) doc.drawLine(cx, doc.y, cx, doc.y + thH, 0.4);
+      if (i > 0) doc.drawLine(cx, doc.y, cx, doc.y + thH, isA5Memo ? 0.6 : 0.4);
       doc.drawText(col.label, cx + 3, doc.y + thH - 5, {
         fontSize: fsSmall,
         bold: true,
         align: col.align,
         boxWidth: col.width - 6,
-        color: [0.2, 0.25, 0.33],
+        color: isA5Memo ? [0, 0, 0] : [0.2, 0.25, 0.33],
       });
       cx += col.width;
     }
@@ -844,7 +846,10 @@ export function generateVoucherPdfBytes(
   }
 
   // Keep Summary + Words (+ Signatory when enabled) cleanly together without clipping
-  const summaryBoxH = Math.max(isA5 ? 74 : 88, 12 + summaryRows.length * (fsSmall + 4.5));
+  const summaryBoxH = Math.max(
+    isA5 ? 76 : 88,
+    (isA5Memo ? 16 : 12) + summaryRows.length * (fsSmall + 4.5)
+  );
   const wordsText = `Amount in Words: ${amountInIndianWords(data.totalPaise)}`;
   const wordsLines = wrapTextToWidth(wordsText, cw - 14, fsSmall, true);
   const wordsBoxH = 10 + wordsLines.length * (fsSmall + 2.5);
@@ -927,16 +932,23 @@ export function generateVoucherPdfBytes(
 
   let ty = doc.y + 12;
   for (const row of summaryRows) {
-    if (row.bold && row.label.includes('TOTAL')) {
+    const isTotalRow = Boolean(row.bold && row.label.includes('TOTAL'));
+    if (isTotalRow && isA5Memo) {
+      doc.drawRect(m + leftW + 2, ty - fsBase - 1, rightW - 4, fsBase + 5.5, {
+        fill: [0.937, 0.937, 0.937],
+        stroke: [0, 0, 0],
+        lineWidth: 1.3,
+      });
+    } else if (isTotalRow) {
       doc.drawLine(m + leftW, ty - 8, m + cw, ty - 8, 0.6);
     }
     doc.drawText(row.label, m + leftW + 7, ty, {
-      fontSize: row.bold ? fsBase : fsSmall,
+      fontSize: isTotalRow && isA5Memo ? fsBase + 1 : row.bold ? fsBase : fsSmall,
       bold: row.bold,
       color: row.bold ? [0, 0, 0] : [0.22, 0.27, 0.34],
     });
     doc.drawText(row.value, m + leftW + 7, ty, {
-      fontSize: row.bold ? fsBase : fsSmall,
+      fontSize: isTotalRow && isA5Memo ? fsBase + 1 : row.bold ? fsBase : fsSmall,
       bold: row.bold,
       align: 'RIGHT',
       boxWidth: rightW - 14,
@@ -947,7 +959,7 @@ export function generateVoucherPdfBytes(
             : [0.145, 0.388, 0.922]
           : [0, 0, 0],
     });
-    ty += fsSmall + 4.3;
+    ty += isTotalRow && isA5Memo ? fsSmall + 6 : fsSmall + 4.3;
   }
 
   doc.y += summaryBoxH + 4;

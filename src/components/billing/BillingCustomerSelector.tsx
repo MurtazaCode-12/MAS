@@ -468,6 +468,7 @@ export default function BillingCustomerSelector({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         if (lockError) {
           setLockError(null);
           return;
@@ -529,6 +530,7 @@ export default function BillingCustomerSelector({
         if (document.activeElement?.getAttribute('data-selector-action') === 'create-new') return;
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         if (displayedList[activeIndex]) {
           handleConfirmSelection(displayedList[activeIndex]);
         }

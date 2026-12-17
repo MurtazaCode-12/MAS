@@ -183,8 +183,10 @@ export function normalizeBillPrintData(
 
   const storeName =
     (store?.trade_name || store?.name || raw.storeName || 'MAS ENTERPRISE').trim();
-  const storeAddress = buildEnglishStoreAddress(store, raw.storeAddress);
-  const storePhone = (store?.phone || raw.storePhone || '').trim() || undefined;
+  const storeAddress = isTax ? buildEnglishStoreAddress(store, raw.storeAddress) : '';
+  const storePhone = isTax
+    ? (store?.phone || raw.storePhone || '').trim() || undefined
+    : undefined;
   const storeGstin = isTax
     ? (store?.gstin || raw.storeGstin || '').trim() || undefined
     : undefined;

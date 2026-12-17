@@ -69,7 +69,8 @@ import {
   type PartyPhoneCandidate,
 } from '@/lib/dispatch-utils';
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
-import { handleFormEnterKey } from '@/lib/enter-navigation';
+import { handleFormEnterNavigation } from '@/lib/enter-navigation';
+import AutoCompleteInput from '@/components/AutoCompleteInput';
 
 type PartyTabKey =
   | 'INFO'
@@ -771,13 +772,14 @@ export default function PartyMasterEditor({
   return (
     <div
       ref={editorContainerRef}
+      data-enter-container="true"
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
           void handleSave();
           return;
         }
-        handleFormEnterKey(e, editorContainerRef.current);
+        handleFormEnterNavigation(e, editorContainerRef.current);
       }}
       className="mas-editor-surface w-full flex-1 flex flex-col min-h-0 bg-[#F8FAFC]"
     >
@@ -790,6 +792,8 @@ export default function PartyMasterEditor({
               <button
                 key={t.key}
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => handleSelectTab(t.key)}
                 className={`min-h-[44px] lg:min-h-[40px] px-1 py-2 text-xs font-semibold flex items-center gap-1.5 border-b-2 whitespace-nowrap transition-colors duration-150 cursor-pointer shrink-0 ${
                   isActive
@@ -836,6 +840,8 @@ export default function PartyMasterEditor({
               <button
                 key={sub.key}
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => handleSelectTab(sub.key)}
                 className={`min-h-[40px] lg:h-9 px-3 rounded-[6px] border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                   subActive
@@ -868,7 +874,7 @@ export default function PartyMasterEditor({
             )}
             <span>{saveNotice.text}</span>
           </div>
-          <button type="button" onClick={() => setSaveNotice(null)} className="hover:opacity-70">
+          <button type="button" tabIndex={-1} data-enter-skip="true" onClick={() => setSaveNotice(null)} className="hover:opacity-70">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -978,6 +984,8 @@ export default function PartyMasterEditor({
                 </div>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={handleAddOpeningBill}
                   className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold flex items-center space-x-1 cursor-pointer"
                 >
@@ -1039,14 +1047,19 @@ export default function PartyMasterEditor({
                             />
                           </td>
                           <td className="p-2">
-                            <select
+                            <AutoCompleteInput
+                              ariaLabel="Opening Bill Scope"
                               value={bill.scope}
-                              onChange={(e) => handleUpdateOpeningBill(idx, { scope: e.target.value as 'TAX' | 'MEMO' })}
+                              allowCustom={false}
+                              options={[
+                                { value: 'TAX', label: 'Tax Invoice' },
+                                { value: 'MEMO', label: 'Estimate Memo' },
+                              ]}
+                              onChange={(val) =>
+                                handleUpdateOpeningBill(idx, { scope: (val as 'TAX' | 'MEMO') || 'TAX' })
+                              }
                               className="w-full px-2 py-1 border border-slate-300 rounded bg-white font-semibold"
-                            >
-                              <option value="TAX">Tax Invoice</option>
-                              <option value="MEMO">Estimate Memo</option>
-                            </select>
+                            />
                           </td>
                           <td className="p-2">
                             <input
@@ -1082,6 +1095,8 @@ export default function PartyMasterEditor({
                           <td className="p-2 text-center">
                             <button
                               type="button"
+                              tabIndex={-1}
+                              data-enter-skip="true"
                               disabled={(bill.paid_amount_paise || 0) > 0}
                               onClick={() => handleRemoveOpeningBill(idx)}
                               className="text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
@@ -1123,17 +1138,22 @@ export default function PartyMasterEditor({
               </div>
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">Transport Mode</label>
-                <select
+                <AutoCompleteInput
+                  ariaLabel="Transport Mode"
                   value={logisticsDetails.transport_mode || 'Road'}
-                  onChange={(e) => setLogisticsDetails((p) => ({ ...p, transport_mode: e.target.value }))}
+                  allowCustom={false}
+                  options={[
+                    { value: 'Road', label: 'Road (Tempo / Truck)' },
+                    { value: 'Rail', label: 'Rail / Parcel' },
+                    { value: 'Air', label: 'Air Express' },
+                    { value: 'Courier', label: 'Courier' },
+                    { value: 'Self Pickup', label: 'Customer Self Pickup' },
+                  ]}
+                  onChange={(val) =>
+                    setLogisticsDetails((p) => ({ ...p, transport_mode: val || 'Road' }))
+                  }
                   className="w-full px-3 py-2 border border-slate-300 rounded bg-white font-semibold"
-                >
-                  <option value="Road">Road (Tempo / Truck)</option>
-                  <option value="Rail">Rail / Parcel</option>
-                  <option value="Air">Air Express</option>
-                  <option value="Courier">Courier</option>
-                  <option value="Self Pickup">Customer Self Pickup</option>
-                </select>
+                />
               </div>
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">Booking Station (LR Destination)</label>
@@ -1176,6 +1196,8 @@ export default function PartyMasterEditor({
               </div>
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={handleAddSite}
                 className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold flex items-center space-x-1 cursor-pointer"
               >
@@ -1268,6 +1290,8 @@ export default function PartyMasterEditor({
                       </label>
                       <button
                         type="button"
+                        tabIndex={-1}
+                        data-enter-skip="true"
                         onClick={() => setSiteDetails((prev) => prev.filter((_, i) => i !== idx))}
                         className="text-red-600 hover:bg-red-50 p-1 rounded cursor-pointer"
                       >
@@ -1346,6 +1370,8 @@ export default function PartyMasterEditor({
                 <div className="flex items-center space-x-2">
                   <button
                     type="button"
+                    tabIndex={-1}
+                    data-enter-skip="true"
                     onClick={() =>
                       setDocumentsMeta((prev) => [
                         ...prev,
@@ -1397,22 +1423,27 @@ export default function PartyMasterEditor({
                         placeholder="Document Name"
                         className="flex-1 min-w-[160px] px-2 py-1 border border-slate-300 bg-white rounded font-semibold"
                       />
-                      <select
-                        value={doc.doc_type}
-                        onChange={(e) =>
-                          setDocumentsMeta((prev) =>
-                            prev.map((d, i) => (i === idx ? { ...d, doc_type: e.target.value } : d))
-                          )
-                        }
-                        className="px-2 py-1 border border-slate-300 bg-white rounded"
-                      >
-                        <option value="GST Certificate">GST Certificate</option>
-                        <option value="PAN Card">PAN Card</option>
-                        <option value="Aadhaar / KYC">Aadhaar / KYC</option>
-                        <option value="Cancelled Cheque">Cancelled Cheque</option>
-                        <option value="KYC / Certificate">KYC / Certificate</option>
-                        <option value="Other">Other</option>
-                      </select>
+                      <div className="min-w-[160px]">
+                        <AutoCompleteInput
+                          ariaLabel="Document Type"
+                          value={doc.doc_type}
+                          allowCustom={false}
+                          options={[
+                            { value: 'GST Certificate', label: 'GST Certificate' },
+                            { value: 'PAN Card', label: 'PAN Card' },
+                            { value: 'Aadhaar / KYC', label: 'Aadhaar / KYC' },
+                            { value: 'Cancelled Cheque', label: 'Cancelled Cheque' },
+                            { value: 'KYC / Certificate', label: 'KYC / Certificate' },
+                            { value: 'Other', label: 'Other' },
+                          ]}
+                          onChange={(val) =>
+                            setDocumentsMeta((prev) =>
+                              prev.map((d, i) => (i === idx ? { ...d, doc_type: val || 'Other' } : d))
+                            )
+                          }
+                          className="px-2 py-1 border border-slate-300 bg-white rounded"
+                        />
+                      </div>
                       <input
                         type="text"
                         value={doc.reference_no || ''}
@@ -1440,6 +1471,8 @@ export default function PartyMasterEditor({
                       )}
                       <button
                         type="button"
+                        tabIndex={-1}
+                        data-enter-skip="true"
                         onClick={() => setDocumentsMeta((prev) => prev.filter((_, i) => i !== idx))}
                         className="text-red-600 hover:bg-red-100 p-1 rounded cursor-pointer"
                       >
@@ -1475,6 +1508,8 @@ export default function PartyMasterEditor({
                 />
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={handleAddVehicle}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold cursor-pointer"
                 >
@@ -1495,6 +1530,8 @@ export default function PartyMasterEditor({
                       <span>{v}</span>
                       <button
                         type="button"
+                        tabIndex={-1}
+                        data-enter-skip="true"
                         onClick={() => setVehicleNames((prev) => prev.filter((_, i) => i !== idx))}
                         className="text-slate-400 hover:text-red-600 cursor-pointer"
                       >
@@ -1557,20 +1594,23 @@ export default function PartyMasterEditor({
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
                   Greeting Language Preference
                 </label>
-                <select
+                <AutoCompleteInput
+                  ariaLabel="Greeting Language Preference"
                   value={promotionalPrefs.preferred_language || 'ENGLISH'}
-                  onChange={(e) =>
+                  allowCustom={false}
+                  options={[
+                    { value: 'ENGLISH', label: 'English' },
+                    { value: 'MARATHI', label: 'Marathi (Uses Marname if enabled)' },
+                    { value: 'BOTH', label: 'Bilingual (English + Marathi)' },
+                  ]}
+                  onChange={(val) =>
                     setPromotionalPrefs((p) => ({
                       ...p,
-                      preferred_language: e.target.value as 'ENGLISH' | 'MARATHI' | 'BOTH',
+                      preferred_language: (val as 'ENGLISH' | 'MARATHI' | 'BOTH') || 'ENGLISH',
                     }))
                   }
                   className="w-full px-3 py-1.5 border border-slate-300 rounded bg-white font-semibold"
-                >
-                  <option value="ENGLISH">English</option>
-                  <option value="MARATHI">Marathi (Uses Marname if enabled)</option>
-                  <option value="BOTH">Bilingual (English + Marathi)</option>
-                </select>
+                />
               </div>
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">Festival / Gift Notes</label>
@@ -1612,6 +1652,8 @@ export default function PartyMasterEditor({
 
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={() => {
               onNewAccount();
               setTimeout(() => firstCompanyInputRef.current?.focus(), 40);
@@ -1625,6 +1667,8 @@ export default function PartyMasterEditor({
           {!isNew && party && onDeleted && (
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               disabled={isDeleting || isReadOnlyLicense}
               onClick={() => setShowDeleteConfirm(true)}
               className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#FEF2F2] border border-[#E2E8F0] hover:border-red-200 text-[#B91C1C] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
@@ -1636,6 +1680,8 @@ export default function PartyMasterEditor({
 
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={onCancel}
             className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
@@ -1645,6 +1691,8 @@ export default function PartyMasterEditor({
 
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={() => setShowPrintProfileModal(true)}
             className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
@@ -1654,6 +1702,8 @@ export default function PartyMasterEditor({
 
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={() => setShowEnvelopeModal(true)}
             className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
@@ -1663,6 +1713,8 @@ export default function PartyMasterEditor({
 
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={handleOpenWhatsAppGreeting}
             className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-[#ECFDF5] hover:bg-emerald-100 border border-emerald-200 text-[#047857] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
           >
@@ -1673,6 +1725,8 @@ export default function PartyMasterEditor({
           {!isNew && (
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={onOpenLedger}
               className="min-h-[44px] lg:min-h-[42px] px-3.5 bg-[#EFF6FF] hover:bg-blue-100 border border-[#DBEAFE] text-[#2563EB] rounded-[6px] font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors"
             >
@@ -1685,6 +1739,8 @@ export default function PartyMasterEditor({
         <div className="flex items-center space-x-1.5">
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             disabled={!canGoPrev}
             onClick={onPrev}
             className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer disabled:opacity-40 transition-colors"
@@ -1694,6 +1750,8 @@ export default function PartyMasterEditor({
           </button>
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             disabled={!canGoNext}
             onClick={onNext}
             className="min-h-[44px] lg:min-h-[40px] px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] rounded-[6px] font-semibold text-xs flex items-center space-x-1 cursor-pointer disabled:opacity-40 transition-colors"

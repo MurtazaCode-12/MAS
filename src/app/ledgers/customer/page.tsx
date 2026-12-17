@@ -18,7 +18,15 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
 import { formatUserError } from '@/lib/format-user-error';
-import { getCachedParties, type CachedParty } from '@/lib/offline-store';
+import {
+  cacheServerInvoicesForOffline,
+  cacheServerPaymentsForOffline,
+  getCachedParties,
+  getOfflineLedgerDataset,
+  isNetworkOfflineError,
+  mergePendingOfflineInvoicesForLedger,
+  type CachedParty,
+} from '@/lib/offline-store';
 import {
   computeCustomerLedgerStatement,
   type LedgerInvoiceInput,
@@ -81,54 +89,82 @@ function CustomerLedgerContent() {
       payments: LedgerPaymentInput[];
     }> => {
       const cachedParties = await getCachedParties();
-      if (!isSupabaseConfigured() || !supabase) {
+      const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (isOfflineNow || !isSupabaseConfigured() || !supabase) {
+        const offlineDs = await getOfflineLedgerDataset(storeId);
         return {
-          parties: cachedParties,
-          rawParties: cachedParties,
-          invoices: [],
-          payments: [],
+          parties: offlineDs.parties as LedgerPartyInput[],
+          rawParties: offlineDs.rawParties,
+          invoices: offlineDs.invoices as LedgerInvoiceInput[],
+          payments: offlineDs.payments as LedgerPaymentInput[],
         };
       }
 
-      const [partiesRes, invoicesRes, paymentsRes] = await Promise.all([
-        supabase
-          .from('parties')
-          .select('id, name, code, ac_code, phone, whatsapp_no, area_id, area_name, district_name, salesperson_id, salesperson_name, opening_balance_paise, current_balance_paise')
-          .eq('store_id', storeId)
-          .eq('is_active', true)
-          .is('deleted_at', null)
-          .order('name', { ascending: true }),
-        supabase
-          .from('invoices')
-          .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at')
-          .eq('store_id', storeId)
-          .is('deleted_at', null)
-          .order('invoice_date', { ascending: true })
-          .order('created_at', { ascending: true }),
-        supabase
-          .from('bill_payments')
-          .select('id, invoice_id, party_id, payment_number, payment_date, amount_paise, payment_mode, reference_number, notes, created_at')
-          .eq('store_id', storeId)
-          .order('payment_date', { ascending: true }),
-      ]);
+      try {
+        const [partiesRes, invoicesRes, paymentsRes] = await Promise.all([
+          supabase
+            .from('parties')
+            .select('id, name, code, ac_code, phone, whatsapp_no, area_id, area_name, district_name, salesperson_id, salesperson_name, opening_balance_paise, current_balance_paise')
+            .eq('store_id', storeId)
+            .eq('is_active', true)
+            .is('deleted_at', null)
+            .order('name', { ascending: true }),
+          supabase
+            .from('invoices')
+            .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at, idempotency_key')
+            .eq('store_id', storeId)
+            .neq('status', 'VOIDED')
+            .neq('status', 'CANCELLED')
+            .or('is_converted.is.null,is_converted.eq.false')
+            .order('invoice_date', { ascending: true })
+            .order('created_at', { ascending: true }),
+          supabase
+            .from('bill_payments')
+            .select('id, invoice_id, party_id, payment_number, payment_date, amount_paise, payment_mode, reference_number, notes, created_at')
+            .eq('store_id', storeId)
+            .order('payment_date', { ascending: true }),
+        ]);
 
-      if (partiesRes.error) throw partiesRes.error;
-      if (invoicesRes.error) throw invoicesRes.error;
-      if (paymentsRes.error) throw paymentsRes.error;
+        if (partiesRes.error) throw partiesRes.error;
+        if (invoicesRes.error) throw invoicesRes.error;
+        if (paymentsRes.error) throw paymentsRes.error;
 
-      const dbParties = (partiesRes.data || []) as LedgerPartyInput[];
-      const cachedById = new Map(cachedParties.map((cp) => [cp.id, cp]));
-      const mergedRawParties: CachedParty[] = dbParties.map((dp) => ({
-        ...(cachedById.get(dp.id) || {}),
-        ...(dp as any),
-      }));
+        const dbParties = (partiesRes.data || []) as LedgerPartyInput[];
+        const dbInvoices = (invoicesRes.data || []) as LedgerInvoiceInput[];
+        const dbPayments = (paymentsRes.data || []) as LedgerPaymentInput[];
 
-      return {
-        parties: dbParties,
-        rawParties: mergedRawParties,
-        invoices: (invoicesRes.data || []) as LedgerInvoiceInput[],
-        payments: (paymentsRes.data || []) as LedgerPaymentInput[],
-      };
+        void cacheServerInvoicesForOffline(storeId, dbInvoices);
+        void cacheServerPaymentsForOffline(storeId, dbPayments);
+
+        const mergedInvoices = (await mergePendingOfflineInvoicesForLedger(
+          storeId,
+          dbInvoices
+        )) as LedgerInvoiceInput[];
+
+        const cachedById = new Map(cachedParties.map((cp) => [cp.id, cp]));
+        const mergedRawParties: CachedParty[] = dbParties.map((dp) => ({
+          ...(cachedById.get(dp.id) || {}),
+          ...(dp as any),
+        }));
+
+        return {
+          parties: dbParties,
+          rawParties: mergedRawParties,
+          invoices: mergedInvoices,
+          payments: dbPayments,
+        };
+      } catch (err) {
+        if (isNetworkOfflineError(err) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          const offlineDs = await getOfflineLedgerDataset(storeId);
+          return {
+            parties: offlineDs.parties as LedgerPartyInput[],
+            rawParties: offlineDs.rawParties,
+            invoices: offlineDs.invoices as LedgerInvoiceInput[],
+            payments: offlineDs.payments as LedgerPaymentInput[],
+          };
+        }
+        throw err;
+      }
     },
     staleTime: 30_000,
   });

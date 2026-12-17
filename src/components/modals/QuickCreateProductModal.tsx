@@ -20,6 +20,8 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { ITEM_UOM_OPTIONS, ITEM_GST_SLABS } from '@/components/products/ItemEditorWorkspace';
 import { itemSchema, formatZodError } from '@/lib/validators';
 import { formatUserError } from '@/lib/format-user-error';
+import { focusNextEnterField, handleFormEnterNavigation } from '@/lib/enter-navigation';
+import AutoCompleteInput from '@/components/AutoCompleteInput';
 
 interface QuickCreateProductModalProps {
   initialName?: string;
@@ -59,22 +61,11 @@ export default function QuickCreateProductModal({
       return;
     }
     if (e.key !== 'Enter' || e.shiftKey) return;
+    if (e.defaultPrevented) return;
     const target = e.target as HTMLElement;
-    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
-    e.preventDefault();
-    const formEl = formRef.current;
-    if (!formEl) return;
-    const focusables = Array.from(
-      formEl.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
-        'input:not([disabled]):not([type="hidden"]), select:not([disabled])'
-      )
-    ).filter((el) => el.offsetParent !== null);
-    const idx = focusables.indexOf(target);
-    if (idx >= 0 && idx + 1 < focusables.length) {
-      const next = focusables[idx + 1];
-      next.focus();
-      if (next instanceof HTMLInputElement) next.select();
-    } else {
+    const advanced = handleFormEnterNavigation(e, formRef.current);
+    if (!advanced && target instanceof HTMLInputElement && target.type !== 'submit') {
+      e.preventDefault();
       void handleSubmit();
     }
   };
@@ -215,7 +206,13 @@ export default function QuickCreateProductModal({
           </button>
         </div>
 
-        <form ref={formRef} onSubmit={handleSubmit} onKeyDown={handleQuickFormKeyDown} className="p-4 space-y-3 text-xs">
+        <form
+          ref={formRef}
+          data-enter-container="true"
+          onSubmit={handleSubmit}
+          onKeyDown={handleQuickFormKeyDown}
+          className="p-4 space-y-3 text-xs"
+        >
           {errorMsg && (
             <div className="bg-red-50 border border-red-200 text-red-800 px-3 py-2 rounded font-semibold text-xs">
               {errorMsg}
@@ -271,17 +268,15 @@ export default function QuickCreateProductModal({
           <div className={`grid ${isStockTrackingEnabled ? 'grid-cols-4' : 'grid-cols-3'} gap-3`}>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">Unit (UOM)</label>
-              <select
+              <AutoCompleteInput
+                ariaLabel="Unit (UOM)"
                 value={uomCode}
-                onChange={(e) => setUomCode(e.target.value)}
-                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded text-xs font-semibold focus:ring-2 focus:ring-blue-600 focus:border-blue-600 focus:outline-none"
-              >
-                {ITEM_UOM_OPTIONS.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
-              </select>
+                allowCustom={true}
+                minDropdownWidth={120}
+                options={ITEM_UOM_OPTIONS.map((u) => ({ value: u, label: u }))}
+                onChange={(val) => setUomCode((val || 'PCS').toUpperCase())}
+                className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded text-xs font-semibold focus:ring-2 focus:ring-blue-600 focus:border-blue-600 focus:outline-none uppercase"
+              />
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">HSN / SAC</label>
@@ -296,17 +291,26 @@ export default function QuickCreateProductModal({
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">GST %</label>
-              <select
+              <AutoCompleteInput
+                ariaLabel="GST %"
                 value={gstRate}
-                onChange={(e) => setGstRate(e.target.value)}
+                allowCustom={false}
+                minDropdownWidth={110}
+                options={ITEM_GST_SLABS.map((slab) => ({
+                  value: String(slab),
+                  label: `${slab}%`,
+                  keywords: `${slab} ${slab}%`,
+                }))}
+                onChange={(val) => setGstRate(val || '18')}
+                onSelectAndAdvance={(_val, _opt) => {
+                  if (!isStockTrackingEnabled) {
+                    void handleSubmit();
+                  } else if (formRef.current) {
+                    requestAnimationFrame(() => focusNextEnterField(document.activeElement as HTMLElement, formRef.current));
+                  }
+                }}
                 className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded text-xs font-bold focus:ring-2 focus:ring-blue-600 focus:border-blue-600 focus:outline-none"
-              >
-                {ITEM_GST_SLABS.map((slab) => (
-                  <option key={slab} value={String(slab)}>
-                    {slab}%
-                  </option>
-                ))}
-              </select>
+              />
             </div>
             {isStockTrackingEnabled && (
               <div>
@@ -325,6 +329,8 @@ export default function QuickCreateProductModal({
           <div className="flex items-center justify-end space-x-2 pt-3 border-t border-slate-200">
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={onClose}
               className="px-3 py-1.5 border border-slate-300 text-slate-700 rounded font-semibold text-xs hover:bg-slate-100 cursor-pointer"
             >

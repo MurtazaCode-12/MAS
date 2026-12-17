@@ -10,6 +10,7 @@ import AppShell from '@/components/layout/AppShell';
 export const metadata: Metadata = {
   title: 'MAS (Mcodes Accounting Software)',
   description: 'Ultra-fast, high-precision retail and wholesale billing & accounting engine',
+  manifest: '/manifest.json',
 };
 
 export default function RootLayout({

@@ -498,28 +498,28 @@ export function buildA5MemoHtml(
     justify-content: space-between;
     align-items: flex-start;
     gap: 10px;
-    border-bottom: 1.5px solid #000000;
-    padding-bottom: 6px;
-    margin-bottom: 6px;
+    border-bottom: 2px solid #000000;
+    padding-bottom: 7px;
+    margin-bottom: 8px;
   }
   .store-name {
-    font-size: 16px;
+    font-size: 21px;
     font-weight: 800;
     color: #000000;
-    line-height: 1.2;
-  }
-  .store-meta {
-    font-size: 11.5px;
-    color: #1E293B;
-    margin-top: 2px;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    line-height: 1.15;
   }
   .doc-meta {
     text-align: right;
     flex-shrink: 0;
-    font-size: 12px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #000000;
+    line-height: 1.35;
   }
   .doc-no {
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 800;
     color: #000000;
   }
@@ -527,41 +527,49 @@ export function buildA5MemoHtml(
     display: grid;
     grid-template-columns: 1.35fr 0.95fr;
     gap: 8px;
-    border: 1px solid #475569;
+    background: #f5f5f5 !important;
+    border: 1.5px solid #000000;
     padding: 6px 8px;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
     font-size: 12px;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   .party-name {
-    font-size: 14px;
+    font-size: 14.5px;
     font-weight: 800;
     color: #000000;
   }
   .meta-line {
     margin-top: 2px;
-    color: #0F172A;
+    color: #000000;
   }
   .lbl {
     font-weight: 700;
-    color: #334155;
+    color: #111827;
   }
   table {
     width: 100%;
     border-collapse: collapse;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
   }
   thead { display: table-header-group; }
   th, td {
-    border: 1px solid #64748B;
+    border: 1px solid #475569;
     padding: 4px 5px;
     vertical-align: top;
     color: #000000;
     font-size: 12.5px;
   }
   th {
-    background: #F1F5F9;
+    background: #eaeaea !important;
+    border-top: 1.5px solid #000000;
+    border-bottom: 1.5px solid #000000;
     font-weight: 700;
     font-size: 12px;
+    color: #000000;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   tbody tr:nth-child(even) { background: #F8FAFC; }
   tr, .totals-wrap { break-inside: avoid; page-break-inside: avoid; }
@@ -584,12 +592,15 @@ export function buildA5MemoHtml(
     padding: 2px 0;
   }
   .tot-grand {
-    border-top: 1.5px solid #000000;
-    margin-top: 4px;
-    padding-top: 5px;
-    font-size: 15.5px;
+    background: #efefef !important;
+    border: 2px solid #000000;
+    margin-top: 5px;
+    padding: 6px 8px;
+    font-size: 16px;
     font-weight: 800;
     color: #000000;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   .tot-paid {
     border-top: 1px dashed #94A3B8;
@@ -604,6 +615,10 @@ export function buildA5MemoHtml(
     font-weight: 600;
     color: #0F172A;
   }
+  body, .doc, .party-grid, th, .tot-grand {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
 </style>
 </head>
 <body>
@@ -612,8 +627,6 @@ export function buildA5MemoHtml(
     <div class="top-head">
       <div>
         <div class="store-name">${storeName}</div>
-        ${storeAddress ? `<div class="store-meta">${storeAddress}</div>` : ''}
-        ${storePhone ? `<div class="store-meta">Ph: ${storePhone}</div>` : ''}
       </div>
       <div class="doc-meta">
         <div class="doc-no mono">No: ${cleanHtmlText(data.invoiceNumber)}</div>

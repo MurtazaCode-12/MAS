@@ -4,7 +4,15 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useRouter } from 'next/navigation';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
-import { setStoreWriteLock } from '@/lib/offline-store';
+import {
+  cacheStoreSettingsForOffline,
+  getCachedStoreSettingsForOffline,
+  getOfflineSessionSnapshot,
+  isNetworkOfflineError,
+  isOfflineSnapshotValid,
+  mergeOfflineSessionStoreSnapshot,
+  setStoreWriteLock,
+} from '@/lib/offline-store';
 import { useAuth } from '@/context/AuthContext';
 import {
   BillingCycle,
@@ -357,10 +365,18 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
     };
   };
 
-  const fetchEntitlementOverrides = useCallback(async (storeId: string) => {
+  const fetchEntitlementOverrides = useCallback(async (storeId: string): Promise<StoreEntitlementOverride[]> => {
     if (!storeId || !isSupabaseConfigured() || !supabase) {
       setEntitlementOverrides([]);
-      return;
+      return [];
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const snap = await getOfflineSessionSnapshot();
+      const cached = snap?.active_store_id === storeId && Array.isArray(snap.entitlement_overrides)
+        ? (snap.entitlement_overrides as StoreEntitlementOverride[])
+        : [];
+      setEntitlementOverrides(cached);
+      return cached;
     }
     try {
       const { data, error } = await supabase
@@ -368,12 +384,83 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         .select('*')
         .eq('store_id', storeId);
       if (!error && Array.isArray(data)) {
-        setEntitlementOverrides(data as StoreEntitlementOverride[]);
+        const list = data as StoreEntitlementOverride[];
+        setEntitlementOverrides(list);
+        return list;
+      }
+      if (error && isNetworkOfflineError(error)) {
+        const snap = await getOfflineSessionSnapshot();
+        const cached = snap?.active_store_id === storeId && Array.isArray(snap.entitlement_overrides)
+          ? (snap.entitlement_overrides as StoreEntitlementOverride[])
+          : [];
+        setEntitlementOverrides(cached);
+        return cached;
       }
     } catch (err) {
       console.warn('Could not load store entitlement overrides:', err);
     }
+    return [];
   }, []);
+
+  const hydrateFromOfflineSnapshot = useCallback(async (userId: string): Promise<TenantStore | null> => {
+    const snap = await getOfflineSessionSnapshot();
+    if (!snap || !isOfflineSnapshotValid(snap) || snap.user_id !== userId) {
+      return null;
+    }
+    let candidateStore: TenantStore | null = snap.store?.id ? (snap.store as TenantStore) : null;
+    const candidateList: TenantStore[] = Array.isArray(snap.stores_list) && snap.stores_list.length > 0
+      ? (snap.stores_list as TenantStore[])
+      : candidateStore
+      ? [candidateStore]
+      : [];
+
+    if (!candidateStore && candidateList.length > 0) {
+      const storedId = typeof window !== 'undefined' ? localStorage.getItem('mas_active_store_id') : null;
+      candidateStore = candidateList.find((s) => s.id === storedId) || candidateList[0];
+    }
+    if (!candidateStore?.id) return null;
+
+    const cachedSettings = await getCachedStoreSettingsForOffline(candidateStore.id);
+    if (cachedSettings) {
+      candidateStore = {
+        ...candidateStore,
+        track_stock:
+          typeof cachedSettings.track_stock === 'boolean'
+            ? cachedSettings.track_stock
+            : candidateStore.track_stock,
+        track_stock_configured: Boolean(
+          cachedSettings.track_stock_configured ?? candidateStore.track_stock_configured
+        ),
+        onboarding_completed:
+          typeof cachedSettings.onboarding_completed === 'boolean'
+            ? cachedSettings.onboarding_completed || candidateStore.onboarding_completed
+            : candidateStore.onboarding_completed,
+        is_pin_configured: Boolean(
+          cachedSettings.is_pin_configured ?? candidateStore.is_pin_configured
+        ),
+      };
+    }
+
+    setStoresList(candidateList.length > 0 ? candidateList : [candidateStore]);
+    setActiveStore(candidateStore);
+    setEntitlementOverrides(
+      Array.isArray(snap.entitlement_overrides)
+        ? (snap.entitlement_overrides as StoreEntitlementOverride[])
+        : []
+    );
+    if (
+      isSuperAdmin &&
+      snap.is_read_only_support_mode &&
+      snap.active_support_session?.expiresAt &&
+      Date.parse(snap.active_support_session.expiresAt) > Date.now()
+    ) {
+      setActiveSupportSession(snap.active_support_session as ActiveSupportSession);
+    }
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('mas_active_store_id', candidateStore.id);
+    }
+    return candidateStore;
+  }, [isSuperAdmin]);
 
   const refreshTenantConfig = useCallback(async (): Promise<TenantStore | null> => {
     if (!isSupabaseConfigured() || !supabase) {
@@ -394,8 +481,14 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
 
     let resolvedStore: TenantStore | null = null;
     try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const offlineStore = await hydrateFromOfflineSnapshot(user.id);
+        return offlineStore;
+      }
+
       // Read live active support session from sessionStorage so endSupportSession/startSupportSession take effect immediately
       let liveSupportStoreId: string | null = null;
+      let liveSupportObj: ActiveSupportSession | null = null;
       if (isSuperAdmin && typeof window !== 'undefined') {
         try {
           const rawSess = window.sessionStorage.getItem(SUPPORT_SESSION_STORAGE_KEY);
@@ -403,6 +496,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
             const parsedSess = JSON.parse(rawSess) as ActiveSupportSession;
             if (parsedSess?.storeId && parsedSess?.expiresAt && Date.parse(parsedSess.expiresAt) > Date.now()) {
               liveSupportStoreId = parsedSess.storeId;
+              liveSupportObj = parsedSess;
             }
           }
         } catch {
@@ -418,6 +512,14 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
           .eq('is_active', true),
         supabase.from('stores').select('*').order('name'),
       ]);
+
+      if (
+        (membershipRes.error && isNetworkOfflineError(membershipRes.error)) ||
+        (storesRes.error && isNetworkOfflineError(storesRes.error))
+      ) {
+        const offlineStore = await hydrateFromOfflineSnapshot(user.id);
+        return offlineStore;
+      }
 
       const ownedStoreIds = new Set(
         (membershipRes.data || [])
@@ -448,6 +550,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         }
 
         if (selected) {
+          let loadedSettingsRow: any = null;
           try {
             const { data: settingsRow } = await supabase
               .from('store_settings')
@@ -455,6 +558,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
               .eq('store_id', selected.id)
               .maybeSingle();
             if (settingsRow) {
+              loadedSettingsRow = settingsRow;
               selected = {
                 ...selected,
                 track_stock:
@@ -484,7 +588,21 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
           if (typeof window !== 'undefined') {
             localStorage.setItem('mas_active_store_id', selected.id);
           }
-          await fetchEntitlementOverrides(selected.id);
+          const loadedOverrides = await fetchEntitlementOverrides(selected.id);
+
+          if (loadedSettingsRow) {
+            await cacheStoreSettingsForOffline(selected.id, loadedSettingsRow);
+          }
+          await mergeOfflineSessionStoreSnapshot({
+            user_id: user.id,
+            active_store_id: selected.id,
+            store: selected,
+            stores_list: scopedList,
+            entitlement_overrides: loadedOverrides,
+            is_read_only_support_mode: Boolean(isSuperAdmin && liveSupportStoreId === selected.id),
+            active_support_session: liveSupportObj,
+            onboarding_completed: selected.onboarding_completed,
+          });
         } else {
           setStoresList(scopedList);
           setActiveStore(UNPROVISIONED_TENANT);
@@ -504,12 +622,16 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         setEntitlementOverrides([]);
       }
     } catch (err) {
+      if (isNetworkOfflineError(err) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        const offlineStore = await hydrateFromOfflineSnapshot(user.id);
+        if (offlineStore) return offlineStore;
+      }
       console.warn('Could not load tenant stores from Supabase:', err);
     } finally {
       setIsLoading(false);
     }
     return resolvedStore;
-  }, [isAuthInitialized, user?.id, isSuperAdmin, fetchEntitlementOverrides]);
+  }, [isAuthInitialized, user?.id, isSuperAdmin, fetchEntitlementOverrides, hydrateFromOfflineSnapshot]);
 
   useEffect(() => {
     refreshTenantConfig();

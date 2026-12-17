@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { usePathname } from 'next/navigation';
 import Sidebar from '@/components/layout/Sidebar';
 import Header from '@/components/layout/Header';
@@ -12,20 +12,36 @@ import MobileBottomNav from '@/components/layout/MobileBottomNav';
 import WhatsAppFallbackToast from '@/components/modals/WhatsAppFallbackToast';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuth } from '@/context/AuthContext';
+import { useTenantConfig } from '@/context/TenantConfigContext';
 import { normalizeAppPath } from '@/lib/route-path';
 import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
+import { registerOfflineServiceWorker } from '@/lib/pwa-register';
+import { maybeRunDailyLocalBackup } from '@/lib/local-backup';
 
 const AUTH_PAGES = ['/login', '/signup', '/onboarding'];
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = normalizeAppPath(usePathname());
-  const { user, isSuperAdmin, mfaFactorId, isMfaVerified } = useAuth();
+  const { user, isSuperAdmin, mfaFactorId, isMfaVerified, offlineReverifyNeeded, signOut } = useAuth();
+  const { activeStore } = useTenantConfig();
   const isStrictSuperAdmin = Boolean(isSuperAdmin === true && isStrictPlatformSuperAdmin(user));
   const isStandaloneSuperAdminGate =
     pathname === '/super-admin' && (!isStrictSuperAdmin || (Boolean(mfaFactorId) && !isMfaVerified));
   const isAuthPage = AUTH_PAGES.includes(pathname) || isStandaloneSuperAdminGate;
   const isBillingWorkspace = pathname === '/';
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    void registerOfflineServiceWorker();
+  }, []);
+
+  useEffect(() => {
+    if (!user?.id || !activeStore?.id) return;
+    void maybeRunDailyLocalBackup(
+      activeStore.id,
+      activeStore.trade_name || activeStore.name || 'MAS Store'
+    );
+  }, [user?.id, activeStore?.id, activeStore?.trade_name, activeStore?.name]);
 
   const handleCloseTablet = useCallback(() => {
     setTabletDrawerOpen(false);
@@ -49,6 +65,20 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         }`}
       >
         <LicenseWarningBanner />
+        {offlineReverifyNeeded && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 flex items-center justify-between gap-3">
+            <span>
+              Connection restored — please sign in to sync queued offline changes (unsaved drafts remain safe).
+            </span>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0"
+            >
+              Sign In to Sync
+            </button>
+          </div>
+        )}
         <TauriAutoUpdater />
         <Header onOpenSidebar={() => setTabletDrawerOpen(true)} />
         <Sidebar tabletOpen={tabletDrawerOpen} onCloseTablet={handleCloseTablet} />

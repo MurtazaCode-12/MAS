@@ -65,10 +65,12 @@ function DailyCashPulseComponent() {
         // 1. Fetch Today's Invoices
         const { data: invoices, error } = await supabase
           .from('invoices')
-          .select('id, invoice_type, total_paise, payment_mode, paid_amount_paise, status')
+          .select('id, invoice_type, total_paise, payment_mode, paid_amount_paise, status, is_converted')
           .eq('store_id', storeId)
           .gte('invoice_date', today)
-          .neq('status', 'VOIDED');
+          .neq('status', 'VOIDED')
+          .neq('status', 'CANCELLED')
+          .or('is_converted.is.null,is_converted.eq.false');
 
         if (!error && invoices) {
           for (const inv of invoices) {

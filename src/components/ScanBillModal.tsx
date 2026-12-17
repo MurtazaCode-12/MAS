@@ -223,12 +223,14 @@ export default function ScanBillModal({
       if (e.key === 'Escape') {
         if (showPartySelector || pickingItemRowKey) return;
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         abortControllerRef.current?.abort();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [isOpen, onClose, showPartySelector, pickingItemRowKey]);
 
   const handleCancelScan = () => {

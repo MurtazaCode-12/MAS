@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { X, Printer, MessageCircle, Mail, Download, AlertTriangle } from 'lucide-react';
 import { formatINR, toRupees, computePercentagePaise, splitIntraStateGstPaise } from '@/lib/money';
@@ -217,6 +217,20 @@ export default function PakkaGSTInvoiceModal({
     e.preventDefault();
     handleDispatchEmail();
   });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showWaMultiModal) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose, showWaMultiModal]);
 
   const handlePrint = async (forceBrowserFallback = false) => {
     setIsPrinting(true);

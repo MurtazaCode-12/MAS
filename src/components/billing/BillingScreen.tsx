@@ -32,6 +32,8 @@ import {
   LayoutGrid,
   List as ListIcon,
   Camera,
+  Eye,
+  Save,
 } from 'lucide-react';
 import { 
   toPaise, 
@@ -57,6 +59,7 @@ import {
   cacheParties, 
   addCachedParty,
   syncMasterDataFromSupabase,
+  generateNextOfflineInvoiceNumber,
   queueOfflineInvoice,
   syncPendingInvoices,
   discardOfflineInvoice,
@@ -74,7 +77,7 @@ import {
   clearDuplicateBillingDraft,
 } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
-import { handleFormEnterKey } from '@/lib/enter-navigation';
+import { handleFormEnterNavigation, hasActiveNavigationOverlay } from '@/lib/enter-navigation';
 import { formatUserError } from '@/lib/format-user-error';
 import { invoicePayloadSchema, filterCommittedInvoiceItems, formatZodError } from '@/lib/validators';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -118,6 +121,7 @@ import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
 import ScanBillModal, { ScanBillOpenInBillingPayload } from '@/components/ScanBillModal';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import OwnerPinModal from '@/components/modals/OwnerPinModal';
+import AutoCompleteInput, { AutoCompleteOption } from '@/components/AutoCompleteInput';
 
 export interface BilledLineItem {
   productId: string;
@@ -239,6 +243,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 if (e.shiftKey) {
                   if (index > 0) onFocusCell?.(index - 1, 'disc');
                 } else {
@@ -265,6 +270,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 onFocusCell?.(index, e.shiftKey ? 'qty' : 'disc');
               }
             }}
@@ -290,6 +296,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
+                e.stopPropagation();
                 if (e.shiftKey) {
                   onFocusCell?.(index, 'rate');
                 } else {
@@ -320,6 +327,8 @@ export const BillingLineRow = React.memo(function BillingLineRow({
       <td className="py-1.5 pl-2 pr-4 text-center">
         <button
           type="button"
+          tabIndex={-1}
+          data-enter-skip="true"
           onClick={() => onRemove(index)}
           className="min-h-[44px] min-w-[44px] lg:min-h-[32px] lg:min-w-[32px] inline-flex items-center justify-center rounded-[6px] text-[#94A3B8] hover:text-[#B91C1C] hover:bg-[#FEF2F2] cursor-pointer transition-colors duration-150"
           title="Remove item"
@@ -414,6 +423,8 @@ const MobileLineItemCard = React.memo(function MobileLineItemCard({
       <div className="grid grid-cols-2 gap-2 pt-1">
         <button
           type="button"
+          tabIndex={-1}
+          data-enter-skip="true"
           onClick={() => setIsEditing((prev) => !prev)}
           className={`min-h-[44px] rounded-[6px] border text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 ${
             isEditing
@@ -427,6 +438,8 @@ const MobileLineItemCard = React.memo(function MobileLineItemCard({
 
         <button
           type="button"
+          tabIndex={-1}
+          data-enter-skip="true"
           onClick={() => onRemove(index)}
           className="min-h-[44px] rounded-[6px] border border-[#E2E8F0] bg-[#FEF2F2] hover:bg-red-100 text-[#B91C1C] text-sm font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150"
         >
@@ -705,8 +718,6 @@ export default function BillingScreen() {
   const [bookingStation, setBookingStation] = useState<string>('');
   const [dispatchMode, setDispatchMode] = useState<'ROAD' | 'COURIER' | 'TEMPO' | 'SELF_PICKUP'>('ROAD');
   const [packedBy, setPackedBy] = useState<string>('');
-  const [packedByCustomMode, setPackedByCustomMode] = useState<boolean>(false);
-  const [showLogisticsDrawer, setShowLogisticsDrawer] = useState<boolean>(false);
   const [showLoadOrderModal, setShowLoadOrderModal] = useState<boolean>(false);
   const [salesOrderId, setSalesOrderId] = useState<string | undefined>(undefined);
   const [salesOrderNumber, setSalesOrderNumber] = useState<string | undefined>(undefined);
@@ -723,14 +734,14 @@ export default function BillingScreen() {
   const refDate = useRef<HTMLInputElement>(null);
   const refSearch = useRef<HTMLInputElement>(null);
   const refQty = useRef<HTMLInputElement>(null);
-  const refUom = useRef<HTMLSelectElement>(null);
+  const refUom = useRef<HTMLInputElement>(null);
   const refRate = useRef<HTMLInputElement>(null);
   const refDisc = useRef<HTMLInputElement>(null);
   const refCashTendered = useRef<HTMLInputElement>(null);
   const refAdditionalDiscount = useRef<HTMLInputElement>(null);
-  const refPacking = useRef<HTMLInputElement>(null);
   const refFreight = useRef<HTMLInputElement>(null);
-  const refTransport = useRef<HTMLInputElement>(null);
+  const refPackedByInput = useRef<HTMLInputElement>(null);
+  const refTransporterName = useRef<HTMLInputElement>(null);
   const refCheckoutBtn = useRef<HTMLButtonElement>(null);
 
   // Synchronous Ref-Map for Desktop-Speed Row & Cell Focus (keyed by `${rowIndex}-${field}`)
@@ -766,15 +777,42 @@ export default function BillingScreen() {
   const exitArmedRef = useRef<boolean>(false);
   const invoicePreviewSeqRef = useRef<number>(0);
 
-  const focusFooterStart = useCallback(() => {
-    if (refCheckoutBtn.current && !refCheckoutBtn.current.disabled) {
-      refCheckoutBtn.current.scrollIntoView({ block: 'nearest' });
-      refCheckoutBtn.current.focus();
+  const focusPackedBy = useCallback(() => {
+    if (refPackedByInput.current) {
+      refPackedByInput.current.scrollIntoView({ block: 'nearest' });
+      refPackedByInput.current.focus();
+      refPackedByInput.current.select();
+      return true;
+    }
+    return false;
+  }, []);
+
+  const focusPaidAmountOrNext = useCallback(() => {
+    if (refCashTendered.current) {
+      refCashTendered.current.scrollIntoView({ block: 'nearest' });
+      refCashTendered.current.focus();
+      refCashTendered.current.select();
       return;
     }
-    refAdditionalDiscount.current?.focus();
-    refAdditionalDiscount.current?.select();
-  }, []);
+    if (focusPackedBy()) return;
+    refCheckoutBtn.current?.focus();
+  }, [focusPackedBy]);
+
+  const focusFooterStart = useCallback(() => {
+    if (refAdditionalDiscount.current) {
+      refAdditionalDiscount.current.scrollIntoView({ block: 'nearest' });
+      refAdditionalDiscount.current.focus();
+      refAdditionalDiscount.current.select();
+      return;
+    }
+    if (refFreight.current) {
+      refFreight.current.scrollIntoView({ block: 'nearest' });
+      refFreight.current.focus();
+      refFreight.current.select();
+      return;
+    }
+    focusPaidAmountOrNext();
+  }, [focusPaidAmountOrNext]);
 
   const handleDoubleEnterExit = useCallback(() => {
     // Minimum One Item Guard: If bill has 0 items, disable Double-Enter exit to footer completely
@@ -789,6 +827,38 @@ export default function BillingScreen() {
     setShowItemOverlay(false);
     focusFooterStart();
   }, [items.length, focusFooterStart]);
+
+  const paymentModeOptions: AutoCompleteOption[] = useMemo(() => {
+    const opts: AutoCompleteOption[] = [];
+    if (canUsePaymentMode('CASH')) opts.push({ value: 'CASH', label: 'Cash Counter', keywords: 'cash' });
+    if (canUsePaymentMode('UPI')) opts.push({ value: 'UPI', label: 'UPI / QR Code', keywords: 'upi qr online' });
+    if (canUsePaymentMode('BANK_TRANSFER')) {
+      opts.push({ value: 'BANK_TRANSFER', label: 'Bank Transfer', keywords: 'bank neft rtgs imps' });
+    }
+    if (canUsePaymentMode('CREDIT')) opts.push({ value: 'CREDIT', label: 'Credit Ledger', keywords: 'credit udhaar' });
+    return opts;
+  }, [canUsePaymentMode]);
+
+  const packedByOptions: AutoCompleteOption[] = useMemo(
+    () =>
+      staffMembers.map((s) => ({
+        value: s.name,
+        label: s.name,
+        sublabel: s.role.replace('_', ' '),
+        keywords: `${s.name} ${s.role}`,
+      })),
+    [staffMembers]
+  );
+
+  const activeProductUomOptions: AutoCompleteOption[] = useMemo(() => {
+    if (!matchedProduct || !matchedProduct.tiers?.length) {
+      return [{ value: '1', label: 'PCS' }];
+    }
+    return matchedProduct.tiers.map((tier) => ({
+      value: String(tier.tier_level),
+      label: tier.uom_code || tier.uom_name || 'PCS',
+    }));
+  }, [matchedProduct]);
 
   // Dropdown Scroll Container Refs (Container-constrained scrolling without scrolling window)
   const customerDropdownRef = useRef<HTMLDivElement>(null);
@@ -1156,21 +1226,35 @@ export default function BillingScreen() {
     async (type: 'KACCHA_ESTIMATE' | 'PAKKA_GST', targetDate?: string) => {
       const seq = ++invoicePreviewSeqRef.current;
       const dateVal = (targetDate || invoiceDate || new Date().toISOString().split('T')[0]).trim();
+      const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+
+      if (!isOnline || !isSupabaseConfigured() || !supabase || !isValidUUID(activeStoreId)) {
+        const offlineRef = await generateNextOfflineInvoiceNumber(activeStoreId, type);
+        if (invoicePreviewSeqRef.current === seq) {
+          setInvoiceNumber(offlineRef);
+        }
+        return;
+      }
+
       const optimisticPreview = generateVoucherNumberPreview(type, 1, dateVal);
       setInvoiceNumber(optimisticPreview);
 
-      if (isSupabaseConfigured() && supabase && isValidUUID(activeStoreId)) {
-        try {
-          const { data, error } = await supabase.rpc('get_next_voucher_preview', {
-            p_store_id: activeStoreId,
-            p_voucher_type: type,
-            p_date: dateVal,
-          });
-          if (!error && data && invoicePreviewSeqRef.current === seq) {
-            setInvoiceNumber(String(data));
-          }
-        } catch {
-          // Offline / slow network safely keeps optimistic sequential preview
+      try {
+        const { data, error } = await supabase.rpc('get_next_voucher_preview', {
+          p_store_id: activeStoreId,
+          p_voucher_type: type,
+          p_date: dateVal,
+        });
+        if (!error && data && invoicePreviewSeqRef.current === seq) {
+          setInvoiceNumber(String(data));
+        } else if (error && invoicePreviewSeqRef.current === seq) {
+          const offlineRef = await generateNextOfflineInvoiceNumber(activeStoreId, type);
+          setInvoiceNumber(offlineRef);
+        }
+      } catch {
+        if (invoicePreviewSeqRef.current === seq) {
+          const offlineRef = await generateNextOfflineInvoiceNumber(activeStoreId, type);
+          setInvoiceNumber(offlineRef);
         }
       }
     },
@@ -1280,13 +1364,6 @@ export default function BillingScreen() {
     router.push('/invoices');
   });
 
-  useHotkeys('f3', (e) => {
-    e.preventDefault();
-    lastEmptyEnterTimeRef.current = null;
-    exitArmedRef.current = false;
-    setShowLogisticsDrawer((prev) => !prev);
-  });
-
   useHotkeys('f4', (e) => {
     e.preventDefault();
     lastEmptyEnterTimeRef.current = null;
@@ -1354,10 +1431,11 @@ export default function BillingScreen() {
   useHotkeys('f10', (e) => {
     e.preventDefault();
     if (items.length === 0) {
-      setAlertMessage('Please add at least one item before previewing Tax Invoice.');
+      setAlertMessage('Please add at least one item before previewing.');
       setTimeout(() => setAlertMessage(null), 3000);
       return;
     }
+    setActivePrintData(null);
     setShowPakkaModal(true);
   });
 
@@ -1408,6 +1486,7 @@ export default function BillingScreen() {
       return;
     }
     if (invoiceType === 'PAKKA_GST') {
+      setActivePrintData(null);
       setShowPakkaModal(true);
     } else {
       handlePrintKaccha();
@@ -1607,30 +1686,16 @@ export default function BillingScreen() {
         setShowProductDropdown(false);
         return;
       }
-      if (showLogisticsDrawer) {
-        e.preventDefault();
-        setShowLogisticsDrawer(false);
-        refSearch.current?.focus();
-        refSearch.current?.select();
-        return;
-      }
 
       const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-      if (activeEl === refSearch.current && searchQuery.trim().length > 0) {
-        e.preventDefault();
-        lastEmptyEnterTimeRef.current = null;
-        exitArmedRef.current = false;
-        setSearchQuery('');
+      if (hasActiveNavigationOverlay(activeEl, billingRootRef.current)) {
         return;
       }
 
       e.preventDefault();
-      if (activeEl && activeEl.closest('[data-final-billing-panel="true"]')) {
-        refSearch.current?.focus();
-        refSearch.current?.select();
-      } else {
-        focusFooterStart();
-      }
+      lastEmptyEnterTimeRef.current = null;
+      exitArmedRef.current = false;
+      focusFooterStart();
     },
     { enableOnFormTags: true }
   );
@@ -1691,7 +1756,7 @@ export default function BillingScreen() {
     }
   };
 
-  const applySimpleProduct = (prod: CachedProduct) => {
+  const applySimpleProduct = (prod: CachedProduct, focusQty = true) => {
     setMatchedProduct(prod);
     setSelectedVariant(null);
     setSelectedSize(null);
@@ -1721,14 +1786,16 @@ export default function BillingScreen() {
     setEntryDiscValue('0');
     setEntryDiscPct('0');
 
-    // Move focus directly to Quantity input (Smart Bypass)
-    setTimeout(() => {
-      refQty.current?.focus();
-      refQty.current?.select();
-    }, 50);
+    if (focusQty) {
+      // Move focus directly to Quantity input (Smart Bypass)
+      setTimeout(() => {
+        refQty.current?.focus();
+        refQty.current?.select();
+      }, 40);
+    }
   };
 
-  const applySelectedSize = (prod: CachedProduct, size: CachedProductSize) => {
+  const applySelectedSize = (prod: CachedProduct, size: CachedProductSize, focusQty = true) => {
     setMatchedProduct(prod);
     setSelectedSize(size);
     setSelectedVariant(null);
@@ -1737,7 +1804,7 @@ export default function BillingScreen() {
     setDrilldownStep('NONE');
     setDrilldownCategory(null);
     setDrilldownProduct(null);
-    setSearchQuery(`${prod.name} — ${size.size}`);
+    setSearchQuery(prod.name);
     setIsEntryRateManuallyEdited(false);
     lastEmptyEnterTimeRef.current = null;
     exitArmedRef.current = false;
@@ -1762,13 +1829,15 @@ export default function BillingScreen() {
     setEntryDiscValue('0');
     setEntryDiscPct('0');
 
-    setTimeout(() => {
-      refQty.current?.focus();
-      refQty.current?.select();
-    }, 50);
+    if (focusQty) {
+      setTimeout(() => {
+        refQty.current?.focus();
+        refQty.current?.select();
+      }, 40);
+    }
   };
 
-  const applySelectedVariant = (prod: CachedProduct, variant: CachedProductVariant) => {
+  const applySelectedVariant = (prod: CachedProduct, variant: CachedProductVariant, focusQty = true) => {
     setMatchedProduct(prod);
     setSelectedVariant(variant);
     setSelectedSize(null);
@@ -1777,7 +1846,7 @@ export default function BillingScreen() {
     setDrilldownStep('NONE');
     setDrilldownCategory(null);
     setDrilldownProduct(null);
-    setSearchQuery(`${prod.name} — ${variant.variant_type} (${variant.size})`);
+    setSearchQuery(prod.name);
     setIsEntryRateManuallyEdited(false);
     lastEmptyEnterTimeRef.current = null;
     exitArmedRef.current = false;
@@ -1803,26 +1872,49 @@ export default function BillingScreen() {
     setEntryDiscValue('0');
     setEntryDiscPct('0');
 
-    // Return to Billing Line: focus lands automatically on Qty
-    setTimeout(() => {
-      refQty.current?.focus();
-      refQty.current?.select();
-    }, 50);
+    if (focusQty) {
+      // Return to Billing Line: focus lands automatically on Qty
+      setTimeout(() => {
+        refQty.current?.focus();
+        refQty.current?.select();
+      }, 40);
+    }
   };
 
   const handleSelectProduct = (prod: CachedProduct) => {
     setMatchedProduct(prod);
     setShowProductDropdown(false);
 
-    // Smart Bypass: If product has NO variants, skip selector and jump directly to Qty
-    if (!prod.variants || prod.variants.length === 0) {
+    const activeVars = (prod.variants || []).filter(
+      (v) => v.is_hidden !== true && v.is_active !== false && !v.deleted_at
+    );
+
+    // Smart Bypass: If product has NO active variants, skip selector and jump directly to Qty
+    if (activeVars.length === 0) {
+      const activeSizes = (prod.sizes || []).filter(
+        (s) => s.is_hidden !== true && s.is_active !== false && !s.deleted_at
+      );
+      if (activeSizes.length === 1) {
+        applySelectedSize(prod, activeSizes[0]);
+        return;
+      }
+      if (activeSizes.length > 1) {
+        setSearchQuery(prod.name);
+        setShowItemOverlay(true);
+        return;
+      }
       applySimpleProduct(prod);
+      return;
+    }
+
+    if (activeVars.length === 1) {
+      applySelectedVariant(prod, activeVars[0]);
       return;
     }
 
     // Check if search query matches a variant's code or SKU directly
     const q = searchQuery.trim().toLowerCase();
-    const directVariant = prod.variants.find(
+    const directVariant = activeVars.find(
       (v) =>
         (v.variant_code && v.variant_code.toLowerCase() === q) ||
         (v.sku && v.sku.toLowerCase() === q)
@@ -1978,7 +2070,7 @@ export default function BillingScreen() {
 
     const isNextTaxInvoice = nextType === 'PAKKA_GST';
 
-    // Sync Logistics & Transport (F3) GST rates strictly with voucher mode
+    // Sync Freight GST rates strictly with voucher mode
     if (isNextTaxInvoice) {
       setFreightGstRate(savedTaxFreightGstRateRef.current || 18);
       setTransportGstRate(savedTaxTransportGstRateRef.current || 18);
@@ -2298,13 +2390,17 @@ export default function BillingScreen() {
     setItems((prev) => prev.filter((_, i) => i !== index));
   }, []);
 
-  const handleSelectParty = (party: CachedParty) => {
+  const applyPartySelectionState = (party: CachedParty) => {
     setSelectedParty(party);
     setCustomerSearchQuery(party.name);
     setTransporterName(party.transport_name || party.logistics_details?.transporter_name || '');
     setBookingStation(party.booking_station || party.logistics_details?.booking_station || '');
     setShowCustomerDropdown(false);
     setShowCustomerModal(false);
+  };
+
+  const handleSelectParty = (party: CachedParty) => {
+    applyPartySelectionState(party);
     setTimeout(() => {
       refSearch.current?.focus();
       refSearch.current?.select();
@@ -2345,7 +2441,6 @@ export default function BillingScreen() {
     setBookingStation('');
     setDispatchMode('ROAD');
     setPackedBy('');
-    setPackedByCustomMode(false);
     setSalesOrderId(undefined);
     setSalesOrderNumber(undefined);
     setLastSoldInfo(null);
@@ -2479,6 +2574,8 @@ export default function BillingScreen() {
       if (recentParty) {
         setSelectedParty(recentParty);
         setCustomerSearchQuery(recentParty.name);
+        setTransporterName(recentParty.transport_name || recentParty.logistics_details?.transporter_name || '');
+        setBookingStation(recentParty.booking_station || recentParty.logistics_details?.booking_station || '');
       }
       setInvoiceType(invType);
       generateNewInvoiceNumber(invType);
@@ -2509,8 +2606,7 @@ export default function BillingScreen() {
             .join(', ')
         : selectedParty?.area_name);
 
-    const effectiveTransportName =
-      transporterName || selectedParty?.transport_name || selectedParty?.logistics_details?.transporter_name || undefined;
+    const effectiveTransportName = transporterName.trim() || undefined;
     const effectivePaidPaise = paymentMode === 'CREDIT' ? 0 : clampedCashAppliedPaise;
 
     return {
@@ -2638,68 +2734,108 @@ export default function BillingScreen() {
     setShowQuickCreateCustomerModal(true);
   };
 
-  const handleOpenCheckout = () => {
-    if (selectedParty?.is_blacklisted) {
-      setAlertMessage(`⛔ Invoicing Blocked: Customer "${selectedParty.name}" is BLACKLISTED.`);
-      setTimeout(() => setAlertMessage(null), 5000);
-      return;
-    }
-    if (selectedParty?.credit_hold && paymentMode === 'CREDIT') {
-      if (!hasPermission('can_override_credit_lock')) {
-        setPendingPinAction({
-          reason: `Credit Lock Override: Customer "${selectedParty.name}" is on CREDIT HOLD.`,
-          actionType: 'CREDIT_LOCK_OVERRIDE',
-          referenceId: selectedParty.id,
-          callback: () => {
-            const printData = buildPrintData();
-            setActivePrintData(printData);
-            setShowCheckoutModal(true);
-          },
-        });
-        setShowOwnerPinModal(true);
+  const validateBeforeBillAction = useCallback(
+    (onAuthorized: () => void) => {
+      if (selectedParty?.is_blacklisted) {
+        setAlertMessage(`⛔ Invoicing Blocked: Customer "${selectedParty.name}" is BLACKLISTED.`);
+        setTimeout(() => setAlertMessage(null), 5000);
         return;
       }
-    }
-    if (isReadOnlyLicense) {
-      setAlertMessage('⚠️ Organization license is suspended/restricted. Operating in Read-Only Mode.');
-      setTimeout(() => setAlertMessage(null), 4000);
-      return;
-    }
-    if (invoiceType === 'PAKKA_GST' && !canUseTaxInvoiceFeature) {
-      setAlertMessage('⚠️ Tax Invoice (F2 / PAKKA_GST) module is disabled for this company by Platform Admin.');
-      setTimeout(() => setAlertMessage(null), 4000);
-      return;
-    }
-    if (invoiceType === 'KACCHA_ESTIMATE' && !canUseEstimateMemoFeature) {
-      setAlertMessage('⚠️ Estimate Memo module is disabled for this company by Platform Admin.');
-      setTimeout(() => setAlertMessage(null), 4000);
-      return;
-    }
-    if (!canCreateCurrentVoucher) {
-      setAlertMessage(
-        invoiceType === 'PAKKA_GST' && !canIssueTaxInvoice
-          ? '⚠️ Your role cannot issue Tax Invoices. Switch to Estimate Memo or request permissions.'
-          : '⚠️ Your role does not have permission to create vouchers.'
-      );
-      setTimeout(() => setAlertMessage(null), 4000);
-      return;
-    }
+      if (selectedParty?.credit_hold && paymentMode === 'CREDIT') {
+        if (!hasPermission('can_override_credit_lock')) {
+          setPendingPinAction({
+            reason: `Credit Lock Override: Customer "${selectedParty.name}" is on CREDIT HOLD.`,
+            actionType: 'CREDIT_LOCK_OVERRIDE',
+            referenceId: selectedParty.id,
+            callback: onAuthorized,
+          });
+          setShowOwnerPinModal(true);
+          return;
+        }
+      }
+      if (isReadOnlyLicense) {
+        setAlertMessage('⚠️ Organization license is suspended/restricted. Operating in Read-Only Mode.');
+        setTimeout(() => setAlertMessage(null), 4000);
+        return;
+      }
+      if (invoiceType === 'PAKKA_GST' && !canUseTaxInvoiceFeature) {
+        setAlertMessage('⚠️ Tax Invoice (F2 / PAKKA_GST) module is disabled for this company by Platform Admin.');
+        setTimeout(() => setAlertMessage(null), 4000);
+        return;
+      }
+      if (invoiceType === 'KACCHA_ESTIMATE' && !canUseEstimateMemoFeature) {
+        setAlertMessage('⚠️ Estimate Memo module is disabled for this company by Platform Admin.');
+        setTimeout(() => setAlertMessage(null), 4000);
+        return;
+      }
+      if (!canCreateCurrentVoucher) {
+        setAlertMessage(
+          invoiceType === 'PAKKA_GST' && !canIssueTaxInvoice
+            ? '⚠️ Your role cannot issue Tax Invoices. Switch to Estimate Memo or request permissions.'
+            : '⚠️ Your role does not have permission to create vouchers.'
+        );
+        setTimeout(() => setAlertMessage(null), 4000);
+        return;
+      }
+      const committedItems = filterCommittedInvoiceItems(items);
+      if (committedItems.length === 0) {
+        setAlertMessage('Add at least one item before saving.');
+        setTimeout(() => setAlertMessage(null), 3500);
+        refSearch.current?.focus();
+        return;
+      }
+      onAuthorized();
+    },
+    [
+      selectedParty,
+      paymentMode,
+      hasPermission,
+      isReadOnlyLicense,
+      invoiceType,
+      canUseTaxInvoiceFeature,
+      canUseEstimateMemoFeature,
+      canCreateCurrentVoucher,
+      canIssueTaxInvoice,
+      items,
+    ]
+  );
+
+  const handleOpenPreview = () => {
     const committedItems = filterCommittedInvoiceItems(items);
     if (committedItems.length === 0) {
-      setAlertMessage('Add at least one item before saving.');
+      setAlertMessage('Please add at least one item before previewing.');
       setTimeout(() => setAlertMessage(null), 3500);
       refSearch.current?.focus();
       return;
     }
-    const printData = buildPrintData();
-    setActivePrintData(printData);
-    setShowCheckoutModal(true);
+    setActivePrintData(null);
+    setShowPakkaModal(true);
+  };
+
+  const handleOpenCheckout = () => {
+    validateBeforeBillAction(() => {
+      const printData = buildPrintData();
+      setActivePrintData(printData);
+      setShowCheckoutModal(true);
+    });
+  };
+
+  const handleSaveOnly = () => {
+    validateBeforeBillAction(() => {
+      const cfg = loadWorkstationPrinterConfig();
+      const defaultTarget: PrintPaperFormat =
+        invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
+      void handleConfirmAndPrint(paymentMode, cashTenderedPaise, defaultTarget, {
+        skipPrint: true,
+      });
+    });
   };
 
   const handleConfirmAndPrint = async (
     mode: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER',
     tenderedPaise: number,
-    target: PrintPaperFormat
+    target: PrintPaperFormat,
+    options?: { skipPrint?: boolean }
   ) => {
     if (isSubmittingCheckoutRef.current) return;
     isSubmittingCheckoutRef.current = true;
@@ -2856,8 +2992,8 @@ export default function BillingScreen() {
       transport_gst_rate: isTax && applyFreightTransportGst ? Number(transportGstRate || 0) : 0,
       transport_gst_paise: isTax ? Number(canonicalCommitted.transportGstPaise || 0) : 0,
       transport_tax_paise: isTax ? Number(canonicalCommitted.transportGstPaise || 0) : 0,
-      transporter_name: transporterName || selectedParty?.transport_name || null,
-      transport_name: transporterName || selectedParty?.transport_name || null,
+      transporter_name: transporterName.trim() || null,
+      transport_name: transporterName.trim() || null,
       lr_number: lrNumber || null,
       vehicle_number: vehicleNumber || null,
       dispatch_mode: dispatchMode || 'ROAD',
@@ -2973,13 +3109,15 @@ export default function BillingScreen() {
       )
     ) as string[];
 
+    const isOnline = typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured();
+
     let fkCheck = await isEntityQueuedInSyncQueue(payload.store_id, {
       partyId: isValidUUID(payload.party_id) ? payload.party_id : undefined,
       productIds: referencedProductIds,
       variantIds: referencedVariantIds,
     });
 
-    if (fkCheck.blocked && typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured()) {
+    if (fkCheck.blocked && isOnline) {
       await flushPendingSyncQueue(payload.store_id, { silentOfflineToast: true });
       fkCheck = await isEntityQueuedInSyncQueue(payload.store_id, {
         partyId: isValidUUID(payload.party_id) ? payload.party_id : undefined,
@@ -2988,17 +3126,24 @@ export default function BillingScreen() {
       });
     }
 
-    if (fkCheck.blocked) {
+    if (fkCheck.hasFailed || (isOnline && fkCheck.blocked)) {
       setShowCheckoutModal(false);
       setAlertMessage(
-        'This new customer or item is still waiting to sync. Reconnect and click Sync Now before saving the invoice.'
+        fkCheck.hasFailed
+          ? 'A newly added customer or item on this bill failed to sync. Resolve the sync error in the top Sync menu before saving.'
+          : 'This new customer or item is still waiting to sync. Reconnect and click Sync Now before saving the invoice.'
       );
       setTimeout(() => setAlertMessage(null), 8000);
       return;
     }
 
+    if (!isOnline && !String(payload.invoice_number || '').startsWith('OFFLINE-')) {
+      const offlineRef = await generateNextOfflineInvoiceNumber(payload.store_id, payload.invoice_type);
+      payload.invoice_number = offlineRef;
+      payload.client_ref = offlineRef;
+    }
+
     // Queue in offline store (works offline; defer autoSync when online so immediate await below runs cleanly)
-    const isOnline = typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured();
     const queuedLocalId = await queueOfflineInvoice(payload, !isOnline);
 
     // If online, immediately sync to Supabase so it surfaces in Master Register, Daily Pulse and Customer Ledger
@@ -3048,6 +3193,8 @@ export default function BillingScreen() {
         partyId: payload.party_id,
         scope: 'INVOICE_SAVED',
       });
+      setAlertMessage(`✓ Saved locally as ${finalSyncedNumber} — will sync automatically when online`);
+      setTimeout(() => setAlertMessage(null), 5000);
     }
 
     // Sync real-time inventory deduction in IndexedDB and memory strictly when track_stock is enabled
@@ -3108,6 +3255,14 @@ export default function BillingScreen() {
     });
     setShowCheckoutModal(false);
     await handleResetBill();
+
+    if (options?.skipPrint) {
+      setTimeout(() => {
+        refCustomer.current?.focus();
+        refCustomer.current?.select();
+      }, 80);
+      return;
+    }
 
     const printed = await dispatchBillPrint(printData, target);
     if (!printed && (target === 'THERMAL_80MM' || target === 'THERMAL_58MM')) {
@@ -3462,8 +3617,9 @@ export default function BillingScreen() {
   return (
     <div
       ref={billingRootRef}
+      data-enter-container="true"
       onKeyDown={(e) =>
-        handleFormEnterKey(e, billingRootRef.current, {
+        handleFormEnterNavigation(e, billingRootRef.current, {
           hasOpenOverlay: Boolean(
             showCustomerOverlay ||
               showItemOverlay ||
@@ -3668,13 +3824,13 @@ export default function BillingScreen() {
         </div>
       )}
 
-      {/* PHASE 2: 70/30 Split Workspace (Flexible Left Entry/Grid + Bounded Right Checkout Rail) */}
-      <div className="flex-1 min-h-0 w-full max-w-full min-w-0 overflow-hidden grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_316px] xl:grid-cols-[minmax(0,1fr)_356px] 2xl:grid-cols-[minmax(0,1fr)_392px] bg-white border-t border-[#E2E8F0]">
-        {/* LEFT WORKSPACE (70% Desktop / 68% Laptop) */}
-        <section aria-label="Billing Entry Workspace" className="min-w-0 min-h-0 flex flex-col bg-white">
-          {/* Compact 52px Top Strip (Customer Selector w/ List/Tiles Toggle, Tax/Memo Segmented Toggle, Doc#, Date, Pay Mode) */}
+      {/* Full-Width Commercial Billing Workspace + Compact Bottom Horizontal Summary & Action Bars */}
+      <div className="flex-1 min-h-0 w-full max-w-full min-w-0 overflow-hidden flex flex-col bg-white border-t border-[#E2E8F0]">
+        {/* MAIN WORKSPACE */}
+        <section aria-label="Billing Entry Workspace" className="flex-1 min-w-0 min-h-0 flex flex-col bg-white">
+          {/* Compact 52px Top Strip (Restored Customer Selector w/ List/Tiles Toggle, Tax/Memo Segmented Toggle, Doc#, Date, Pay Mode) */}
           <div className="min-h-[54px] bg-white border-b border-[#E2E8F0] px-3 lg:px-4 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 shrink-0">
-            {/* Customer Selector Button/Input with Integrated List/Tiles Toggle */}
+            {/* Restored Customer Selector Button/Input with Integrated List/Tiles Toggle */}
             <div className="min-w-0 flex-1 w-full lg:w-auto lg:max-w-[420px]">
               <div className="relative w-full min-w-0 flex items-center min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] mas-focus-ring transition-colors duration-150">
                 <div className="pl-2.5 pr-1.5 flex items-center shrink-0">
@@ -3683,6 +3839,7 @@ export default function BillingScreen() {
                 <input
                   ref={refCustomer}
                   type="text"
+                  aria-label="Customer Selector"
                   value={customerSearchQuery}
                   onChange={(e) => setCustomerSearchQuery(e.target.value)}
                   onClick={() => setShowCustomerOverlay(true)}
@@ -3690,6 +3847,7 @@ export default function BillingScreen() {
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === 'ArrowDown') {
                       e.preventDefault();
+                      e.stopPropagation();
                       setShowCustomerOverlay(true);
                     }
                   }}
@@ -3703,6 +3861,8 @@ export default function BillingScreen() {
                 />
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={handleToggleCustomerViewMode}
                   title={`Customer Selector View: ${customerViewMode === 'TILES' ? 'Tiles' : 'List'} (Alt+V)`}
                   aria-label="Toggle Customer View Mode"
@@ -3720,6 +3880,8 @@ export default function BillingScreen() {
                 </button>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => handleOpenQuickCreateCustomer(customerSearchQuery)}
                   title="Quick Add Customer (+)"
                   className="h-[42px] lg:h-[38px] w-9 text-[#475569] hover:text-[#047857] hover:bg-[#ECFDF5] border-l border-[#E2E8F0] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
@@ -3728,6 +3890,8 @@ export default function BillingScreen() {
                 </button>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => setShowCustomerOverlay(true)}
                   title="Open Full Customer Directory (F4)"
                   className="h-[42px] lg:h-[38px] px-2 text-[#475569] hover:text-[#2563EB] border-l border-[#E2E8F0] text-[11px] font-mono font-semibold flex items-center justify-center hover:bg-[#F1F5F9] transition-colors shrink-0 cursor-pointer rounded-r-[6px]"
@@ -3742,6 +3906,8 @@ export default function BillingScreen() {
               {/* Scan Bill / Memo (AI Vision) */}
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 disabled={isReadOnlyLicense}
                 onClick={() => setShowScanBillModal(true)}
                 title={
@@ -3759,6 +3925,8 @@ export default function BillingScreen() {
               <div className="inline-flex items-center bg-[#F8FAFC] p-0.5 rounded-[6px] border border-[#E2E8F0] min-h-[44px] lg:min-h-[40px] lg:h-10 shrink-0">
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => handleSwitchInvoiceType('PAKKA_GST')}
                   className={`h-[38px] lg:h-[34px] px-2.5 rounded-[4px] font-semibold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                     invoiceType === 'PAKKA_GST'
@@ -3771,6 +3939,8 @@ export default function BillingScreen() {
                 </button>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={() => handleSwitchInvoiceType('KACCHA_ESTIMATE')}
                   className={`h-[38px] lg:h-[34px] px-2.5 rounded-[4px] font-semibold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                     invoiceType === 'KACCHA_ESTIMATE'
@@ -3809,17 +3979,18 @@ export default function BillingScreen() {
                 onFocus={(e) => e.target.select()}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     if (e.shiftKey) {
-                      e.preventDefault();
                       refCustomer.current?.focus();
                       refCustomer.current?.select();
                     } else {
-                      e.preventDefault();
                       refSearch.current?.focus();
                       refSearch.current?.select();
                     }
                   } else if (e.key === 'Backspace' && e.shiftKey) {
                     e.preventDefault();
+                    e.stopPropagation();
                     refCustomer.current?.focus();
                     refCustomer.current?.select();
                   }
@@ -3828,17 +3999,25 @@ export default function BillingScreen() {
               />
 
               {/* Payment Mode */}
-              <select
+              <AutoCompleteInput
+                ariaLabel="Payment Mode"
                 value={paymentMode}
-                onChange={(e) => setPaymentMode(e.target.value as any)}
-                aria-label="Payment Mode"
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#0F172A] text-sm mas-focus-ring cursor-pointer shrink-0"
-              >
-                {canUsePaymentMode('CASH') && <option value="CASH">Cash Counter</option>}
-                {canUsePaymentMode('UPI') && <option value="UPI">UPI / QR Code</option>}
-                {canUsePaymentMode('BANK_TRANSFER') && <option value="BANK_TRANSFER">Bank Transfer</option>}
-                {canUsePaymentMode('CREDIT') && <option value="CREDIT">Credit Ledger</option>}
-              </select>
+                options={paymentModeOptions}
+                allowCustom={false}
+                maxVisible={40}
+                minDropdownWidth={170}
+                containerClassName="w-[148px] shrink-0"
+                className="min-h-[44px] lg:min-h-[40px] lg:h-10 w-full bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#0F172A] text-sm mas-focus-ring"
+                onChange={(val) => {
+                  if (val) setPaymentMode(val as any);
+                }}
+                onSelectAndAdvance={() => {
+                  requestAnimationFrame(() => {
+                    refSearch.current?.focus();
+                    refSearch.current?.select();
+                  });
+                }}
+              />
             </div>
           </div>
 
@@ -3941,123 +4120,149 @@ export default function BillingScreen() {
                     +
                   </td>
                   <td className="py-1 px-2 border-r border-[#E2E8F0]">
-                    <div className="relative flex items-center">
-                      <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2 pointer-events-none" />
-                      <input
-                        ref={!isMobileViewport ? refSearch : undefined}
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => {
-                          setSearchQuery(e.target.value);
-                          lastEmptyEnterTimeRef.current = null;
-                          exitArmedRef.current = false;
-                        }}
-                        onClick={() => {
-                          lastEmptyEnterTimeRef.current = null;
-                          exitArmedRef.current = false;
-                          setShowItemOverlay(true);
-                        }}
-                        onFocus={() => refSearch.current?.select()}
-                        onBlur={() => {
-                          if (!showItemOverlay) {
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="relative flex items-center flex-1 min-w-[180px]">
+                        <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 pointer-events-none" />
+                        <input
+                          ref={!isMobileViewport ? refSearch : undefined}
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => {
+                            setSearchQuery(e.target.value);
+                            lastEmptyEnterTimeRef.current = null;
                             exitArmedRef.current = false;
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'ArrowDown') {
-                            e.preventDefault();
+                          }}
+                          onClick={() => {
                             lastEmptyEnterTimeRef.current = null;
                             exitArmedRef.current = false;
                             setShowItemOverlay(true);
-                          } else if (e.key === 'Enter') {
-                            e.preventDefault();
-                            if (e.shiftKey) {
+                          }}
+                          onFocus={() => refSearch.current?.select()}
+                          onBlur={() => {
+                            if (!showItemOverlay) {
+                              exitArmedRef.current = false;
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              lastEmptyEnterTimeRef.current = null;
+                              exitArmedRef.current = false;
+                              setShowItemOverlay(true);
+                            } else if (e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (e.shiftKey) {
+                                lastEmptyEnterTimeRef.current = null;
+                                exitArmedRef.current = false;
+                                refDate.current?.focus();
+                                refDate.current?.select();
+                                return;
+                              }
+
+                              if (searchQuery.trim() === '') {
+                                const now = Date.now();
+                                if (
+                                  items.length > 0 &&
+                                  (exitArmedRef.current ||
+                                    (lastEmptyEnterTimeRef.current !== null &&
+                                      now - lastEmptyEnterTimeRef.current <= 700))
+                                ) {
+                                  exitArmedRef.current = false;
+                                  lastEmptyEnterTimeRef.current = null;
+                                  focusFooterStart();
+                                  return;
+                                }
+                                exitArmedRef.current = false;
+                                lastEmptyEnterTimeRef.current = now;
+                                setShowItemOverlay(true);
+                                return;
+                              }
+
+                              lastEmptyEnterTimeRef.current = null;
+                              exitArmedRef.current = false;
+
+                              const q = searchQuery.trim().toLowerCase();
+                              const exactCodeMatch = products.find(
+                                (p) =>
+                                  !p.deleted_at &&
+                                  p.is_active !== false &&
+                                  ((p.item_code && p.item_code.toLowerCase() === q) ||
+                                    (p.sku && p.sku.toLowerCase() === q))
+                              );
+                              if (exactCodeMatch) {
+                                const activeVars = (exactCodeMatch.variants || []).filter(
+                                  (v) => v.is_hidden !== true && v.is_active !== false && !v.deleted_at
+                                );
+                                const activeSizes = (exactCodeMatch.sizes || []).filter(
+                                  (s) => s.is_hidden !== true && s.is_active !== false && !s.deleted_at
+                                );
+                                if (activeVars.length === 1) {
+                                  applySelectedVariant(exactCodeMatch, activeVars[0]);
+                                  return;
+                                }
+                                if (activeVars.length > 1 || activeSizes.length > 1) {
+                                  setShowItemOverlay(true);
+                                  return;
+                                }
+                                if (activeSizes.length === 1) {
+                                  applySelectedSize(exactCodeMatch, activeSizes[0]);
+                                  return;
+                                }
+                                applySimpleProduct(exactCodeMatch);
+                                return;
+                              }
+
+                              setShowItemOverlay(true);
+                            } else if (e.key === 'Backspace' && searchQuery === '') {
+                              e.preventDefault();
+                              e.stopPropagation();
                               lastEmptyEnterTimeRef.current = null;
                               exitArmedRef.current = false;
                               refDate.current?.focus();
                               refDate.current?.select();
-                              return;
                             }
-
-                            if (searchQuery.trim() === '') {
-                              if (exitArmedRef.current && items.length > 0) {
-                                exitArmedRef.current = false;
-                                lastEmptyEnterTimeRef.current = null;
-                                focusFooterStart();
-                                return;
-                              }
-                              exitArmedRef.current = false;
-                              lastEmptyEnterTimeRef.current = Date.now();
-                              setShowItemOverlay(true);
-                              return;
-                            }
-
-                            lastEmptyEnterTimeRef.current = null;
-                            exitArmedRef.current = false;
-
-                            const q = searchQuery.trim().toLowerCase();
-                            const exactCodeMatch = products.find(
-                              (p) =>
-                                (p.item_code && p.item_code.toLowerCase() === q) ||
-                                p.sku.toLowerCase() === q
-                            );
-                            if (exactCodeMatch) {
-                              if (exactCodeMatch.sizes && exactCodeMatch.sizes.length > 0) {
-                                setShowItemOverlay(true);
-                              } else if (exactCodeMatch.variants && exactCodeMatch.variants.length > 0) {
-                                handleSelectProduct(exactCodeMatch);
-                              } else {
-                                applySimpleProduct(exactCodeMatch);
-                              }
-                              return;
-                            }
-
-                            setShowItemOverlay(true);
-                          } else if (e.key === 'Backspace' && searchQuery === '') {
-                            e.preventDefault();
-                            lastEmptyEnterTimeRef.current = null;
-                            exitArmedRef.current = false;
-                            refDate.current?.focus();
-                            refDate.current?.select();
+                          }}
+                          placeholder={
+                            items.length === 0
+                              ? 'Enter to browse items or type product name...'
+                              : 'Next item (Enter: Catalog | 2x Enter: Discount)'
                           }
-                        }}
-                        placeholder={
-                          items.length === 0
-                            ? 'Enter to browse items or type product name...'
-                            : 'Next item (Enter: Catalog | 2x Enter: Totals)'
-                        }
-                        aria-label="Product Search Entry Cell"
-                        className="w-full h-10 pl-7 pr-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
-                      />
+                          aria-label="Product Search Entry Cell"
+                          className="w-full h-10 pl-8 pr-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+                        />
+                      </div>
+                      {matchedProduct && (selectedSize || selectedVariant) && (
+                        <span className="shrink-0 bg-[#EFF6FF] text-[#2563EB] text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">
+                          {selectedSize
+                            ? selectedSize.size
+                            : [selectedVariant?.variant_type, selectedVariant?.size]
+                                .filter(Boolean)
+                                .join(' • ')}
+                        </span>
+                      )}
                     </div>
                   </td>
 
                   <td className="py-1 px-1.5 border-r border-[#E2E8F0]">
-                    <select
-                      ref={!isMobileViewport ? refUom : undefined}
-                      value={selectedTierLevel}
-                      disabled={!matchedProduct}
-                      onChange={(e) => handleSelectTier(parseInt(e.target.value, 10))}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          refRate.current?.focus();
-                          refRate.current?.select();
-                        }
-                      }}
-                      aria-label="Unit of Measure"
+                    <AutoCompleteInput
+                      inputRef={!isMobileViewport ? refUom : undefined}
+                      ariaLabel="Unit of Measure"
+                      value={String(selectedTierLevel)}
+                      options={activeProductUomOptions}
+                      allowCustom={false}
+                      disabled={!matchedProduct || activeProductUomOptions.length <= 1}
+                      minDropdownWidth={110}
                       className="w-full h-10 px-1.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] disabled:bg-[#F8FAFC] mas-focus-ring"
-                    >
-                      {matchedProduct ? (
-                        matchedProduct.tiers.map((tier) => (
-                          <option key={tier.tier_level} value={tier.tier_level}>
-                            {tier.uom_code || tier.uom_name}
-                          </option>
-                        ))
-                      ) : (
-                        <option value={1}>PCS</option>
-                      )}
-                    </select>
+                      onChange={(val) => handleSelectTier(parseInt(val, 10) || 1)}
+                      onSelectAndAdvance={() => {
+                        requestAnimationFrame(() => {
+                          refQty.current?.focus();
+                          refQty.current?.select();
+                        });
+                      }}
+                    />
                   </td>
 
                   <td className="py-1 px-1.5 border-r border-[#E2E8F0]">
@@ -4071,17 +4276,18 @@ export default function BillingScreen() {
                       onFocus={(e) => e.target.select()}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
                           if (e.shiftKey) {
-                            e.preventDefault();
                             refSearch.current?.focus();
                             refSearch.current?.select();
                           } else {
-                            e.preventDefault();
                             refRate.current?.focus();
                             refRate.current?.select();
                           }
                         } else if (e.key === 'Backspace' && (entryQty === '' || entryQty === '0')) {
                           e.preventDefault();
+                          e.stopPropagation();
                           refSearch.current?.focus();
                           refSearch.current?.select();
                         }
@@ -4105,17 +4311,18 @@ export default function BillingScreen() {
                         onFocus={(e) => e.target.select()}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
                             if (e.shiftKey) {
-                              e.preventDefault();
                               refQty.current?.focus();
                               refQty.current?.select();
                             } else {
-                              e.preventDefault();
                               refDisc.current?.focus();
                               refDisc.current?.select();
                             }
                           } else if (e.key === 'Backspace' && (entryRatePaise === 0 || !entryRatePaise)) {
                             e.preventDefault();
+                            e.stopPropagation();
                             refQty.current?.focus();
                             refQty.current?.select();
                           }
@@ -4126,6 +4333,8 @@ export default function BillingScreen() {
                       {activePrevRateInfo && (
                         <button
                           type="button"
+                          tabIndex={-1}
+                          data-enter-skip="true"
                           onClick={handleApplyPrevRate}
                           className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-full border cursor-pointer transition-colors ${
                             entryRatePaise === activePrevRateInfo.rate_paise
@@ -4155,16 +4364,17 @@ export default function BillingScreen() {
                         onFocus={(e) => e.target.select()}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
                             if (e.shiftKey) {
-                              e.preventDefault();
                               refRate.current?.focus();
                               refRate.current?.select();
                             } else {
-                              e.preventDefault();
                               handleAddItem();
                             }
                           } else if (e.key === 'Backspace' && (entryDiscValue === '' || entryDiscValue === '0')) {
                             e.preventDefault();
+                            e.stopPropagation();
                             refRate.current?.focus();
                             refRate.current?.select();
                           }
@@ -4176,6 +4386,7 @@ export default function BillingScreen() {
                       <button
                         type="button"
                         tabIndex={-1}
+                        data-enter-skip="true"
                         onClick={() => setEntryDiscType((prev) => (prev === 'PERCENT' ? 'FLAT' : 'PERCENT'))}
                         className="h-9 px-1.5 rounded-[6px] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[11px] font-semibold text-[#475569] cursor-pointer shrink-0"
                         title="Toggle Discount Mode (% / ₹)"
@@ -4205,6 +4416,8 @@ export default function BillingScreen() {
                   <td className="py-1 pl-2 pr-4 text-center">
                     <button
                       type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
                       onClick={handleAddItem}
                       disabled={!isAddItemReady}
                       className="h-9 w-9 inline-flex items-center justify-center rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white cursor-pointer transition-colors duration-150"
@@ -4242,38 +4455,55 @@ export default function BillingScreen() {
                 <input
                   ref={isMobileViewport ? refSearch : undefined}
                   type="text"
+                  aria-label="Mobile Product Search Entry Cell"
                   value={searchQuery}
                   onChange={(e) => {
                     setSearchQuery(e.target.value);
                     lastEmptyEnterTimeRef.current = null;
                     exitArmedRef.current = false;
                   }}
-                  onClick={() => setShowItemOverlay(true)}
-                  placeholder="Tap to browse or type item code..."
+                  onClick={() => {
+                    lastEmptyEnterTimeRef.current = null;
+                    exitArmedRef.current = false;
+                    setShowItemOverlay(true);
+                  }}
+                  placeholder="Tap to browse or type product name..."
                   className="w-full min-h-[44px] pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-medium text-[#0F172A] mas-focus-ring"
                 />
               </div>
 
+              {matchedProduct && (selectedSize || selectedVariant) && (
+                <div>
+                  <span className="inline-flex items-center bg-[#EFF6FF] text-[#2563EB] text-xs font-semibold px-2.5 py-0.5 rounded-full">
+                    {selectedSize
+                      ? selectedSize.size
+                      : [selectedVariant?.variant_type, selectedVariant?.size]
+                          .filter(Boolean)
+                          .join(' • ')}
+                  </span>
+                </div>
+              )}
+
               <div className="grid grid-cols-3 gap-2">
                 <div>
                   <label className="block mas-label mb-1">Unit</label>
-                  <select
-                    ref={isMobileViewport ? refUom : undefined}
-                    value={selectedTierLevel}
-                    disabled={!matchedProduct}
-                    onChange={(e) => handleSelectTier(parseInt(e.target.value, 10))}
-                    className="w-full min-h-[44px] px-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A]"
-                  >
-                    {matchedProduct ? (
-                      matchedProduct.tiers.map((tier) => (
-                        <option key={tier.tier_level} value={tier.tier_level}>
-                          {tier.uom_code || tier.uom_name}
-                        </option>
-                      ))
-                    ) : (
-                      <option value={1}>PCS</option>
-                    )}
-                  </select>
+                  <AutoCompleteInput
+                    inputRef={isMobileViewport ? refUom : undefined}
+                    ariaLabel="Mobile Unit of Measure"
+                    value={String(selectedTierLevel)}
+                    options={activeProductUomOptions}
+                    allowCustom={false}
+                    disabled={!matchedProduct || activeProductUomOptions.length <= 1}
+                    minDropdownWidth={110}
+                    className="w-full min-h-[44px] px-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] disabled:bg-[#F8FAFC]"
+                    onChange={(val) => handleSelectTier(parseInt(val, 10) || 1)}
+                    onSelectAndAdvance={() => {
+                      requestAnimationFrame(() => {
+                        refQty.current?.focus();
+                        refQty.current?.select();
+                      });
+                    }}
+                  />
                 </div>
                 <div>
                   <label className="block mas-label mb-1">Qty</label>
@@ -4288,6 +4518,7 @@ export default function BillingScreen() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
+                        e.stopPropagation();
                         refRate.current?.focus();
                         refRate.current?.select();
                       }
@@ -4310,6 +4541,7 @@ export default function BillingScreen() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
+                        e.stopPropagation();
                         refDisc.current?.focus();
                         refDisc.current?.select();
                       }
@@ -4319,6 +4551,8 @@ export default function BillingScreen() {
                   {activePrevRateInfo && (
                     <button
                       type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
                       onClick={handleApplyPrevRate}
                       className={`mt-1 w-full text-center text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-full border cursor-pointer ${
                         entryRatePaise === activePrevRateInfo.rate_paise
@@ -4350,6 +4584,7 @@ export default function BillingScreen() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
+                          e.stopPropagation();
                           handleAddItem();
                         }
                       }}
@@ -4357,6 +4592,8 @@ export default function BillingScreen() {
                     />
                     <button
                       type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
                       onClick={() => setEntryDiscType((prev) => (prev === 'PERCENT' ? 'FLAT' : 'PERCENT'))}
                       className="min-h-[44px] min-w-[44px] rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] text-[#475569] font-semibold"
                     >
@@ -4366,6 +4603,8 @@ export default function BillingScreen() {
                 </div>
                 <button
                   type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
                   onClick={handleAddItem}
                   disabled={!isAddItemReady}
                   className="min-h-[44px] px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer"
@@ -4396,6 +4635,169 @@ export default function BillingScreen() {
                 />
               ))
             )}
+
+            {/* Mobile Summary, Adjustments & Flat Logistics Card (<768px) */}
+            <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-sm">
+                <span className="font-medium text-[#475569]">Subtotal</span>
+                <span className="font-mono font-semibold tabular-nums text-[#0F172A]">
+                  {formatINR(itemsNetSubtotalPaise)}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="mas-label">Discount</label>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      data-enter-skip="true"
+                      onClick={() => setInvoiceDiscountType((prev) => (prev === 'PERCENT' ? 'FLAT_RUPEES' : 'PERCENT'))}
+                      className="h-5 px-1.5 rounded border border-[#E2E8F0] bg-[#FFFBEB] text-[#B45309] text-[11px] font-semibold"
+                    >
+                      {invoiceDiscountType === 'PERCENT' ? '%' : '₹'}
+                    </button>
+                  </div>
+                  <input
+                    ref={isMobileViewport ? refAdditionalDiscount : undefined}
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={invoiceDiscountValue || ''}
+                    onChange={(e) => setInvoiceDiscountValue(parseFloat(e.target.value) || 0)}
+                    onFocus={(e) => e.target.select()}
+                    placeholder="0"
+                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-right font-mono tabular-nums font-semibold text-base text-[#B45309] mas-focus-ring"
+                  />
+                </div>
+                <div>
+                  <label className="block mas-label mb-1">Freight (₹)</label>
+                  <input
+                    ref={isMobileViewport ? refFreight : undefined}
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={freightChargesRupees}
+                    onChange={(e) => setFreightChargesRupees(e.target.value)}
+                    onFocus={(e) => e.target.select()}
+                    placeholder="0"
+                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-right font-mono tabular-nums font-semibold text-base text-[#0F172A] mas-focus-ring"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block mas-label mb-1">Paid Amount (₹)</label>
+                  <input
+                    ref={isMobileViewport ? refCashTendered : undefined}
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={cashTenderedRupees}
+                    onChange={(e) => {
+                      const rawVal = e.target.value;
+                      setCashTenderedRupees(rawVal);
+                      if (toPaise(rawVal) > 0 && paymentMode === 'CREDIT') {
+                        setPaymentMode('CASH');
+                      }
+                    }}
+                    onFocus={(e) => e.target.select()}
+                    placeholder="0.00"
+                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-right font-mono tabular-nums font-semibold text-base text-[#047857] mas-focus-ring"
+                  />
+                </div>
+                <div>
+                  <label className="block mas-label mb-1">Packed By</label>
+                  <AutoCompleteInput
+                    inputRef={isMobileViewport ? refPackedByInput : undefined}
+                    ariaLabel="Mobile Packed By Staff"
+                    value={packedBy}
+                    options={packedByOptions}
+                    allowCustom={true}
+                    maxVisible={40}
+                    placeholder="Select or type..."
+                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring"
+                    onChange={(val) => setPackedBy(val)}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block mas-label mb-1">Transporter Name</label>
+                <input
+                  ref={isMobileViewport ? refTransporterName : undefined}
+                  type="text"
+                  data-enter-skip="true"
+                  data-enter-ignore="true"
+                  value={transporterName}
+                  onChange={(e) => setTransporterName(e.target.value)}
+                  placeholder="Transporter name (Optional)"
+                  className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring"
+                />
+              </div>
+
+              {invoiceType === 'PAKKA_GST' && (
+                <div className="flex items-center justify-between text-sm pt-1 border-t border-[#E2E8F0]">
+                  <span className="text-[#475569]">Tax (GST)</span>
+                  <span className="font-mono font-semibold tabular-nums text-[#0F172A]">
+                    {formatINR(billFinancials.totalTaxPaise)}
+                  </span>
+                </div>
+              )}
+
+              {cashTenderedPaise > 0 && (
+                <div className="flex items-center justify-between text-sm pt-1 border-t border-[#E2E8F0]">
+                  <span className="font-semibold text-[#475569]">
+                    {changeReturnedPaise > 0 ? 'Change Return' : 'Balance Due'}
+                  </span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      changeReturnedPaise > 0 || balanceDuePaise === 0 ? 'text-[#047857]' : 'text-[#B45309]'
+                    }`}
+                  >
+                    {changeReturnedPaise > 0 ? formatINR(changeReturnedPaise) : formatINR(balanceDuePaise)}
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
+                  onClick={handleOpenPreview}
+                  disabled={items.length === 0}
+                  className="min-h-[42px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-45 rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#475569]" />
+                  <span>Preview</span>
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
+                  onClick={handleSaveOnly}
+                  disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
+                  className="min-h-[42px] bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save</span>
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
+                  onClick={() => handleDispatchBillWhatsApp()}
+                  disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
+                  className="min-h-[42px] bg-white hover:bg-[#ECFDF5] border border-[#E2E8F0] disabled:opacity-45 rounded-[6px] text-xs font-semibold text-[#047857] inline-flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>WhatsApp</span>
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Slim Left Workspace Bottom Utility Bar */}
@@ -4412,6 +4814,8 @@ export default function BillingScreen() {
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={handleTogglePosMode}
                 title="Toggle Pricing Tier (F11)"
                 className="min-h-[38px] inline-flex items-center gap-1.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] px-2.5 rounded-[6px] font-medium text-sm cursor-pointer"
@@ -4422,6 +4826,8 @@ export default function BillingScreen() {
 
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => setShowLoadOrderModal(true)}
                 className={`min-h-[38px] inline-flex items-center gap-1.5 border px-2.5 rounded-[6px] font-medium text-sm cursor-pointer ${
                   salesOrderId
@@ -4447,22 +4853,28 @@ export default function BillingScreen() {
                 )}
               </button>
 
-              <select
+              <AutoCompleteInput
+                ariaLabel="Active Staff"
+                data-enter-skip="true"
                 value={activeStaff?.id || ''}
-                onChange={(e) => switchActiveStaff(e.target.value)}
-                aria-label="Active Staff"
-                className="min-h-[38px] max-w-[160px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#475569] text-sm cursor-pointer truncate"
+                options={staffMembers.map((s) => ({
+                  value: s.id,
+                  label: `${s.name} (${s.role.replace('_', ' ')})`,
+                }))}
+                allowCustom={false}
+                minDropdownWidth={180}
+                containerClassName="max-w-[175px]"
+                className="min-h-[38px] w-full bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#475569] text-sm truncate"
                 title="Switch Active Staff"
-              >
-                {staffMembers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.role.replace('_', ' ')})
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => {
+                  if (val) switchActiveStaff(val);
+                }}
+              />
 
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 disabled={items.length === 0 && !showRestoredDraftBanner}
                 onClick={() => setShowDiscardConfirmDialog(true)}
                 className="min-h-[38px] inline-flex items-center gap-1 bg-white hover:bg-[#FEF2F2] hover:text-[#B91C1C] hover:border-rose-200 border border-[#E2E8F0] disabled:opacity-40 disabled:cursor-not-allowed text-[#475569] px-2.5 rounded-[6px] font-medium text-sm cursor-pointer transition-colors"
@@ -4475,445 +4887,236 @@ export default function BillingScreen() {
           </div>
         </section>
 
-        {/* RIGHT STICKY CHECKOUT RAIL (30% Desktop / 32% Laptop / 2-Col Tablet Summary Grid) */}
-        <aside
+        {/* FULL-WIDTH HORIZONTAL SUMMARY & ACTION STRIP (Bar 1: Financial Totals, Bar 2: Flat Logistics & Actions) */}
+        <div
           data-final-billing-panel="true"
-          aria-label="Checkout Summary Rail"
-          className="min-w-0 w-full max-w-full box-border bg-white border-t lg:border-t-0 lg:border-l border-[#E2E8F0] flex flex-col md:grid md:grid-cols-2 lg:flex lg:flex-col lg:h-full lg:min-h-0 lg:sticky lg:top-0 overflow-x-hidden select-none"
+          aria-label="Billing Summary and Action Strip"
+          className="hidden md:flex flex-col shrink-0 bg-white border-t border-[#E2E8F0] select-none w-full min-w-0"
         >
-          {/* Middle Scrollable Adjustments, F3 Logistics Accordion & Tax Breakup */}
-          <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden px-3.5 xl:px-4 py-3 space-y-2.5 box-border">
-            {/* Adjustments Block (rounded-md, right-aligned tabular-nums inside Right Rail) */}
-            <div className="space-y-2 min-w-0">
-              {/* Discount */}
-              <div className="grid grid-cols-[minmax(0,1fr)_5rem_4.75rem] items-center gap-1.5 min-w-0">
-                <div className="flex items-center gap-1 min-w-0">
-                  <label className="text-sm font-medium text-[#475569] truncate" title="Bill Discount (F6)">
-                    Discount (F6)
-                  </label>
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    onClick={() => setInvoiceDiscountType((prev) => (prev === 'PERCENT' ? 'FLAT_RUPEES' : 'PERCENT'))}
-                    className="h-6 px-1.5 rounded-[5px] border border-[#E2E8F0] bg-[#FFFBEB] text-[#B45309] text-xs font-semibold cursor-pointer shrink-0"
-                  >
-                    {invoiceDiscountType === 'PERCENT' ? '%' : '₹'}
-                  </button>
-                </div>
-                <input
-                  ref={refAdditionalDiscount}
-                  type="number"
-                  step="any"
-                  min="0"
-                  value={invoiceDiscountValue || ''}
-                  onChange={(e) => setInvoiceDiscountValue(parseFloat(e.target.value) || 0)}
-                  onFocus={(e) => e.target.select()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      if (e.shiftKey) {
-                        refSearch.current?.focus();
-                        refSearch.current?.select();
-                      } else {
-                        refFreight.current?.focus();
-                        refFreight.current?.select();
-                      }
-                    } else if (e.key === 'Backspace' && (!invoiceDiscountValue || invoiceDiscountValue === 0)) {
-                      e.preventDefault();
+          {/* Horizontal Bar 1 — Financial Totals Strip (Side-by-Side) */}
+          <div className="px-3 lg:px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap lg:flex-nowrap items-end justify-between gap-3 lg:gap-4 min-w-0">
+            {/* Subtotal (read-only) */}
+            <div className="shrink-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] leading-tight">
+                Subtotal
+              </div>
+              <div className="h-9 flex items-center text-base font-mono font-bold tabular-nums text-[#0F172A] whitespace-nowrap">
+                {formatINR(itemsNetSubtotalPaise)}
+              </div>
+            </div>
+
+            {/* Discount (editable bill-level discount, labeled simply "Discount") */}
+            <div className="shrink-0">
+              <div className="flex items-center gap-1.5 mb-0.5">
+                <label
+                  htmlFor="billing-summary-discount"
+                  className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] cursor-pointer"
+                  title="Bill Discount (F6)"
+                >
+                  Discount
+                </label>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
+                  onClick={() => setInvoiceDiscountType((prev) => (prev === 'PERCENT' ? 'FLAT_RUPEES' : 'PERCENT'))}
+                  className="h-5 px-1.5 rounded border border-[#E2E8F0] bg-[#FFFBEB] text-[#B45309] text-[11px] font-semibold cursor-pointer leading-none"
+                  title="Toggle Discount Mode (% or ₹)"
+                >
+                  {invoiceDiscountType === 'PERCENT' ? '%' : '₹'}
+                </button>
+                {billFinancials.invoiceDiscountPaise > 0 && (
+                  <span className="text-xs font-mono tabular-nums font-semibold text-[#B45309] whitespace-nowrap">
+                    -{formatINR(billFinancials.invoiceDiscountPaise, false)}
+                  </span>
+                )}
+              </div>
+              <input
+                id="billing-summary-discount"
+                ref={!isMobileViewport ? refAdditionalDiscount : undefined}
+                data-bill-summary="discount"
+                type="number"
+                step="any"
+                min="0"
+                value={invoiceDiscountValue || ''}
+                onChange={(e) => setInvoiceDiscountValue(parseFloat(e.target.value) || 0)}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (e.shiftKey) {
                       refSearch.current?.focus();
                       refSearch.current?.select();
+                    } else if (refFreight.current) {
+                      refFreight.current.focus();
+                      refFreight.current.select();
+                    } else {
+                      focusPaidAmountOrNext();
                     }
-                  }}
-                  placeholder="0"
-                  className="w-full min-w-0 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-[15px] text-[#B45309] mas-focus-ring"
-                />
-                <span className="w-full min-w-0 text-right font-mono tabular-nums font-medium text-sm text-[#B45309] whitespace-nowrap truncate">
-                  -{formatINR(billFinancials.invoiceDiscountPaise, false)}
-                </span>
-              </div>
+                  } else if (e.key === 'Backspace' && (!invoiceDiscountValue || invoiceDiscountValue === 0)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    refSearch.current?.focus();
+                    refSearch.current?.select();
+                  }
+                }}
+                placeholder="0"
+                className="w-24 xl:w-28 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#B45309] mas-focus-ring"
+              />
+            </div>
 
-              {/* Freight (+₹) */}
-              <div className="grid grid-cols-[minmax(0,1fr)_5rem_4.75rem] items-center gap-1.5 min-w-0">
-                <label className="text-sm font-medium text-[#475569] truncate">Freight (+₹)</label>
-                <input
-                  ref={refFreight}
-                  type="number"
-                  step="any"
-                  min="0"
-                  value={freightChargesRupees}
-                  onChange={(e) => setFreightChargesRupees(e.target.value)}
-                  onFocus={(e) => e.target.select()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      if (e.shiftKey) {
+            {/* Tax (GST) — ONLY when Tax Invoice (PAKKA_GST); hidden in Estimate Memo */}
+            {invoiceType === 'PAKKA_GST' && (
+              <div className="shrink-0">
+                <label className="flex items-center gap-1.5 mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569] cursor-pointer hover:text-[#0F172A]">
+                  <input
+                    type="checkbox"
+                    tabIndex={-1}
+                    data-enter-skip="true"
+                    checked={applyFreightTransportGst}
+                    onChange={(e) => setApplyFreightTransportGst(e.target.checked)}
+                    className="w-3.5 h-3.5 text-[#2563EB] rounded cursor-pointer"
+                    title="Include GST on Freight"
+                  />
+                  <span>Tax (GST)</span>
+                </label>
+                <div
+                  className="h-9 flex items-center gap-1.5 text-base font-mono font-bold tabular-nums text-[#0F172A] whitespace-nowrap"
+                  title={
+                    igstPaise > 0
+                      ? `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • IGST ${formatINR(igstPaise)}`
+                      : `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • CGST ${formatINR(cgstPaise)} + SGST ${formatINR(sgstPaise)}`
+                  }
+                >
+                  <span>{formatINR(billFinancials.totalTaxPaise)}</span>
+                  <span className="text-xs font-medium text-[#64748B]">
+                    {igstPaise > 0 ? '(IGST)' : '(C+S)'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Freight (flat numeric input — NO expandable Transport drawer) */}
+            <div className="shrink-0">
+              <label
+                htmlFor="billing-summary-freight"
+                className="block mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569]"
+              >
+                Freight (₹)
+              </label>
+              <input
+                id="billing-summary-freight"
+                ref={!isMobileViewport ? refFreight : undefined}
+                data-bill-summary="freight"
+                type="number"
+                step="any"
+                min="0"
+                value={freightChargesRupees}
+                onChange={(e) => setFreightChargesRupees(e.target.value)}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (e.shiftKey) {
+                      refAdditionalDiscount.current?.focus();
+                      refAdditionalDiscount.current?.select();
+                    } else {
+                      focusPaidAmountOrNext();
+                    }
+                  } else if (e.key === 'Backspace' && (!freightChargesRupees || freightChargesRupees === '')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    refAdditionalDiscount.current?.focus();
+                    refAdditionalDiscount.current?.select();
+                  }
+                }}
+                placeholder="0"
+                className="w-24 xl:w-28 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#0F172A] mas-focus-ring"
+              />
+            </div>
+
+            {/* Paid Amount (editable numeric input) */}
+            <div className="shrink-0">
+              <label
+                htmlFor="billing-summary-paid"
+                className="block mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569]"
+              >
+                Paid Amount (₹)
+              </label>
+              <input
+                id="billing-summary-paid"
+                ref={!isMobileViewport ? refCashTendered : undefined}
+                data-bill-summary="paid-amount"
+                type="number"
+                step="any"
+                min="0"
+                value={cashTenderedRupees}
+                onChange={(e) => {
+                  const rawVal = e.target.value;
+                  setCashTenderedRupees(rawVal);
+                  if (toPaise(rawVal) > 0 && paymentMode === 'CREDIT') {
+                    setPaymentMode('CASH');
+                  }
+                }}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (e.shiftKey) {
+                      if (refFreight.current) {
+                        refFreight.current.focus();
+                        refFreight.current.select();
+                      } else {
                         refAdditionalDiscount.current?.focus();
                         refAdditionalDiscount.current?.select();
-                      } else {
-                        refTransport.current?.focus();
-                        refTransport.current?.select();
                       }
-                    } else if (e.key === 'Backspace' && (!freightChargesRupees || freightChargesRupees === '')) {
-                      e.preventDefault();
+                    } else if (!focusPackedBy()) {
+                      refCheckoutBtn.current?.focus();
+                    }
+                  } else if (e.key === 'Backspace' && (!cashTenderedRupees || cashTenderedRupees === '')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (refFreight.current) {
+                      refFreight.current.focus();
+                      refFreight.current.select();
+                    } else {
                       refAdditionalDiscount.current?.focus();
                       refAdditionalDiscount.current?.select();
                     }
-                  }}
-                  placeholder="0"
-                  className="w-full min-w-0 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-[15px] text-[#0F172A] mas-focus-ring"
-                />
-                <span className="w-full min-w-0 text-right font-mono tabular-nums font-medium text-sm text-[#0F172A] whitespace-nowrap truncate">
-                  +{formatINR(billFinancials.freightChargesPaise, false)}
-                </span>
-              </div>
-
-              {/* Transport (+₹) */}
-              <div className="grid grid-cols-[minmax(0,1fr)_5rem_4.75rem] items-center gap-1.5 min-w-0">
-                <label className="text-sm font-medium text-[#475569] truncate">Transport (+₹)</label>
-                <input
-                  ref={refTransport}
-                  type="number"
-                  step="any"
-                  min="0"
-                  value={transportChargesRupees}
-                  onChange={(e) => setTransportChargesRupees(e.target.value)}
-                  onFocus={(e) => e.target.select()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      if (e.shiftKey) {
-                        refFreight.current?.focus();
-                        refFreight.current?.select();
-                      } else {
-                        if (paymentMode === 'CASH' || cashTenderedPaise > 0) {
-                          refCashTendered.current?.focus();
-                          refCashTendered.current?.select();
-                        } else {
-                          refCheckoutBtn.current?.focus();
-                        }
-                      }
-                    } else if (e.key === 'Backspace' && (!transportChargesRupees || transportChargesRupees === '')) {
-                      e.preventDefault();
-                      refFreight.current?.focus();
-                      refFreight.current?.select();
-                    }
-                  }}
-                  placeholder="0"
-                  className="w-full min-w-0 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-[15px] text-[#0F172A] mas-focus-ring"
-                />
-                <span className="w-full min-w-0 text-right font-mono tabular-nums font-medium text-sm text-[#0F172A] whitespace-nowrap truncate">
-                  +{formatINR(billFinancials.transportChargesPaise, false)}
-                </span>
-              </div>
-
-              {/* Cash Tendered (shown when Cash or Partial Cash entered, clamped strictly <= Grand Total) */}
-              {(paymentMode === 'CASH' || cashTenderedPaise > 0) && (
-                <div className="pt-2 border-t border-[#E2E8F0] space-y-1.5 min-w-0">
-                  <div className="flex items-center justify-between gap-2 min-w-0">
-                    <label className="text-sm font-medium text-[#475569] truncate">Cash Paid (₹)</label>
-                    <input
-                      ref={refCashTendered}
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={cashTenderedRupees}
-                      onChange={(e) => setCashTenderedRupees(e.target.value)}
-                      onFocus={(e) => e.target.select()}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          if (e.shiftKey) {
-                            refTransport.current?.focus();
-                            refTransport.current?.select();
-                          } else {
-                            refCheckoutBtn.current?.focus();
-                          }
-                        }
-                      }}
-                      placeholder="0.00"
-                      className="w-28 min-w-0 h-9 bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-[15px] text-[#0F172A] focus:bg-white mas-focus-ring shrink-0"
-                    />
-                  </div>
-                  {clampedCashAppliedPaise > 0 && (
-                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-sm font-mono tabular-nums text-[#475569] min-w-0">
-                      <span className="truncate font-medium text-[#047857]">
-                        Paid: {formatINR(clampedCashAppliedPaise)}
-                      </span>
-                      {(changeReturnedPaise > 0 || balanceDuePaise > 0) && (
-                        <span
-                          className={`whitespace-nowrap font-semibold ${
-                            changeReturnedPaise > 0 ? 'text-[#047857]' : 'text-[#B45309]'
-                          }`}
-                        >
-                          {changeReturnedPaise > 0
-                            ? `Change: ${formatINR(changeReturnedPaise)}`
-                            : `Balance Due: ${formatINR(balanceDuePaise)}`}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Visible Packed By Staff Selector + Custom Input on Main Screen */}
-              <div className="pt-2 border-t border-[#E2E8F0] space-y-1.5 min-w-0">
-                <div className="flex items-center justify-between gap-2 min-w-0">
-                  <label className="text-sm font-medium text-[#475569] shrink-0">Packed By</label>
-                  {!packedByCustomMode ? (
-                    <select
-                      aria-label="Packed By Staff"
-                      value={
-                        packedBy && staffMembers.some((s) => s.name === packedBy)
-                          ? packedBy
-                          : packedBy
-                          ? '__CUSTOM__'
-                          : ''
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (val === '__CUSTOM__') {
-                          setPackedByCustomMode(true);
-                          if (staffMembers.some((s) => s.name === packedBy)) {
-                            setPackedBy('');
-                          }
-                        } else {
-                          setPackedByCustomMode(false);
-                          setPackedBy(val);
-                        }
-                      }}
-                      className="flex-1 min-w-0 max-w-[200px] h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-sm font-medium text-[#0F172A] mas-focus-ring cursor-pointer truncate"
-                    >
-                      <option value="">Select staff (Optional)</option>
-                      {staffMembers.map((s) => (
-                        <option key={s.id} value={s.name}>
-                          {s.name}
-                        </option>
-                      ))}
-                      {packedBy && !staffMembers.some((s) => s.name === packedBy) && (
-                        <option value={packedBy}>{packedBy}</option>
-                      )}
-                      <option value="__CUSTOM__">+ Custom Name...</option>
-                    </select>
-                  ) : (
-                    <div className="flex-1 min-w-0 max-w-[200px] flex items-center gap-1">
-                      <input
-                        type="text"
-                        value={packedBy}
-                        onChange={(e) => setPackedBy(e.target.value)}
-                        placeholder="Enter packer name"
-                        autoFocus
-                        className="w-full min-w-0 h-9 bg-white border border-[#2563EB] rounded-[6px] px-2 text-sm text-[#0F172A] mas-focus-ring"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setPackedByCustomMode(false)}
-                        title="Back to staff list"
-                        className="h-9 px-2 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-sm text-[#475569] cursor-pointer shrink-0"
-                      >
-                        &times;
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+                  }
+                }}
+                placeholder="0.00"
+                className="w-28 xl:w-32 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#047857] mas-focus-ring"
+              />
             </div>
 
-            {/* Collapsible F3 Logistics Accordion (Collapsed by Default) */}
-            <div className="border border-[#E2E8F0] rounded-[6px] overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowLogisticsDrawer((prev) => !prev)}
-                className="w-full min-h-[44px] lg:min-h-[40px] lg:h-10 px-3 bg-[#F8FAFC] hover:bg-[#F1F5F9] flex items-center justify-between gap-2 text-[13px] font-medium text-[#0F172A] cursor-pointer transition-colors"
-                title="Toggle Logistics & Dispatch (F3)"
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <Truck className="w-4 h-4 text-[#2563EB] shrink-0" />
-                  <span className="truncate">
-                    {transporterName || lrNumber
-                      ? `${transporterName || 'Logistics'}${lrNumber ? ` • ${lrNumber}` : ''}`
-                      : 'Logistics & Transport (F3)'}
-                  </span>
-                </span>
-                <ChevronDown
-                  className={`w-4 h-4 text-[#475569] transition-transform duration-150 ${
-                    showLogisticsDrawer ? 'rotate-180 text-[#2563EB]' : ''
+            {/* Balance Due — ONLY when paidAmount > 0; hidden cleanly when unpaid */}
+            {cashTenderedPaise > 0 && (
+              <div className="shrink-0">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] leading-tight">
+                  {changeReturnedPaise > 0 ? 'Change Return' : 'Balance Due'}
+                </div>
+                <div
+                  className={`h-9 flex items-center text-base font-mono font-bold tabular-nums whitespace-nowrap ${
+                    changeReturnedPaise > 0 || balanceDuePaise === 0 ? 'text-[#047857]' : 'text-[#B45309]'
                   }`}
-                />
-              </button>
-
-              {showLogisticsDrawer && (
-                <div className="p-3 bg-white border-t border-[#E2E8F0] space-y-2">
-                  <input
-                    type="text"
-                    value={transporterName}
-                    onChange={(e) => setTransporterName(e.target.value)}
-                    placeholder="Transporter Name"
-                    className="w-full h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] text-[14px] mas-focus-ring"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={lrNumber}
-                      onChange={(e) => setLrNumber(e.target.value)}
-                      placeholder="LR No."
-                      className="w-full h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] text-[14px] font-mono tabular-nums mas-focus-ring"
-                    />
-                    <input
-                      type="text"
-                      value={vehicleNumber}
-                      onChange={(e) => setVehicleNumber(e.target.value)}
-                      placeholder="Vehicle No."
-                      className="w-full h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] text-[14px] font-mono tabular-nums mas-focus-ring"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={bookingStation}
-                      onChange={(e) => setBookingStation(e.target.value)}
-                      placeholder="Booking Station"
-                      className="w-full h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] text-[14px] mas-focus-ring"
-                    />
-                    <select
-                      value={dispatchMode}
-                      onChange={(e) => setDispatchMode(e.target.value as any)}
-                      className="w-full h-10 bg-white border border-[#E2E8F0] px-2 rounded-[6px] text-[14px] mas-focus-ring"
-                    >
-                      <option value="ROAD">Road Transport</option>
-                      <option value="TEMPO">Local Tempo</option>
-                      <option value="COURIER">Courier</option>
-                      <option value="SELF_PICKUP">Self Pickup</option>
-                    </select>
-                  </div>
-                  <div>
-                    <input
-                      ref={refPacking}
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={packingChargesRupees}
-                      onChange={(e) => setPackingChargesRupees(e.target.value)}
-                      placeholder="Packing Charges (₹)"
-                      className="w-full h-10 bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] text-sm font-mono text-right tabular-nums mas-focus-ring"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#E2E8F0]">
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#475569] mb-1">Freight GST %</label>
-                      {invoiceType === 'PAKKA_GST' ? (
-                        <select
-                          value={freightGstRate}
-                          onChange={(e) => {
-                            const nextRate = Number(e.target.value) || 0;
-                            savedTaxFreightGstRateRef.current = nextRate;
-                            setFreightGstRate(nextRate);
-                          }}
-                          className="w-full h-9 bg-white border border-[#E2E8F0] px-2 rounded-[6px] text-[13px] font-mono mas-focus-ring"
-                        >
-                          <option value={0}>0% (Nil)</option>
-                          <option value={5}>5%</option>
-                          <option value={12}>12%</option>
-                          <option value={18}>18%</option>
-                          <option value={28}>28%</option>
-                        </select>
-                      ) : (
-                        <div className="h-9 px-2.5 rounded-[6px] bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] font-medium text-[#64748B] flex items-center select-none">
-                          0% — Non-GST Memo
-                        </div>
-                      )}
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#475569] mb-1">Transport GST %</label>
-                      {invoiceType === 'PAKKA_GST' ? (
-                        <select
-                          value={transportGstRate}
-                          onChange={(e) => {
-                            const nextRate = Number(e.target.value) || 0;
-                            savedTaxTransportGstRateRef.current = nextRate;
-                            setTransportGstRate(nextRate);
-                          }}
-                          className="w-full h-9 bg-white border border-[#E2E8F0] px-2 rounded-[6px] text-[13px] font-mono mas-focus-ring"
-                        >
-                          <option value={0}>0% (Nil)</option>
-                          <option value={5}>5%</option>
-                          <option value={12}>12%</option>
-                          <option value={18}>18%</option>
-                          <option value={28}>28%</option>
-                        </select>
-                      ) : (
-                        <div className="h-9 px-2.5 rounded-[6px] bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] font-medium text-[#64748B] flex items-center select-none">
-                          0% — Non-GST Memo
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                >
+                  {changeReturnedPaise > 0 ? formatINR(changeReturnedPaise) : formatINR(balanceDuePaise)}
                 </div>
-              )}
-            </div>
-
-            {/* Live Tax & Subtotal Stack */}
-            <div className="pt-3 border-t border-[#E2E8F0] space-y-1.5 text-sm tabular-nums">
-              <div className="flex justify-between text-[#475569]">
-                <span>Items Subtotal</span>
-                <span className="font-mono font-semibold text-[#0F172A] text-right">
-                  {formatINR(itemsNetSubtotalPaise, false)}
-                </span>
               </div>
+            )}
 
-              {/* GST Breakdown (Completely hidden in Estimate Memo mode) */}
-              {invoiceType === 'PAKKA_GST' && (
-                <div className="space-y-1.5 text-sm pt-1">
-                  <div className="flex justify-between items-center text-[#475569]">
-                    <span>Taxable Value</span>
-                    <span className="font-mono font-medium text-[#0F172A] text-right">
-                      {formatINR(billFinancials.effectiveTaxablePaise, false)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between items-center text-[#475569]">
-                    <label className="flex items-center gap-1.5 cursor-pointer hover:text-[#0F172A]">
-                      <input
-                        type="checkbox"
-                        checked={applyFreightTransportGst}
-                        onChange={(e) => setApplyFreightTransportGst(e.target.checked)}
-                        className="w-3.5 h-3.5 text-[#2563EB] rounded-[4px] cursor-pointer"
-                      />
-                      <span>{igstPaise > 0 ? 'IGST (incl. Logistics)' : 'CGST + SGST'}</span>
-                    </label>
-                    <span className="font-mono font-medium text-[#0F172A] text-right">
-                      {igstPaise > 0
-                        ? formatINR(igstPaise, false)
-                        : `${formatINR(cgstPaise, false)} + ${formatINR(sgstPaise, false)}`}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {clampedCashAppliedPaise > 0 && (
-                <div className="pt-1.5 border-t border-dashed border-[#E2E8F0] space-y-1 text-sm">
-                  <div className="flex justify-between text-[#047857] font-semibold">
-                    <span>Paid Amount</span>
-                    <span className="font-mono text-right">{formatINR(clampedCashAppliedPaise, false)}</span>
-                  </div>
-                  {balanceDuePaise > 0 && (
-                    <div className="flex justify-between text-[#B45309] font-semibold">
-                      <span>Balance Due</span>
-                      <span className="font-mono text-right">{formatINR(balanceDuePaise, false)}</span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Pinned Bottom Commit Block */}
-          <div className="border-t border-[#E2E8F0] md:border-t-0 md:border-l lg:border-l-0 lg:border-t bg-[#F8FAFC] px-3.5 xl:px-4 py-3 space-y-2.5 shrink-0 box-border min-w-0 flex flex-col justify-between">
-            <div className="flex items-end justify-between gap-2 pb-1.5 border-b border-[#E2E8F0] min-w-0">
-              <div className="space-y-1 shrink-0">
-                <div className="text-xs font-semibold text-[#475569] uppercase tracking-wider">
+            {/* Grand Total (prominent right-most cell) */}
+            <div className="lg:ml-auto shrink-0 text-right pl-4 border-l border-[#E2E8F0]">
+              <div className="flex items-center justify-end gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
                   Grand Total
-                </div>
+                </span>
                 <span
-                  className={`inline-block px-2 py-0.5 rounded-full text-xs font-semibold ${
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
                     invoiceType === 'PAKKA_GST'
                       ? 'bg-[#EFF6FF] text-[#2563EB]'
                       : 'bg-[#F1F5F9] text-[#475569]'
@@ -4922,82 +5125,166 @@ export default function BillingScreen() {
                   {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
                 </span>
               </div>
-              <div className="text-xl xl:text-2xl font-bold font-mono tabular-nums text-right text-[#0F172A] leading-none whitespace-nowrap shrink-0">
+              <div className="text-xl xl:text-2xl font-bold font-mono tabular-nums text-[#0F172A] leading-none mt-1 whitespace-nowrap">
                 {formatINR(roundedTotalPaise)}
               </div>
             </div>
+          </div>
 
-            <button
-              ref={refCheckoutBtn}
-              type="button"
-              onClick={handleOpenCheckout}
-              disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
-              onKeyDown={(e) => {
-                if (e.shiftKey && e.key === 'Enter') {
-                  e.preventDefault();
-                  if (paymentMode === 'CASH' || cashTenderedPaise > 0) {
-                    refCashTendered.current?.focus();
-                    refCashTendered.current?.select();
-                  } else {
-                    refTransport.current?.focus();
-                    refTransport.current?.select();
-                  }
-                } else if (e.key === 'Enter') {
-                  e.preventDefault();
-                  if (items.length > 0 && !isReadOnlyLicense && canCreateCurrentVoucher) {
-                    setShowSaveConfirmDialog(true);
-                  }
-                }
-              }}
-              className="w-full min-h-[44px] lg:min-h-[42px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-semibold rounded-[6px] flex items-center justify-center gap-2 text-[15px] transition-colors duration-150 cursor-pointer"
-              title={
-                isReadOnlyLicense
-                  ? 'Operating in Read-Only Mode'
-                  : !canCreateCurrentVoucher
-                  ? 'Blocked by staff RBAC permissions'
-                  : 'Save Bill & Print (Ctrl+A / Ctrl+S)'
-              }
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Save &amp; Print (Ctrl+A)</span>
-            </button>
+          {/* Horizontal Bar 2 — Flat Logistics & Actions Strip (Inline) */}
+          <div className="px-3 lg:px-4 py-2 bg-white flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 min-w-0">
+            {/* Left Side: Flat Transporter Name + Packed By side-by-side */}
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 min-w-0 flex-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <label
+                  htmlFor="billing-transporter-name"
+                  className="text-sm font-medium text-[#475569] inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <Truck className="w-4 h-4 text-[#64748B] shrink-0" />
+                  <span>Transporter Name</span>
+                </label>
+                <input
+                  id="billing-transporter-name"
+                  ref={!isMobileViewport ? refTransporterName : undefined}
+                  type="text"
+                  data-enter-skip="true"
+                  data-enter-ignore="true"
+                  value={transporterName}
+                  onChange={(e) => setTransporterName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!focusPackedBy()) {
+                        refCheckoutBtn.current?.focus();
+                      }
+                    }
+                  }}
+                  placeholder="Transporter name (Optional)"
+                  className="w-44 xl:w-56 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2.5 text-sm font-medium text-[#0F172A] mas-focus-ring"
+                />
+              </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <label className="text-sm font-medium text-[#475569] shrink-0">Packed By</label>
+                <AutoCompleteInput
+                  inputRef={!isMobileViewport ? refPackedByInput : undefined}
+                  data-bill-summary="packed-by"
+                  ariaLabel="Packed By Staff"
+                  value={packedBy}
+                  options={packedByOptions}
+                  allowCustom={true}
+                  maxVisible={40}
+                  minDropdownWidth={220}
+                  placeholder="Select or type name (Optional)"
+                  containerClassName="w-44 xl:w-52 shrink-0"
+                  className="w-full min-w-0 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2.5 text-sm font-medium text-[#0F172A] mas-focus-ring truncate"
+                  onChange={(val) => setPackedBy(val)}
+                  onSelectAndAdvance={() => {
+                    requestAnimationFrame(() => {
+                      refCheckoutBtn.current?.focus();
+                    });
+                  }}
+                  onShiftEnter={() => {
+                    if (refCashTendered.current) {
+                      refCashTendered.current.focus();
+                      refCashTendered.current.select();
+                    } else if (refFreight.current) {
+                      refFreight.current.focus();
+                      refFreight.current.select();
+                    } else {
+                      refAdditionalDiscount.current?.focus();
+                      refAdditionalDiscount.current?.select();
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Right Side: Primary Action Buttons in One Horizontal Row */}
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={handleOpenPreview}
+                disabled={items.length === 0}
+                className="h-10 px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-45 disabled:cursor-not-allowed text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
+                title={
+                  invoiceType === 'PAKKA_GST'
+                    ? 'Preview Tax Invoice (F10)'
+                    : 'Preview Estimate Memo (F10)'
+                }
+              >
+                <Eye className="w-4 h-4 text-[#475569]" />
+                <span>Preview</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={handleSaveOnly}
+                disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
+                className="h-10 px-3.5 bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] disabled:cursor-not-allowed text-white font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
+                title="Save Bill Without Printing"
+              >
+                <Save className="w-4 h-4" />
+                <span>Save</span>
+              </button>
+
+              <button
+                ref={!isMobileViewport ? refCheckoutBtn : undefined}
+                type="button"
+                onClick={handleOpenCheckout}
+                disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
+                onKeyDown={(e) => {
+                  if (e.shiftKey && e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!focusPackedBy()) {
+                      focusPaidAmountOrNext();
+                    }
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (items.length > 0 && !isReadOnlyLicense && canCreateCurrentVoucher) {
+                      handleOpenCheckout();
+                    }
+                  }
+                }}
+                className="h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] disabled:cursor-not-allowed text-white font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
+                title={
+                  isReadOnlyLicense
+                    ? 'Operating in Read-Only Mode'
+                    : !canCreateCurrentVoucher
+                    ? 'Blocked by staff RBAC permissions'
+                    : 'Final Preview, Save & Print (Ctrl+A / Ctrl+S)'
+                }
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Save &amp; Print</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
                 onClick={() => handleDispatchBillWhatsApp()}
                 disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-50 text-[#0F172A] font-medium px-2 rounded-[6px] flex items-center justify-center gap-1 text-[12px] cursor-pointer transition-colors"
-                title={canDispatchWhatsApp ? 'Send PDF & Message via WhatsApp (Alt+W)' : 'WhatsApp dispatch disabled by plan/entitlements'}
+                className="h-10 px-3 bg-white hover:bg-[#ECFDF5] border border-[#E2E8F0] disabled:opacity-45 disabled:cursor-not-allowed text-[#047857] font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
+                title={
+                  canDispatchWhatsApp
+                    ? 'Send PDF & Message via WhatsApp (Alt+W)'
+                    : 'WhatsApp dispatch disabled by plan/entitlements'
+                }
               >
-                <MessageCircle className="w-3.5 h-3.5 text-[#047857]" />
-                <span className="truncate">WhatsApp</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePrintKaccha}
-                disabled={items.length === 0 || isReadOnlyLicense || !canThermalPrint || !hasModularPermission('vouchers.create')}
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-50 text-[#0F172A] font-medium px-2 rounded-[6px] flex items-center justify-center gap-1 text-[12px] cursor-pointer transition-colors"
-                title={canThermalPrint ? 'Thermal Estimate (F9)' : 'Thermal printing disabled by Plan Entitlement'}
-              >
-                <Printer className="w-3.5 h-3.5 text-[#475569]" />
-                <span>Est (F9)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowPakkaModal(true)}
-                disabled={items.length === 0 || isReadOnlyLicense || !canIssueTaxInvoice}
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-50 text-[#0F172A] font-medium px-2 rounded-[6px] flex items-center justify-center gap-1 text-[12px] cursor-pointer transition-colors"
-                title={canIssueTaxInvoice ? 'A4 Tax Invoice (F10)' : 'Requires Tax Invoice issue permission'}
-              >
-                <FileText className="w-3.5 h-3.5 text-[#475569]" />
-                <span>Tax (F10)</span>
+                <MessageCircle className="w-4 h-4" />
+                <span>WhatsApp</span>
               </button>
             </div>
           </div>
-        </aside>
+        </div>
       </div>
 
       {/* MOBILE (<768px) PINNED STICKY CHECKOUT BAR directly above 60px Bottom Nav */}
@@ -5067,20 +5354,22 @@ export default function BillingScreen() {
       {/* Full Story Checkout & Bill Preview Modal (F8) */}
       {showCheckoutModal && (
         <CheckoutBillModal
-          data={activePrintData || buildPrintData()}
+          data={buildPrintData()}
           invoiceType={invoiceType}
           onInvoiceTypeChange={(type) => {
-            setInvoiceType(type);
-            generateNewInvoiceNumber(type);
+            handleSwitchInvoiceType(type);
           }}
           initialPaymentMode={paymentMode}
           initialCashTendered={cashTenderedRupees}
           onConfirmAndPrint={handleConfirmAndPrint}
-          onClose={() => setShowCheckoutModal(false)}
+          onClose={() => {
+            setShowCheckoutModal(false);
+            setActivePrintData(null);
+          }}
         />
       )}
 
-      {/* Tax Invoice (A4 Standard Laser) Preview & Print Modal (F10) */}
+      {/* Tax Invoice / Estimate Memo Final Preview & Print Modal (Preview / F10 / Reprint) */}
       {showPakkaModal && (
         <PakkaGSTInvoiceModal
           data={activePrintData || buildPrintData()}
@@ -5088,9 +5377,11 @@ export default function BillingScreen() {
           partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
           invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
           onClose={() => {
+            const wasReprint = Boolean(activePrintData);
             setShowPakkaModal(false);
-            if (activePrintData) {
-              handleResetBill();
+            setActivePrintData(null);
+            if (wasReprint) {
+              refCustomer.current?.focus();
             } else {
               refSearch.current?.focus();
             }
@@ -5106,9 +5397,11 @@ export default function BillingScreen() {
           partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
           invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
           onClose={() => {
+            const wasReprint = Boolean(activePrintData);
             setShowKacchaModal(false);
-            if (activePrintData) {
-              handleResetBill();
+            setActivePrintData(null);
+            if (wasReprint) {
+              refCustomer.current?.focus();
             } else {
               refSearch.current?.focus();
             }
@@ -5125,17 +5418,22 @@ export default function BillingScreen() {
             tabIndex={0}
             ref={(el) => el?.focus()}
             onKeyDown={(e) => {
-              const variants = matchedProduct.variants || [];
+              const variants = (matchedProduct.variants || []).filter(
+                (v) => v.is_hidden !== true && v.is_active !== false && !v.deleted_at
+              );
               if (variantStep === 'TYPE') {
                 const types = Array.from(new Set(variants.map((v) => v.variant_type)));
                 if (e.key === 'ArrowDown') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setVariantTypeIndex((prev) => (prev < types.length - 1 ? prev + 1 : prev));
                 } else if (e.key === 'ArrowUp') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setVariantTypeIndex((prev) => (prev > 0 ? prev - 1 : 0));
                 } else if (e.key === 'Enter') {
                   e.preventDefault();
+                  e.stopPropagation();
                   const chosenType = types[variantTypeIndex] || types[0];
                   if (chosenType) {
                     setSelectedVariantType(chosenType);
@@ -5144,6 +5442,7 @@ export default function BillingScreen() {
                   }
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setShowVariantModal(false);
                   setMatchedProduct(null);
                   setTimeout(() => {
@@ -5155,18 +5454,22 @@ export default function BillingScreen() {
                 const sizes = variants.filter((v) => v.variant_type === selectedVariantType);
                 if (e.key === 'ArrowDown') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setVariantSizeIndex((prev) => (prev < sizes.length - 1 ? prev + 1 : prev));
                 } else if (e.key === 'ArrowUp') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setVariantSizeIndex((prev) => (prev > 0 ? prev - 1 : 0));
                 } else if (e.key === 'Enter') {
                   e.preventDefault();
+                  e.stopPropagation();
                   const chosen = sizes[variantSizeIndex] || sizes[0];
                   if (chosen) {
                     applySelectedVariant(matchedProduct, chosen);
                   }
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
+                  e.stopPropagation();
                   setVariantStep('TYPE');
                 }
               }
@@ -5321,9 +5624,8 @@ export default function BillingScreen() {
           onConfirm={handleConfirmSaveFromPrompt}
           onCancel={() => {
             setShowSaveConfirmDialog(false);
-            if (refTransport.current) {
-              refTransport.current.focus();
-              refTransport.current.select();
+            if (refCheckoutBtn.current) {
+              refCheckoutBtn.current.focus();
             }
           }}
         />
@@ -5377,6 +5679,8 @@ export default function BillingScreen() {
           }
           setSelectedParty(scanned.party);
           setCustomerSearchQuery(scanned.party.name);
+          setTransporterName(scanned.party.transport_name || scanned.party.logistics_details?.transporter_name || '');
+          setBookingStation(scanned.party.booking_station || scanned.party.logistics_details?.booking_station || '');
           setInvoiceDate(scanned.invoiceDate);
           setPaymentMode(scanned.paymentMode);
           setItems(repairCartLineItems(scanned.items, products, false));

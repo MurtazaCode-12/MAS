@@ -31,15 +31,19 @@ export default function SaveConfirmModal({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() === 'y' || e.key === 'Enter') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         onConfirm();
       } else if (e.key.toLowerCase() === 'n' || e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
         onCancel();
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onConfirm, onCancel]);
 
   return (
