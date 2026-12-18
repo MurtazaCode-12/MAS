@@ -1,20 +1,21 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { X, Printer, MessageCircle, Mail, Download, AlertTriangle } from 'lucide-react';
-import { formatINR, toRupees, computePercentagePaise, splitIntraStateGstPaise } from '@/lib/money';
+import { formatINR } from '@/lib/money';
 import { BillPrintData } from '@/lib/printer';
 import { PrintPaperFormat, loadWorkstationPrinterConfig } from '@/lib/printer-config';
 import { formatThermalPlainText } from '@/lib/escpos-builder';
-import { printVoucher, downloadVoucherPdf } from '@/lib/print-dispatcher';
+import { buildA4InvoiceHtml, buildA5MemoHtml, buildEstimateMemoHtml } from '@/lib/invoice-templates';
+import { printVoucher } from '@/lib/print-dispatcher';
+import { downloadPdfBlob } from '@/lib/print-pdf';
 import { formatUserError } from '@/lib/format-user-error';
 import { formatBillPrintDataMessage, dispatchViaEmail, extractPartyPhoneNumbers, type PartyPhoneCandidate } from '@/lib/dispatch-utils';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useBusinessIdentity } from '@/config/business-identity';
-import { MasLogo } from '@/components/BrandLogo';
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 
 interface PakkaGSTInvoiceModalProps {
@@ -22,6 +23,7 @@ interface PakkaGSTInvoiceModalProps {
   storeId?: string;
   partyId?: string;
   invoiceId?: string;
+  remarks?: string;
   onClose: () => void;
 }
 
@@ -30,23 +32,26 @@ export default function PakkaGSTInvoiceModal({
   storeId,
   partyId,
   invoiceId,
+  remarks,
   onClose,
 }: PakkaGSTInvoiceModalProps) {
   const { activeStore } = useTenantConfig();
   const { business } = useBusinessIdentity();
+  const printButtonRef = useRef<HTMLButtonElement>(null);
 
   const [printLayout, setPrintLayout] = useState<PrintPaperFormat>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem(`mas_layout_${data.invoiceType}`);
-      if (saved === 'THERMAL') return 'THERMAL_80MM';
-      if (saved === 'A4' || saved === 'A5' || saved === 'THERMAL_80MM' || saved === 'THERMAL_58MM') {
-        return saved;
-      }
       const cfg = loadWorkstationPrinterConfig();
       return data.invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
     }
-    return data.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5';
+    return data.invoiceType === 'PAKKA_GST' ? 'A4' : 'MEMO_100x148';
   });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const cfg = loadWorkstationPrinterConfig();
+    setPrintLayout(data.invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat);
+  }, [data.invoiceType, data.invoiceNumber]);
 
   const handleSelectLayout = (layout: PrintPaperFormat) => {
     setPrintLayout(layout);
@@ -83,40 +88,22 @@ export default function PakkaGSTInvoiceModal({
   const [isPrinting, setIsPrinting] = useState(false);
   const [printError, setPrintError] = useState<string | null>(null);
 
-  // Group items by GST Slab for statutory Tax Invoices
-  const gstSlabSummary = React.useMemo(() => {
-    if (data.invoiceType !== 'PAKKA_GST') return [];
-    const map = new Map<number, { taxablePaise: number; cgstPaise: number; sgstPaise: number; igstPaise: number }>();
-    for (const it of data.items) {
-      const rate = it.gstRate || 0;
-      const cur = map.get(rate) || { taxablePaise: 0, cgstPaise: 0, sgstPaise: 0, igstPaise: 0 };
-      cur.taxablePaise += it.taxablePaise;
-      map.set(rate, cur);
+  const previewHtml = React.useMemo(() => {
+    if (printLayout === 'THERMAL_80MM' || printLayout === 'THERMAL_58MM') return '';
+    if (data.invoiceType === 'KACCHA_ESTIMATE') {
+      if (printLayout === 'MEMO_100x148') return buildEstimateMemoHtml(data, storeMeta);
+      if (printLayout === 'A5') return buildA5MemoHtml(data, storeMeta);
     }
-    const isInter = Boolean(data.igstPaise > 0);
-    return Array.from(map.entries())
-      .map(([rate, vals]) => {
-        let c = 0;
-        let s = 0;
-        let i = 0;
-        if (isInter) {
-          i = computePercentagePaise(vals.taxablePaise, rate);
-        } else {
-          const split = splitIntraStateGstPaise(vals.taxablePaise, rate);
-          c = split.cgstPaise;
-          s = split.sgstPaise;
-        }
-        return {
-          rate,
-          taxablePaise: vals.taxablePaise,
-          cgstPaise: c,
-          sgstPaise: s,
-          igstPaise: i,
-          totalTaxPaise: c + s + i,
-        };
-      })
-      .sort((a, b) => a.rate - b.rate);
-  }, [data]);
+    const fmt = printLayout === 'A5' ? 'A5' : 'A4';
+    return buildA4InvoiceHtml(data, storeMeta, fmt);
+  }, [data, storeMeta, printLayout]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      printButtonRef.current?.focus();
+    }, 40);
+    return () => clearTimeout(timer);
+  }, []);
 
   const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
 
@@ -142,7 +129,13 @@ export default function PakkaGSTInvoiceModal({
           gstin: data.invoiceType === 'PAKKA_GST' ? storeGstin : undefined,
         },
         null,
-        printLayout === 'A5' ? 'A5' : data.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5'
+        printLayout === 'MEMO_100x148'
+          ? 'MEMO_100x148'
+          : printLayout === 'A5'
+            ? 'A5'
+            : data.invoiceType === 'PAKKA_GST'
+              ? 'A4'
+              : 'MEMO_100x148'
       );
       const res = await sendDocumentOnWhatsApp({
         storeId: storeId || activeStore?.id || '',
@@ -258,9 +251,31 @@ export default function PakkaGSTInvoiceModal({
   };
 
   const handleDownloadPdf = () => {
-    const pdfFormat = printLayout === 'A5' ? 'A5' : 'A4';
-    downloadVoucherPdf(data, pdfFormat, storeMeta);
-    setDispatchFeedback(`Downloaded ${pdfFormat} PDF for ${data.invoiceNumber}`);
+    const pdfFormat =
+      printLayout === 'MEMO_100x148'
+        ? 'MEMO_100x148'
+        : printLayout === 'A5'
+          ? 'A5'
+          : data.invoiceType === 'PAKKA_GST'
+            ? 'A4'
+            : 'MEMO_100x148';
+    const pdfBlob = generateInvoicePdfBlob(
+      { ...data, storeName },
+      {
+        ...(activeStore || {}),
+        name: storeName,
+        legal_name: business.legalName || activeStore?.legal_name,
+        full_address: storeAddress,
+        phone: storePhone,
+        gstin: data.invoiceType === 'PAKKA_GST' ? storeGstin : undefined,
+      },
+      null,
+      pdfFormat
+    );
+    const prefix = data.invoiceType === 'PAKKA_GST' ? 'TaxInvoice' : 'EstimateMemo';
+    const safeNo = String(data.invoiceNumber || 'Document').replace(/[^A-Za-z0-9_-]/g, '_');
+    downloadPdfBlob(pdfBlob, `${prefix}_${safeNo}`);
+    setDispatchFeedback(`Downloaded ${pdfFormat === 'MEMO_100x148' ? '10.06×14.8cm Memo' : pdfFormat} PDF for ${data.invoiceNumber}`);
     setTimeout(() => setDispatchFeedback(null), 3000);
   };
 
@@ -274,7 +289,13 @@ export default function PakkaGSTInvoiceModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 md:p-4 overflow-y-auto select-none">
       <div className={`bg-white rounded-lg shadow-2xl border border-slate-300 w-full overflow-hidden my-auto transition-all ${
-        printLayout === 'A5' ? 'max-w-2xl' : isThermalLayout ? 'max-w-md' : 'max-w-4xl'
+        printLayout === 'MEMO_100x148'
+          ? 'max-w-lg'
+          : printLayout === 'A5'
+            ? 'max-w-2xl'
+            : isThermalLayout
+              ? 'max-w-md'
+              : 'max-w-4xl'
       }`}>
         {/* Action Toolbar */}
         <div className="bg-slate-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 no-print border-b border-slate-800">
@@ -290,6 +311,18 @@ export default function PakkaGSTInvoiceModal({
           <div className="flex flex-wrap items-center gap-2">
             {/* Print Layout Selector */}
             <div className="bg-slate-800 p-0.5 rounded-lg border border-slate-700 flex text-xs">
+              {data.invoiceType !== 'PAKKA_GST' && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectLayout('MEMO_100x148')}
+                  className={`px-2 py-1 rounded font-medium transition-colors ${
+                    printLayout === 'MEMO_100x148' ? 'bg-blue-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                  }`}
+                  title="Custom Estimate Memo (10.06 × 14.8 cm)"
+                >
+                  10×14.8cm
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleSelectLayout('A4')}
@@ -354,22 +387,30 @@ export default function PakkaGSTInvoiceModal({
               type="button"
               onClick={handleDownloadPdf}
               className="bg-slate-700 hover:bg-slate-600 text-white text-xs px-2.5 py-1.5 rounded-md flex items-center space-x-1 font-bold transition-colors cursor-pointer"
-              title="Download Clean PDF"
+              title="Download PDF"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Save PDF</span>
+              <span>Download PDF</span>
             </button>
             <button
+              ref={printButtonRef}
               type="button"
               disabled={isPrinting}
               onClick={() => void handlePrint(false)}
-              className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 font-bold transition-colors cursor-pointer shadow-sm"
+              className="bg-blue-600 hover:bg-blue-700 focus:ring-2 focus:ring-blue-300 disabled:opacity-50 text-white text-xs px-3 py-1.5 rounded-md flex items-center space-x-1.5 font-bold transition-colors cursor-pointer shadow-sm"
+              title="Print Document (Enter / F10)"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>{isPrinting ? 'Printing...' : `Print ${printLayout.replace('THERMAL_', '')} (F10)`}</span>
+              <span>{isPrinting ? 'Printing...' : 'Print'}</span>
             </button>
-            <button onClick={onClose} className="text-slate-400 hover:text-white p-1">
-              <X className="w-5 h-5" />
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-slate-300 hover:text-white px-2 py-1 rounded border border-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              title="Close Preview (Esc)"
+            >
+              <X className="w-4 h-4" />
+              <span className="hidden sm:inline">Close (Esc)</span>
             </button>
           </div>
         </div>
@@ -405,9 +446,9 @@ export default function PakkaGSTInvoiceModal({
           </div>
         )}
 
-        {/* Thermal Layout View */}
+        {/* Exact 1:1 Document Preview Frame */}
         {isThermalLayout ? (
-          <div className="p-4 bg-slate-100 flex justify-center max-h-[80vh] overflow-y-auto">
+          <div className="p-4 bg-slate-100 flex justify-center max-h-[74vh] overflow-y-auto">
             <pre
               className={`bg-white text-slate-900 p-4 font-mono text-[11px] leading-tight shadow-md border border-slate-300 whitespace-pre overflow-x-hidden ${
                 printLayout === 'THERMAL_58MM' ? 'w-60' : 'w-80'
@@ -417,465 +458,72 @@ export default function PakkaGSTInvoiceModal({
             </pre>
           </div>
         ) : (
-          /* Printable A4 / A5 Layout View */
-          <div
-            className={`text-black bg-white font-sans leading-snug overflow-y-auto max-h-[82vh] ${
-              printLayout === 'A5' ? 'p-4 text-[12px]' : 'p-8 text-xs'
-            }`}
-          >
-            {data.isDuplicate && (
-              <div className="bg-red-50 border-2 border-red-500 text-red-700 text-center font-bold text-[10px] py-1 mb-2 tracking-widest uppercase">
-                DUPLICATE COPY
-              </div>
-            )}
-            {data.invoiceType === 'KACCHA_ESTIMATE' && printLayout === 'A5' ? (
-              <>
-                <div className="border-b-2 border-black pb-2 mb-2 flex justify-between items-start gap-3">
-                  <div>
-                    <h2 className="font-bold text-base text-black">{storeName}</h2>
-                    {storeAddress && <p className="text-xs text-slate-700">{storeAddress}</p>}
-                    {storePhone && <p className="text-xs text-slate-700">Ph: {storePhone}</p>}
-                  </div>
-                  <div className="text-right text-xs font-mono shrink-0">
-                    <div className="text-sm font-bold text-black">No: {data.invoiceNumber}</div>
-                    <div>Date: {data.invoiceDate}</div>
-                    {data.invoiceTime && <div>Time: {data.invoiceTime}</div>}
-                  </div>
-                </div>
-
-                <div className="border border-slate-400 p-2.5 mb-2 grid grid-cols-2 gap-3 text-xs">
-                  <div>
-                    <h3 className="font-bold text-sm text-black">{data.customerName}</h3>
-                    {(data.customerArea || data.customerAddress) && (
-                      <p className="text-slate-700">
-                        Area: {data.customerArea || data.customerAddress}
-                      </p>
-                    )}
-                    {(() => {
-                      const phones = extractPartyPhoneNumbers(data)
-                        .map((c) => c.raw)
-                        .join(' / ');
-                      return phones ? <p className="text-slate-700 font-mono">Contact: {phones}</p> : null;
-                    })()}
-                  </div>
-                  <div className="text-right space-y-0.5">
-                    {(data.transportName || data.transporterName) && (
-                      <p className="text-slate-800">
-                        <span className="font-semibold">Transport:</span>{' '}
-                        {data.transportName || data.transporterName}
-                      </p>
-                    )}
-                    {data.lrNumber && (
-                      <p className="text-slate-800 font-mono">LR: {data.lrNumber}</p>
-                    )}
-                    {data.packedBy && (
-                      <p className="text-slate-800">
-                        <span className="font-semibold">Packed By:</span> {data.packedBy}
-                      </p>
-                    )}
-                    <p className="text-slate-700">Mode: {data.paymentMode || 'CASH'}</p>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <>
-                {/* Top Header */}
-                <div className="border border-slate-400 p-2.5 mb-2 flex justify-between items-center bg-slate-50">
-                  <div className="flex items-center gap-3">
-                    <MasLogo variant="print" />
-                    <div>
-                      <h1 className={`${printLayout === 'A5' ? 'text-sm' : 'text-base'} font-bold uppercase tracking-wider text-slate-900`}>
-                        {data.invoiceType === 'KACCHA_ESTIMATE' ? 'ESTIMATE MEMO' : 'TAX INVOICE'}
-                      </h1>
-                      <p className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} text-slate-600`}>
-                        {data.invoiceType === 'KACCHA_ESTIMATE'
-                          ? '(Commercial Estimate & Goods Movement Memo — Non-Statutory Statement)'
-                          : '(Issued under Section 31 of CGST Act, 2017)'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    {data.isDuplicate ? (
-                      <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-extrabold text-red-700 bg-red-50 border-2 border-red-600 px-2 py-0.5 rounded tracking-wider`}>
-                        DUPLICATE COPY
-                      </span>
-                    ) : (
-                      <span className={`${printLayout === 'A5' ? 'text-[9px]' : 'text-[10px]'} uppercase font-semibold text-slate-600 border border-slate-300 px-2 py-0.5 rounded`}>
-                        {data.invoiceType === 'KACCHA_ESTIMATE' ? 'Commercial Copy' : 'Original for Recipient'}
-                      </span>
-                    )}
-                    <div className="text-[9px] text-slate-400 font-mono mt-0.5">
-                      {printLayout} Format {data.printCount && data.printCount > 1 ? `• Print #${data.printCount}` : ''}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Supplier & Invoice Meta Grid */}
-                <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400 mb-2">
-                  {/* Supplier / Seller Info */}
-                  <div className="p-2.5 space-y-0.5">
-                    <h2 className={`font-bold ${printLayout === 'A5' ? 'text-xs' : 'text-sm'} text-slate-900`}>{storeName}</h2>
-                    {business.legalName && business.legalName !== storeName && (
-                      <p className="text-[9px] text-slate-500">({business.legalName})</p>
-                    )}
-                    <p className="text-slate-600">{storeAddress}</p>
-                    {storePhone && <p className="text-slate-600">Ph: {storePhone}</p>}
-                    {data.invoiceType === 'PAKKA_GST' && storeGstin && (
-                      <p className="font-semibold text-slate-800">
-                        GSTIN: <span className="font-mono">{storeGstin}</span>
-                      </p>
-                    )}
-                    {data.invoiceType === 'PAKKA_GST' && (
-                      <p className="text-slate-500 text-[10px]">
-                        State: {stateName} (Code: {stateCode})
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Invoice Specifics */}
-                  <div className="p-2.5 space-y-1">
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <div>
-                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Document No:</span>
-                        <span className="font-mono font-bold text-slate-900">{data.invoiceNumber}</span>
-                      </div>
-                      <div>
-                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Date:</span>
-                        <span className="font-mono font-bold text-slate-900">{data.invoiceDate}</span>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
-                      <div>
-                        <span className="text-[10px] text-slate-500 uppercase font-semibold block">Payment Mode:</span>
-                        <span className="font-semibold text-slate-800">{data.paymentMode || 'CASH'}</span>
-                      </div>
-                      {data.invoiceType === 'PAKKA_GST' ? (
-                        <div>
-                          <span className="text-[10px] text-slate-500 uppercase font-semibold block">Place of Supply:</span>
-                          <span className="font-semibold text-slate-800">{data.customerState || stateName}</span>
-                        </div>
-                      ) : (
-                        <div>
-                          <span className="text-[10px] text-slate-500 uppercase font-semibold block">Status:</span>
-                          <span className="font-semibold text-slate-800">Estimate Active</span>
-                        </div>
-                      )}
-                    </div>
-
-                    {(data.transporterName || data.lrNumber) && (
-                      <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200">
-                        {data.transporterName && (
-                          <div>
-                            <span className="text-[10px] text-slate-500 uppercase font-semibold block">Transporter:</span>
-                            <span className="font-medium text-slate-800">{data.transporterName}</span>
-                          </div>
-                        )}
-                        {data.lrNumber && (
-                          <div>
-                            <span className="text-[10px] text-slate-500 uppercase font-semibold block">LR / Bilty No:</span>
-                            <span className="font-mono font-bold text-slate-800">{data.lrNumber}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Buyer / Recipient Details */}
-                <div className="border border-slate-400 p-2.5 mb-2 bg-slate-50/50">
-                  <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider block mb-0.5">
-                    {data.invoiceType === 'PAKKA_GST' ? 'Details of Buyer / Recipient (Billed To):' : 'Customer Details:'}
-                  </span>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <h3 className="font-bold text-slate-900">{data.customerName}</h3>
-                      {data.customerLegalName && data.customerLegalName !== data.customerName && (
-                        <p className="text-[11px] text-slate-500 font-medium">
-                          Legal Name: <span className="font-semibold text-slate-700">{data.customerLegalName}</span>
-                        </p>
-                      )}
-                      {data.customerAddress && <p className="text-slate-600">{data.customerAddress}</p>}
-                      {data.customerPhone && <p className="text-slate-600">Ph: {data.customerPhone}</p>}
-                    </div>
-                    <div>
-                      {data.invoiceType === 'PAKKA_GST' ? (
-                        <>
-                          {data.customerGstin ? (
-                            <p className="font-semibold text-slate-800">
-                              GSTIN / UIN: <span className="font-mono">{data.customerGstin}</span>
-                            </p>
-                          ) : (
-                            <p className="text-slate-500 italic">Unregistered Consumer (B2C)</p>
-                          )}
-                          <p className="text-slate-600">
-                            State: {data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
-                          </p>
-                          <p className="text-slate-600 font-medium">
-                            Place of Supply: {data.placeOfSupply || data.customerState || 'Maharashtra'} ({data.customerStateCode || '27'})
-                          </p>
-                        </>
-                      ) : (
-                        <>
-                          <p className="text-slate-600">
-                            Area / Location: {data.customerArea || data.customerState || 'Local'}
-                          </p>
-                          <p className="text-slate-500 text-[10px] italic">
-                            Commercial dispatch memo.
-                          </p>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  {data.customerShippingAddress && data.customerShippingAddress !== data.customerAddress && (
-                    <div className="border-t border-slate-300 mt-2 pt-1.5 text-slate-700">
-                      <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
-                        Shipped To / Consignee Address:
-                      </span>
-                      <p className="text-slate-700">{data.customerShippingAddress}</p>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-
-            {/* Line Items Table */}
-            <div className="border border-slate-400 mb-2 overflow-hidden">
-              <table className="w-full border-collapse">
-                <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-400 text-center">
-                  <tr>
-                    <th className="p-1 border-r border-slate-300 w-7">#</th>
-                    <th className="p-1 border-r border-slate-300 text-left">Description of Goods</th>
-                    {data.invoiceType === 'PAKKA_GST' && (
-                      <th className="p-1 border-r border-slate-300 w-16">HSN</th>
-                    )}
-                    <th className="p-1 border-r border-slate-300 w-12">Qty</th>
-                    <th className="p-1 border-r border-slate-300 w-16 text-right">Rate (₹)</th>
-                    <th className="p-1 border-r border-slate-300 w-16 text-right">Disc</th>
-                    {data.invoiceType === 'PAKKA_GST' && (
-                      <>
-                        <th className="p-1 border-r border-slate-300 w-20 text-right">Taxable (₹)</th>
-                        <th className="p-1 border-r border-slate-300 w-12">GST %</th>
-                      </>
-                    )}
-                    <th className="p-1 w-20 text-right">Amount (₹)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-300">
-                  {data.items.map((it, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50">
-                      <td className="p-1 border-r border-slate-300 text-center text-slate-500 font-mono">
-                        {idx + 1}
-                      </td>
-                      <td className="p-1 border-r border-slate-300 text-left font-semibold text-slate-900">
-                        <div>{it.name}</div>
-                        {(it.variantType || it.variantSize) && (
-                          <div className="text-[9px] text-purple-700 font-medium">
-                            Type: {it.variantType || 'Standard'} • Size: {it.variantSize || 'Standard'}
-                          </div>
-                        )}
-                      </td>
-                      {data.invoiceType === 'PAKKA_GST' && (
-                        <td className="p-1 border-r border-slate-300 text-center font-mono text-slate-600">
-                          {it.hsn || '8536'}
-                        </td>
-                      )}
-                      <td className="p-1 border-r border-slate-300 text-center font-mono font-bold text-slate-900">
-                        {it.qty} {it.uom}
-                      </td>
-                      <td className="p-1 border-r border-slate-300 text-right font-mono text-slate-800">
-                        {toRupees(it.unitRatePaise)}
-                      </td>
-                      <td className="p-1 border-r border-slate-300 text-right font-mono text-amber-800">
-                        {it.discountPaise && it.discountPaise > 0 ? (
-                          <span>
-                            {it.discountType === 'FLAT' ? `₹${toRupees(it.discountPaise)}` : `${it.discountValue}%`}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">-</span>
-                        )}
-                      </td>
-                      {data.invoiceType === 'PAKKA_GST' && (
-                        <>
-                          <td className="p-1 border-r border-slate-300 text-right font-mono text-slate-900">
-                            {toRupees(it.taxablePaise)}
-                          </td>
-                          <td className="p-1 border-r border-slate-300 text-center font-mono text-slate-700">
-                            {it.gstRate || 0}%
-                          </td>
-                        </>
-                      )}
-                      <td className="p-1 text-right font-mono font-bold text-slate-900">
-                        {toRupees(it.totalPaise)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <div className="bg-[#E2E8F0] p-4 flex justify-center overflow-auto max-h-[72vh]">
+            <div
+              className={`bg-white shadow-lg border border-slate-300 overflow-hidden shrink-0 ${
+                printLayout === 'MEMO_100x148'
+                  ? 'w-[388px] h-[568px]'
+                  : printLayout === 'A5'
+                    ? 'w-[565px] h-[740px]'
+                    : 'w-full max-w-[810px] h-[70vh]'
+              }`}
+            >
+              <iframe
+                title="Final Document Preview"
+                srcDoc={previewHtml}
+                className="w-full h-full border-0 bg-white block"
+              />
             </div>
-
-            {/* Calculations & Summary Section */}
-            <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400 mb-2">
-              {/* Left Column: Bank Details & Terms */}
-              <div className="p-2.5 flex flex-col justify-between">
-                <div>
-                  <h4 className="font-bold text-slate-900 uppercase text-[10px] mb-1">Bank Payment Details:</h4>
-                  {business.bankDetails ? (
-                    <div className="space-y-0.5 text-slate-700 font-mono text-[10px]">
-                      <p>Bank: <span className="font-bold">{business.bankDetails.bankName}</span></p>
-                      <p>A/C Name: {business.bankDetails.accountName}</p>
-                      <p>A/C No: <span className="font-bold">{business.bankDetails.accountNumber}</span></p>
-                      <p>IFSC: {business.bankDetails.ifscCode}</p>
-                      {business.bankDetails.upiId && <p>UPI ID: {business.bankDetails.upiId}</p>}
-                    </div>
-                  ) : (
-                    <p className="text-slate-500 italic text-[10px]">Direct Cash / UPI Counter Settlement</p>
-                  )}
-                </div>
-
-                <div className="mt-2 pt-1 border-t border-slate-200 text-[9px] text-slate-500">
-                  <p>1. Goods once sold will not be taken back without valid bill.</p>
-                  <p>2. Subject to local jurisdiction.</p>
-                </div>
-              </div>
-
-              {/* Right Column: Financial Breakdown */}
-              <div className="p-2.5 space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Gross Subtotal:</span>
-                  <span className="font-mono font-semibold">{formatINR(data.subtotalPaise)}</span>
-                </div>
-                {data.discountPaise > 0 && (
-                  <div className="flex justify-between text-amber-700">
-                    <span>Line Item Discounts:</span>
-                    <span className="font-mono">-{formatINR(data.discountPaise)}</span>
-                  </div>
-                )}
-                {data.additionalDiscountPaise && data.additionalDiscountPaise > 0 ? (
-                  <div className="flex justify-between text-amber-800 font-semibold">
-                    <span>
-                      Discount {data.additionalDiscountType === 'PERCENT' ? `(${data.additionalDiscountValue}%)` : '(Flat)'}:
-                    </span>
-                    <span className="font-mono">-{formatINR(data.additionalDiscountPaise)}</span>
-                  </div>
-                ) : null}
-                {data.totalSavingsPaise && data.totalSavingsPaise > 0 ? (
-                  <div className="flex justify-between text-emerald-700 font-semibold">
-                    <span>Total Savings:</span>
-                    <span className="font-mono">-{formatINR(data.totalSavingsPaise)}</span>
-                  </div>
-                ) : null}
-                {data.freightChargesPaise && data.freightChargesPaise > 0 ? (
-                  <div className="flex justify-between text-slate-700">
-                    <span>Freight Expenses:</span>
-                    <span className="font-mono">+{formatINR(data.freightChargesPaise)}</span>
-                  </div>
-                ) : null}
-                {data.transportChargesPaise && data.transportChargesPaise > 0 ? (
-                  <div className="flex justify-between text-slate-700">
-                    <span>Transport Expenses:</span>
-                    <span className="font-mono">+{formatINR(data.transportChargesPaise)}</span>
-                  </div>
-                ) : null}
-                {data.packingChargesPaise && data.packingChargesPaise > 0 ? (
-                  <div className="flex justify-between text-slate-700">
-                    <span>Packing & Handling:</span>
-                    <span className="font-mono">{formatINR(data.packingChargesPaise)}</span>
-                  </div>
-                ) : null}
-                {data.invoiceType === 'PAKKA_GST' && (
-                  <>
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">Central Tax (CGST):</span>
-                      <span className="font-mono">{formatINR(data.cgstPaise)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">State Tax (SGST):</span>
-                      <span className="font-mono">{formatINR(data.sgstPaise)}</span>
-                    </div>
-                    {data.igstPaise > 0 && (
-                      <div className="flex justify-between">
-                        <span className="text-slate-600">Integrated Tax (IGST):</span>
-                        <span className="font-mono">{formatINR(data.igstPaise)}</span>
-                      </div>
-                    )}
-                  </>
-                )}
-                <div className="border-t border-slate-400 pt-1.5 flex justify-between font-bold text-sm text-slate-900">
-                  <span>{data.invoiceType === 'PAKKA_GST' ? 'INVOICE TOTAL:' : 'GRAND TOTAL:'}</span>
-                  <span className="font-mono text-blue-700">{formatINR(data.totalPaise)}</span>
-                </div>
-                {(() => {
-                  const rawPaid =
-                    data.paidPaise !== undefined ? data.paidPaise : data.cashTenderedPaise || 0;
-                  const paid = Math.max(0, Math.min(data.totalPaise, Number(rawPaid || 0)));
-                  if (paid <= 0) return null;
-                  const bal = Math.max(0, Number(data.balanceDuePaise ?? data.totalPaise - paid));
-                  return (
-                    <>
-                      <div className="flex justify-between text-emerald-700 font-semibold">
-                        <span>Paid:</span>
-                        <span className="font-mono">{formatINR(paid)}</span>
-                      </div>
-                      {bal > 0 && (
-                        <div className="flex justify-between text-amber-700 font-semibold">
-                          <span>Balance Due:</span>
-                          <span className="font-mono">{formatINR(bal)}</span>
-                        </div>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            </div>
-
-            {/* Statutory GST Slab Summary Table (Tax Invoices Only) */}
-            {data.invoiceType === 'PAKKA_GST' && gstSlabSummary.length > 0 && (
-              <div className="border border-slate-400 mb-2 overflow-hidden text-[9px]">
-                <div className="bg-slate-100 font-bold px-2 py-1 border-b border-slate-300 text-slate-700 uppercase">
-                  GST Rate Summary (Statutory Schedule):
-                </div>
-                <table className="w-full border-collapse text-right">
-                  <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
-                    <tr>
-                      <th className="p-1 text-center border-r border-slate-200">GST Rate</th>
-                      <th className="p-1 border-r border-slate-200">Taxable Value (₹)</th>
-                      <th className="p-1 border-r border-slate-200">CGST (₹)</th>
-                      <th className="p-1 border-r border-slate-200">SGST (₹)</th>
-                      {data.igstPaise > 0 && <th className="p-1 border-r border-slate-200">IGST (₹)</th>}
-                      <th className="p-1">Total Tax (₹)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200 font-mono">
-                    {gstSlabSummary.map((slab) => (
-                      <tr key={slab.rate} className="hover:bg-slate-50">
-                        <td className="p-1 text-center font-bold border-r border-slate-200">{slab.rate}%</td>
-                        <td className="p-1 border-r border-slate-200">{toRupees(slab.taxablePaise)}</td>
-                        <td className="p-1 border-r border-slate-200">{toRupees(slab.cgstPaise)}</td>
-                        <td className="p-1 border-r border-slate-200">{toRupees(slab.sgstPaise)}</td>
-                        {data.igstPaise > 0 && <td className="p-1 border-r border-slate-200">{toRupees(slab.igstPaise)}</td>}
-                        <td className="p-1 font-bold text-slate-900">{toRupees(slab.totalTaxPaise)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {/* Bottom Signatory (omitted on A5 Estimate Memos) */}
-            {!(data.invoiceType === 'KACCHA_ESTIMATE' && printLayout === 'A5') && (
-              <div className="border border-slate-400 grid grid-cols-2 divide-x divide-slate-400">
-                <div className="p-3 text-[10px] text-slate-500 flex flex-col justify-end">
-                  <p>Customer Signature / Acceptance</p>
-                </div>
-                <div className="p-3 text-right flex flex-col justify-between h-20">
-                  <p className="font-semibold text-[11px] text-slate-800">For {storeName}</p>
-                  <p className="text-[10px] text-slate-500">Authorized Signatory</p>
-                </div>
-              </div>
-            )}
           </div>
         )}
+
+        {remarks && remarks.trim() && (
+          <div className="px-4 py-1.5 bg-[#F8FAFC] border-t border-slate-200 text-xs text-[#475569] no-print">
+            <strong className="text-[#0F172A]">Remarks:</strong> {remarks}
+          </div>
+        )}
+
+        {/* Bottom Modal Action Footer */}
+        <div className="bg-[#F8FAFC] border-t border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 no-print">
+          <span className="text-xs text-[#64748B] font-medium">
+            {data.invoiceType === 'KACCHA_ESTIMATE' ? 'Estimate Memo' : 'Tax Invoice'} #{data.invoiceNumber} &bull;{' '}
+            <strong className="font-mono text-[#0F172A]">{formatINR(data.totalPaise)}</strong>
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDispatchWhatsApp}
+              className="h-9 px-3 bg-white hover:bg-[#ECFDF5] border border-emerald-300 text-[#047857] font-semibold rounded-[6px] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              className="h-9 px-3 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] font-semibold rounded-[6px] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#2563EB]" />
+              <span>Download PDF</span>
+            </button>
+            <button
+              type="button"
+              disabled={isPrinting}
+              onClick={() => void handlePrint(false)}
+              className="h-9 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white font-bold rounded-[6px] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{isPrinting ? 'Printing...' : 'Print'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 px-3 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[#475569] font-semibold rounded-[6px] text-xs cursor-pointer"
+            >
+              Close (Esc)
+            </button>
+          </div>
+        </div>
       </div>
       <WhatsAppMultiNumberModal
         isOpen={showWaMultiModal}

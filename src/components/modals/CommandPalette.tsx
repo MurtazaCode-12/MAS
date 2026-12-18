@@ -40,6 +40,7 @@ interface CommandItem {
 const STATIC_PAGES = [
   // 1. Billing & Sales (F2)
   { title: 'Billing Counter (F2)', path: '/', subtitle: 'POS & Fast Invoice Generation (Tax / Memo)', icon: Receipt, hub: 'Billing & Sales' },
+  { title: 'Cash Entry (FIFO Receipts)', path: '/cash-entry', subtitle: 'Customer cash/bank/UPI receipt allocation & discounts', icon: CreditCard, hub: 'Billing & Sales' },
   { title: 'Master Bill Register & Recovery Desk', path: '/invoices', subtitle: 'All bills repository, partial payments & recovery queue', icon: FileText, hub: 'Billing & Sales' },
   { title: 'Sales Orders Pipeline', path: '/orders', subtitle: 'Order-to-dispatch workflow', icon: FileCheck, hub: 'Billing & Sales' },
   { title: 'Packing Slips Queue', path: '/packing-slips', subtitle: 'Warehouse dispatch & packing', icon: Truck, hub: 'Billing & Sales' },
@@ -73,6 +74,7 @@ const STATIC_PAGES = [
   { title: 'Customer-Based Ledger', path: '/ledgers/customer', subtitle: 'Party statement, debit/credit rows & closing balance', icon: FileText, hub: 'Ledgers' },
   { title: 'Area-Based Ledger', path: '/ledgers/area', subtitle: 'Area totals, party-wise collections & dues', icon: Layers, hub: 'Ledgers' },
   { title: 'Salesperson-Based Ledger', path: '/ledgers/salesperson', subtitle: 'Salesperson sales, collections & pending balances', icon: Users, hub: 'Ledgers' },
+  { title: 'Product-Wise Sales Report', path: '/reports/product-wise', subtitle: 'Quantity & net billed totals grouped by product/type & month', icon: PieChart, hub: 'Reports & GST' },
   { title: 'Sales & Product Reports (Day/Month)', path: '/reports', subtitle: 'Day-wise & month-wise analytics and trends', icon: PieChart, hub: 'Reports & GST' },
   { title: 'Outstanding Aging & Recovery Analysis', path: '/aging', subtitle: '0-30, 31-60, 61-90, 90+ days credit audit', icon: PieChart, hub: 'Reports & GST' },
   { title: 'Taxation & Statutory Filings', path: '/taxation', subtitle: 'GSTR-1, GSTR-3B & fiscal year period locking', icon: FileCheck, hub: 'Reports & GST' },

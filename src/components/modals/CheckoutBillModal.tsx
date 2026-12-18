@@ -22,7 +22,7 @@ interface CheckoutBillModalProps {
   invoiceType: 'KACCHA_ESTIMATE' | 'PAKKA_GST';
   onInvoiceTypeChange: (type: 'KACCHA_ESTIMATE' | 'PAKKA_GST') => void;
   initialPaymentMode?: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER';
-  initialCashTendered?: string;
+  isEditing?: boolean;
   onConfirmAndPrint: (
     paymentMode: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER',
     cashTenderedPaise: number,
@@ -36,52 +36,23 @@ export default function CheckoutBillModal({
   invoiceType,
   onInvoiceTypeChange,
   initialPaymentMode = 'CASH',
-  initialCashTendered = '',
+  isEditing = false,
   onConfirmAndPrint,
   onClose,
 }: CheckoutBillModalProps) {
   const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER'>(initialPaymentMode);
-  const [cashTendered, setCashTendered] = useState<string>(
-    initialCashTendered || toRupees(data.totalPaise).toString()
-  );
   const [printTarget, setPrintTarget] = useState<PrintPaperFormat>(() => {
     const cfg = loadWorkstationPrinterConfig();
     return invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
   });
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const cashInputRef = useRef<HTMLInputElement>(null);
-
-  const tenderedPaise = paymentMode === 'CASH' 
-    ? toPaise(cashTendered) 
-    : paymentMode === 'CREDIT' 
-      ? 0 
-      : data.totalPaise;
-  const changePaise = paymentMode === 'CASH' && tenderedPaise > data.totalPaise 
-    ? tenderedPaise - data.totalPaise 
-    : 0;
+  const tenderedPaise = paymentMode === 'CREDIT' ? 0 : data.totalPaise;
 
   useEffect(() => {
     const cfg = loadWorkstationPrinterConfig();
     setPrintTarget(invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat);
   }, [invoiceType]);
-
-  useEffect(() => {
-    // Keep cash input synced cleanly unless manually edited/partial
-    if (initialCashTendered && Number(initialCashTendered) > 0) {
-      setCashTendered(initialCashTendered);
-    } else {
-      setCashTendered(toRupees(data.totalPaise).toString());
-    }
-  }, [initialCashTendered, data.totalPaise]);
-
-  useEffect(() => {
-    // Focus cash input if cash mode, select text for immediate entry
-    if (paymentMode === 'CASH') {
-      cashInputRef.current?.focus();
-      cashInputRef.current?.select();
-    }
-  }, [paymentMode]);
 
   const handleConfirm = React.useCallback(async () => {
     if (isProcessing) return;
@@ -314,12 +285,6 @@ export default function CheckoutBillModal({
                   </div>
                 </>
               )}
-              {tenderedPaise > 0 && tenderedPaise < data.totalPaise && (
-                <div className="flex justify-between text-amber-700 font-semibold pt-1 border-t border-slate-100">
-                  <span>Balance Due:</span>
-                  <span>{formatINR(data.totalPaise - tenderedPaise)}</span>
-                </div>
-              )}
             </div>
           </div>
 
@@ -392,51 +357,30 @@ export default function CheckoutBillModal({
                 </div>
               </div>
 
-              {/* Cash Tendered & Change Return Box */}
-              {paymentMode === 'CASH' && (
-                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-300 space-y-2">
-                  <div className="flex justify-between items-center">
-                    <label className="text-xs font-bold text-slate-800">Cash Received (₹)</label>
-                    <button
-                      type="button"
-                      onClick={() => setCashTendered(toRupees(data.totalPaise).toString())}
-                      className="text-[11px] font-semibold text-blue-600 hover:underline"
-                    >
-                      Exact Amount
-                    </button>
-                  </div>
-                  <input
-                    ref={cashInputRef}
-                    type="number"
-                    step="any"
-                    value={cashTendered}
-                    onChange={(e) => setCashTendered(e.target.value)}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-lg font-mono font-bold text-right text-slate-900 focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
-                    placeholder="0"
-                  />
-                  <div className="flex justify-between items-center pt-1 border-t border-slate-200">
-                    <span className="text-xs font-semibold text-slate-600">
-                      {tenderedPaise > 0 && tenderedPaise < data.totalPaise ? 'Balance Due:' : 'Return Change:'}
-                    </span>
-                    <span
-                      className={`text-base font-bold font-mono ${
-                        tenderedPaise > 0 && tenderedPaise < data.totalPaise ? 'text-amber-700' : 'text-emerald-700'
-                      }`}
-                    >
-                      {tenderedPaise > 0 && tenderedPaise < data.totalPaise
-                        ? formatINR(data.totalPaise - tenderedPaise)
-                        : formatINR(changePaise)}
-                    </span>
-                  </div>
-                </div>
-              )}
-
               {/* Print Output Selector */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">
                   Print Destination
                 </label>
                 <div className="grid grid-cols-2 gap-2 text-xs">
+                  {invoiceType === 'KACCHA_ESTIMATE' && (
+                    <button
+                      type="button"
+                      onClick={() => setPrintTarget('MEMO_100x148')}
+                      className={`col-span-2 py-2 px-2.5 rounded-lg border font-semibold flex items-center space-x-2 transition-all ${
+                        printTarget === 'MEMO_100x148'
+                          ? 'bg-blue-50 text-blue-900 border-blue-500 ring-1 ring-blue-500'
+                          : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      <FileText className="w-4 h-4 text-blue-600" />
+                      <div className="text-left">
+                        <div className="font-bold">10.06 × 14.8 cm Custom Memo (Default)</div>
+                        <div className="text-[10px] text-slate-500">Custom Memo Sheet PDF</div>
+                      </div>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setPrintTarget('A4')}
@@ -466,9 +410,7 @@ export default function CheckoutBillModal({
                   >
                     <FileText className="w-4 h-4 text-indigo-600" />
                     <div className="text-left">
-                      <div className="font-bold">
-                        A5 Half-Page {invoiceType === 'KACCHA_ESTIMATE' ? '(Default)' : ''}
-                      </div>
+                      <div className="font-bold">A5 Half-Page</div>
                       <div className="text-[10px] text-slate-500">148×210mm Memo PDF</div>
                     </div>
                   </button>
@@ -517,7 +459,13 @@ export default function CheckoutBillModal({
                 className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-lg flex items-center justify-center space-x-2 text-sm transition-all disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>{isProcessing ? 'Processing...' : 'Confirm & Print Bill (Enter)'}</span>
+                <span>
+                  {isProcessing
+                    ? 'Processing...'
+                    : isEditing
+                      ? 'Confirm Update & Print (Enter)'
+                      : 'Confirm & Print Bill (Enter)'}
+                </span>
               </button>
 
               <button

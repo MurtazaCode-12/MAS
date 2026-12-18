@@ -61,7 +61,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     <AuthGuard>
       <div
         className={`w-full max-w-full flex flex-col bg-[#F8FAFC] text-[#0F172A] overflow-x-clip ${
-          isBillingWorkspace ? 'min-h-screen lg:h-screen lg:max-h-screen lg:overflow-hidden' : 'min-h-screen'
+          isBillingWorkspace ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
         }`}
       >
         <LicenseWarningBanner />
@@ -85,12 +85,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <CommandPalette />
         <main
           className={`w-full flex-1 flex flex-col min-w-0 max-w-full overflow-x-clip bg-[#F8FAFC] pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0 ${
-            isBillingWorkspace ? 'lg:min-h-0 lg:overflow-hidden' : ''
+            isBillingWorkspace ? 'min-h-0 overflow-hidden' : ''
           }`}
         >
           {children}
         </main>
-        <KeyboardFooterBar />
+        {!isBillingWorkspace && <KeyboardFooterBar />}
 
         <MobileBottomNav />
         <WhatsAppFallbackToast />

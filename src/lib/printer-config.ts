@@ -4,7 +4,12 @@
  * A4/A5 laser vs. 80mm/58mm thermal hardware setups.
  */
 
-export type PrintPaperFormat = 'A4' | 'A5' | 'THERMAL_80MM' | 'THERMAL_58MM';
+export type PrintPaperFormat =
+  | 'MEMO_100x148'
+  | 'A4'
+  | 'A5'
+  | 'THERMAL_80MM'
+  | 'THERMAL_58MM';
 
 export type ThermalTransportMode =
   | 'BROWSER_DIALOG'
@@ -35,7 +40,7 @@ export function isTauriRuntime(): boolean {
 export function getDefaultWorkstationPrinterConfig(): WorkstationPrinterConfig {
   return {
     taxInvoiceFormat: 'A4',
-    estimateMemoFormat: 'A5',
+    estimateMemoFormat: 'MEMO_100x148',
     autoPrintOnSave: false,
     autoDownloadWhatsappPdf: false,
     thermalMode: isTauriRuntime() ? 'TAURI_WINDOWS_SPOOLER' : 'BROWSER_DIALOG',
@@ -48,7 +53,13 @@ export function getDefaultWorkstationPrinterConfig(): WorkstationPrinterConfig {
 }
 
 function normalizeFormat(val: unknown, fallback: PrintPaperFormat): PrintPaperFormat {
-  if (val === 'A4' || val === 'A5' || val === 'THERMAL_80MM' || val === 'THERMAL_58MM') {
+  if (
+    val === 'MEMO_100x148' ||
+    val === 'A4' ||
+    val === 'A5' ||
+    val === 'THERMAL_80MM' ||
+    val === 'THERMAL_58MM'
+  ) {
     return val;
   }
   return fallback;

@@ -9,6 +9,7 @@
  * - Exact integer `BIGINT` paise formatting via `Decimal.js` (`toRupees`) & `tabular-nums`
  */
 
+import Decimal from 'decimal.js';
 import type { BillPrintData } from './printer';
 import { computePercentagePaise, splitIntraStateGstPaise, toRupees } from './money';
 import { escapeHtml, normalizePrintPageSize, type PrintPageSize } from './print-engine';
@@ -211,25 +212,100 @@ function intPaise(v: unknown): number {
   return Number.isFinite(n) ? Math.round(n) : 0;
 }
 
+export function formatDateDDMMYY(rawDate?: string | null): string {
+  const clean = String(rawDate || '').trim();
+  if (!clean) return '';
+  const iso = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    return `${iso[3]}/${iso[2]}/${iso[1].slice(-2)}`;
+  }
+  const dmy = clean.match(/^(\d{2})[\/-](\d{2})[\/-](\d{2,4})$/);
+  if (dmy) {
+    return `${dmy[1]}/${dmy[2]}/${dmy[3].slice(-2)}`;
+  }
+  const parsed = new Date(clean);
+  if (!Number.isNaN(parsed.getTime())) {
+    const dd = String(parsed.getDate()).padStart(2, '0');
+    const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+    const yy = String(parsed.getFullYear()).slice(-2);
+    return `${dd}/${mm}/${yy}`;
+  }
+  return sanitizeEnglishPrintText(clean);
+}
+
+export function formatTime12Hour(rawTimeOrIso?: string | null): string | undefined {
+  const clean = sanitizeEnglishPrintText(rawTimeOrIso || '');
+  if (!clean) return undefined;
+
+  const amPmMatch = clean.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)$/i);
+  if (amPmMatch) {
+    const h = String(Number(amPmMatch[1]) || 12).padStart(2, '0');
+    const m = amPmMatch[2].padStart(2, '0');
+    const meridiem = amPmMatch[3].toUpperCase();
+    return `${h}:${m} ${meridiem}`;
+  }
+
+  const h24Match = clean.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (h24Match) {
+    let hour = Number(h24Match[1]);
+    const min = h24Match[2];
+    const meridiem = hour >= 12 ? 'PM' : 'AM';
+    hour = hour % 12 || 12;
+    return `${String(hour).padStart(2, '0')}:${min} ${meridiem}`;
+  }
+
+  const dt = new Date(clean);
+  if (!Number.isNaN(dt.getTime())) {
+    let hour = dt.getHours();
+    const min = String(dt.getMinutes()).padStart(2, '0');
+    const meridiem = hour >= 12 ? 'PM' : 'AM';
+    hour = hour % 12 || 12;
+    return `${String(hour).padStart(2, '0')}:${min} ${meridiem}`;
+  }
+
+  return clean;
+}
+
+export function computeCombinedDiscountLabel(params: {
+  discountPaise: number;
+  subtotalPaise: number;
+  discountType?: string | null;
+  discountValue?: number | null;
+  currencyPrefix?: string;
+}): string {
+  const discPaise = Math.max(0, Math.round(Number(params.discountPaise || 0)));
+  if (discPaise <= 0) return '';
+
+  let pctDec: Decimal;
+  if (
+    String(params.discountType || '').toUpperCase() === 'PERCENT' &&
+    Number(params.discountValue || 0) > 0
+  ) {
+    pctDec = new Decimal(Number(params.discountValue)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  } else {
+    const base = Math.max(1, Math.round(Number(params.subtotalPaise || 0)));
+    pctDec = new Decimal(discPaise)
+      .mul(100)
+      .div(base)
+      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+
+  const pctStr = pctDec.toFixed(2).replace(/\.?0+$/, '');
+  const { formatted } = formatIndianRupeesGrouped(discPaise);
+  const sym = params.currencyPrefix ?? '₹';
+  return `Discount (${pctStr}%): ${sym}${formatted}`;
+}
+
 function formatTimeFromRaw(raw: Record<string, any>): string | undefined {
   const explicit = raw.invoiceTime || raw.invoice_time;
   if (typeof explicit === 'string' && explicit.trim()) {
-    return sanitizeEnglishPrintText(explicit.trim());
+    return formatTime12Hour(explicit);
   }
   const created = raw.created_at || raw.createdAt;
-  if (typeof created === 'string' && created.includes('T')) {
-    const dt = new Date(created);
-    if (!Number.isNaN(dt.getTime())) {
-      return sanitizeEnglishPrintText(
-        dt.toLocaleTimeString('en-IN', {
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: true,
-        })
-      );
-    }
+  if (typeof created === 'string' && created.trim()) {
+    return formatTime12Hour(created);
   }
-  return undefined;
+  return formatTime12Hour(new Date().toISOString());
 }
 
 function extractCleanPhoneStrings(data: BillPrintData): string[] {
@@ -353,6 +429,16 @@ function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
     subtotalPaise: intPaise(raw.subtotalPaise ?? raw.subtotal_paise ?? totalPaise),
     discountPaise: intPaise(raw.discountPaise ?? raw.discount_paise),
     invoiceDiscountPaise: intPaise(raw.invoiceDiscountPaise ?? raw.invoice_discount_paise),
+    additionalDiscountType:
+      raw.additionalDiscountType || raw.additional_discount_type || raw.invoice_discount_type || undefined,
+    additionalDiscountValue:
+      raw.additionalDiscountValue !== undefined
+        ? Number(raw.additionalDiscountValue)
+        : raw.additional_discount_value !== undefined
+          ? Number(raw.additional_discount_value)
+          : raw.invoice_discount_value !== undefined
+            ? Number(raw.invoice_discount_value)
+            : undefined,
     additionalDiscountPaise: intPaise(raw.additionalDiscountPaise ?? raw.additional_discount_paise),
     packingChargesPaise: intPaise(raw.packingChargesPaise ?? raw.packing_charges_paise),
     freightChargesPaise: intPaise(raw.freightChargesPaise ?? raw.freight_charges_paise),
@@ -375,6 +461,331 @@ function normalizeVoucherData(raw: FlexibleVoucher): BillPrintData {
     dispatchMode: raw.dispatchMode || raw.dispatch_mode || undefined,
     packedBy: raw.packedBy || raw.packed_by || undefined,
   };
+}
+
+/**
+ * Custom Commercial Estimate Memo HTML Renderer (100.6mm x 148mm / 10.06cm x 14.8cm):
+ * - Exact @page { size: 100.6mm 148mm; margin: 3mm; } (94.6mm printable body)
+ * - Top Header: Bold Company Name ONLY (zero address, phone, GSTIN) + Memo No, DD/MM/YY Date, hh:mm AM/PM Time
+ * - Party Block (#f5f5f5, 1.5px solid #000): Bold Customer Name + Customer Address underneath, Area on right
+ * - Compact high-contrast Items Table (#, Item, Qty, Rate, Amt)
+ * - Combined Discount format: `Discount (X%): ₹Y`
+ * - Pinned highlighted Grand Total bar at the bottom of the memo
+ */
+export function buildEstimateMemoHtml(
+  invoice: FlexibleVoucher,
+  store: PrintStoreMetaInput = {}
+): string {
+  const data = normalizeVoucherData({ ...invoice, invoiceType: 'KACCHA_ESTIMATE' });
+  const storeInfo = normalizeStoreMeta(store, data);
+  const storeName = escapeHtml(storeInfo.name);
+
+  const memoDateDisplay = escapeHtml(formatDateDDMMYY(data.invoiceDate) || data.invoiceDate);
+  const memoTimeDisplay = escapeHtml(formatTime12Hour(data.invoiceTime) || formatTime12Hour(new Date().toISOString()) || '');
+
+  const customerName = cleanHtmlText(data.customerName || 'Counter Cash Customer');
+  const customerAddress = cleanHtmlText(data.customerAddress || '');
+  const customerArea = cleanHtmlText(data.customerArea || '');
+  const phoneList = extractCleanPhoneStrings(data);
+  const phonesDisplay = cleanHtmlText(phoneList.join(' / '));
+  const transportDisplay = cleanHtmlText(data.transportName || data.transporterName || '');
+  const packedByDisplay = cleanHtmlText(data.packedBy || '');
+
+  const itemsNetBase = Math.max(0, (data.subtotalPaise || 0) - (data.discountPaise || 0)) || data.subtotalPaise || 0;
+  const billDiscountPaise = data.additionalDiscountPaise || data.invoiceDiscountPaise || 0;
+  const combinedDiscountLine =
+    billDiscountPaise > 0
+      ? computeCombinedDiscountLabel({
+          discountPaise: billDiscountPaise,
+          subtotalPaise: itemsNetBase,
+          discountType: data.additionalDiscountType,
+          discountValue: data.additionalDiscountValue,
+          currencyPrefix: '₹',
+        })
+      : '';
+  const freightPaise = data.freightChargesPaise || 0;
+  const transportPaise = data.transportChargesPaise || 0;
+  const packingPaise = data.packingChargesPaise || 0;
+
+  const docTitle = buildMemoDocumentTitleSlug(data);
+  const { formatted: grandTotalFormatted } = formatIndianRupeesGrouped(data.totalPaise);
+
+  const itemRowsHtml = data.items
+    .map((it, idx) => {
+      const varParts = [
+        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
+        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
+      ].filter(Boolean);
+      const itemLabel = cleanHtmlText(it.name);
+      const subParts: string[] = [];
+      if (varParts.length > 0) subParts.push(cleanHtmlText(varParts.join(' - ')));
+      if (it.discountPaise && it.discountPaise > 0) {
+        const lineDisc =
+          it.discountType === 'FLAT'
+            ? `Disc -${formatRsPlain(it.discountPaise, false)}`
+            : `Disc ${it.discountValue || 0}%`;
+        subParts.push(cleanHtmlText(lineDisc));
+      }
+      const subHtml = subParts.length > 0 ? `<div class="var-sub">${subParts.join(' &bull; ')}</div>` : '';
+      const qtyStr = `${it.qty}${it.uom && it.uom !== 'PCS' ? ` ${cleanHtmlText(it.uom)}` : ''}`;
+
+      return `
+      <tr>
+        <td class="c idx-col">${idx + 1}</td>
+        <td>
+          <div class="item-name">${itemLabel}</div>
+          ${subHtml}
+        </td>
+        <td class="r num">${qtyStr}</td>
+        <td class="r num">${formatInrHtml(it.unitRatePaise, false)}</td>
+        <td class="r num bold">${formatInrHtml(it.totalPaise, false)}</td>
+      </tr>`;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(docTitle)}</title>
+<style>
+  :root { color-scheme: light only; }
+  @page { size: 100.6mm 148mm; margin: 0 !important; }
+  * { box-sizing: border-box; }
+  html {
+    margin: 0;
+    padding: 0;
+    width: 100.6mm;
+    height: auto;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body {
+    margin: 0;
+    padding: 4mm;
+    width: 100.6mm;
+    height: auto;
+    box-sizing: border-box;
+    overflow-x: hidden;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    font-size: 11px;
+    line-height: 1.3;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .doc {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+    box-sizing: border-box;
+    background: #FFFFFF;
+    color: #000000;
+  }
+  .num { font-variant-numeric: tabular-nums; text-align: right; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .bold { font-weight: 800; }
+  .c { text-align: center; }
+  .r { text-align: right; }
+  .top-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 6px;
+    border-bottom: 2px solid #000000;
+    padding-bottom: 5px;
+    margin-bottom: 5px;
+  }
+  .store-name {
+    font-size: 19px;
+    font-weight: 800;
+    color: #000000;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    line-height: 1.1;
+  }
+  .doc-meta {
+    text-align: right;
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 700;
+    color: #000000;
+    line-height: 1.25;
+  }
+  .doc-no {
+    font-size: 13px;
+    font-weight: 800;
+    color: #000000;
+  }
+  .party-box {
+    background: #f5f5f5 !important;
+    border: 1.5px solid #000000;
+    padding: 5px 7px;
+    margin-bottom: 5px;
+    font-size: 10.5px;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .party-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .party-left { min-width: 0; flex: 1; }
+  .party-right { text-align: right; flex-shrink: 0; max-width: 44%; }
+  .party-name {
+    font-size: 13px;
+    font-weight: 800;
+    color: #000000;
+    line-height: 1.2;
+  }
+  .party-addr {
+    margin-top: 2px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #000000;
+    line-height: 1.25;
+    word-break: break-word;
+  }
+  .party-area {
+    font-size: 11px;
+    font-weight: 800;
+    color: #000000;
+  }
+  .meta-line {
+    margin-top: 1.5px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #000000;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin-bottom: 6px;
+  }
+  thead { display: table-header-group; }
+  th, td {
+    border: 1px solid #334155;
+    padding: 3px 4px;
+    vertical-align: top;
+    color: #000000;
+    font-size: 10.5px;
+    word-break: break-word;
+  }
+  th {
+    background: #eaeaea !important;
+    border-top: 1.5px solid #000000;
+    border-bottom: 1.5px solid #000000;
+    font-weight: 800;
+    font-size: 10.5px;
+    color: #000000;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  .idx-col { font-weight: 700; }
+  .item-name { font-weight: 700; color: #000000; }
+  .var-sub { font-size: 9.5px; color: #1E293B; margin-top: 1px; }
+  .bottom-summary {
+    margin-top: auto;
+    padding-top: 4px;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .charges-lines {
+    border-top: 1px solid #334155;
+    padding: 3px 2px 4px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .charge-line {
+    display: flex;
+    justify-content: space-between;
+    padding: 1.5px 0;
+  }
+  .grand-bar {
+    background: #efefef !important;
+    border: 2px solid #000000;
+    padding: 6px 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 15.5px;
+    font-weight: 800;
+    color: #000000;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+</style>
+</head>
+<body>
+  <div class="doc">
+    ${data.isDuplicate ? '<div style="border:1px solid #000;text-align:center;font-weight:800;font-size:10px;padding:2px;margin-bottom:4px;">DUPLICATE COPY</div>' : ''}
+    <div class="top-head">
+      <div class="store-name">${storeName}</div>
+      <div class="doc-meta mono">
+        <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
+        <div>Date: ${memoDateDisplay}</div>
+        ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
+      </div>
+    </div>
+
+    <div class="party-box">
+      <div class="party-row">
+        <div class="party-left">
+          <div class="party-name">${customerName}</div>
+          ${customerAddress ? `<div class="party-addr">${customerAddress}</div>` : ''}
+          ${phonesDisplay ? `<div class="meta-line mono">Ph: ${phonesDisplay}</div>` : ''}
+        </div>
+        <div class="party-right">
+          ${customerArea ? `<div class="party-area">Area: ${customerArea}</div>` : ''}
+          ${transportDisplay ? `<div class="meta-line">Transport: ${transportDisplay}</div>` : ''}
+          ${packedByDisplay ? `<div class="meta-line">Packed By: ${packedByDisplay}</div>` : ''}
+        </div>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="c" style="width:20px;">#</th>
+          <th style="text-align:left;">Item</th>
+          <th class="r" style="width:36px;">Qty</th>
+          <th class="r" style="width:52px;">Rate</th>
+          <th class="r" style="width:60px;">Amt</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${itemRowsHtml}
+      </tbody>
+    </table>
+
+    <div class="bottom-summary">
+      ${
+        combinedDiscountLine || freightPaise > 0 || transportPaise > 0 || packingPaise > 0
+          ? `<div class="charges-lines">
+               ${combinedDiscountLine ? `<div class="charge-line" style="justify-content:flex-end;"><span>${escapeHtml(combinedDiscountLine)}</span></div>` : ''}
+               ${freightPaise > 0 ? `<div class="charge-line"><span>Freight</span><span class="num">+${formatInrHtml(freightPaise)}</span></div>` : ''}
+               ${transportPaise > 0 ? `<div class="charge-line"><span>Transport</span><span class="num">+${formatInrHtml(transportPaise)}</span></div>` : ''}
+               ${packingPaise > 0 ? `<div class="charge-line"><span>Packing</span><span class="num">+${formatInrHtml(packingPaise)}</span></div>` : ''}
+             </div>`
+          : ''
+      }
+      <div class="grand-bar">
+        <span>Grand Total</span>
+        <span class="num mono">&#8377;${grandTotalFormatted}</span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
 }
 
 /**
@@ -702,9 +1113,12 @@ export function buildA5MemoHtml(
 export function buildA4InvoiceHtml(
   invoice: FlexibleVoucher,
   store: PrintStoreMetaInput = {},
-  format: 'A4' | 'A5' = 'A4'
+  format: 'MEMO_100x148' | 'A4' | 'A5' = 'A4'
 ): string {
   const data = normalizeVoucherData(invoice);
+  if (format === 'MEMO_100x148' && data.invoiceType !== 'PAKKA_GST') {
+    return buildEstimateMemoHtml(data, store);
+  }
   if (format === 'A5' && data.invoiceType !== 'PAKKA_GST') {
     return buildA5MemoHtml(data, store);
   }
@@ -1472,6 +1886,9 @@ export function buildTestPrintHtml(
     paymentMode: 'TEST',
   };
 
+  if (normalized === 'MEMO_100x148') {
+    return buildEstimateMemoHtml(sampleVoucher, store);
+  }
   if (normalized === 'A4' || normalized === 'A5') {
     return buildA4InvoiceHtml(sampleVoucher, store, normalized);
   }

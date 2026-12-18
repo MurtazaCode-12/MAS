@@ -397,7 +397,8 @@ export type SyncQueueEntityType =
   | 'product'
   | 'product_size'
   | 'product_variant'
-  | 'invoice';
+  | 'invoice'
+  | 'receipt_voucher';
 
 export type SyncQueueStatus = 'pending' | 'failed';
 
@@ -659,6 +660,7 @@ export const SYNC_DEPENDENCY_ORDER: Record<SyncQueueEntityType, number> = {
   product_size: 4,
   product_variant: 4,
   invoice: 5,
+  receipt_voucher: 6,
 };
 
 export const OFFLINE_AUTH_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
@@ -970,19 +972,38 @@ export async function getOfflineLedgerDataset(storeId: string): Promise<{
   invoices: any[];
   payments: any[];
 }> {
-  const [allParties, cachedInvoices, cachedPayments, cachedAreas] = await Promise.all([
+  const [allParties, cachedInvoices, cachedPayments, cachedAreas, pendingQueue] = await Promise.all([
     getCachedParties(),
     getCachedServerInvoicesForOffline(storeId),
     getCachedServerPaymentsForOffline(storeId),
     getCachedServerAreasForOffline(storeId),
+    getPendingSyncQueueItems(storeId),
   ]);
 
   const activeCachedInvoices = (cachedInvoices || []).filter((inv: any) => {
     const st = String(inv?.status || 'ACTIVE').toUpperCase();
-    if (st === 'VOIDED' || st === 'CANCELLED') return false;
-    if (inv?.invoice_type === 'KACCHA_ESTIMATE' && Boolean(inv?.is_converted)) return false;
-    return true;
+    return st !== 'VOIDED' && st !== 'CANCELLED';
   });
+
+  const pendingReceiptPayments = (pendingQueue || [])
+    .filter((q: any) => q?.entity_type === 'receipt_voucher' && q?.sync_status !== 'SYNCED')
+    .map((q: any) => {
+      const p = q.payload || {};
+      const discSum = Array.isArray(p.allocations)
+        ? p.allocations.reduce((s: number, a: any) => s + Math.max(0, Math.round(Number(a?.discount_paise || 0))), 0)
+        : 0;
+      return {
+        id: q.entity_id || q.queue_id,
+        party_id: p.party_id,
+        payment_number: `OFF-RCPT-${String(q.idempotency_key || '').slice(0, 6).toUpperCase()}`,
+        payment_date: p.receipt_date || new Date().toISOString().split('T')[0],
+        amount_paise: Math.max(0, Math.round(Number(p.net_total_paise || 0))),
+        discount_paise: discSum,
+        payment_mode: p.payment_mode || 'CASH',
+        notes: p.narration || null,
+        status: 'ACTIVE',
+      };
+    });
 
   const rawParties = allParties.filter((p) => !storeId || !p.store_id || p.store_id === storeId);
   const invoices = await mergePendingOfflineInvoicesForLedger(storeId, activeCachedInvoices);
@@ -995,7 +1016,7 @@ export async function getOfflineLedgerDataset(storeId: string): Promise<{
     rawParties,
     parties: rawParties,
     invoices,
-    payments: cachedPayments,
+    payments: [...(cachedPayments || []), ...pendingReceiptPayments],
   };
 }
 
@@ -2518,6 +2539,22 @@ async function upsertQueueItemToSupabase(
         localId
       );
     }
+
+    if (item.entity_type === 'receipt_voucher') {
+      const { data, error } = await supabase
+        .rpc('save_receipt_voucher_atomic', {
+          p_payload: {
+            ...(item.payload || {}),
+            store_id: item.store_id,
+          },
+        })
+        .abortSignal(timeout.signal);
+      if (error) throw error;
+      if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+        throw new Error((data as any).message || 'Failed syncing receipt voucher.');
+      }
+      return;
+    }
   } finally {
     timeout.cleanup();
   }
@@ -2643,6 +2680,9 @@ async function runFlushPendingSyncQueueInternal(
       continue;
     }
     if (isInvoiceDependencyFailed(item)) {
+      continue;
+    }
+    if (item.entity_type === 'receipt_voucher' && failedPartyIds.has(item.payload?.party_id)) {
       continue;
     }
 
@@ -4314,4 +4354,169 @@ export async function upsertAreaAutoSave(
   }
 
   return { area: null, created: false };
+}
+
+export async function queueOrSaveReceiptVoucher(payload: {
+  store_id: string;
+  receipt_id?: string | null;
+  idempotency_key: string;
+  party_id: string;
+  receipt_date: string;
+  payment_mode: string;
+  net_total_paise: number;
+  narration?: string | null;
+  allocations: Array<{
+    invoice_id: string;
+    adjust_paise: number;
+    discount_percent: number;
+    discount_paise: number;
+    remarks?: string;
+  }>;
+}): Promise<{
+  mode: 'ONLINE' | 'OFFLINE_QUEUED';
+  receipt_id: string;
+  receipt_number: string;
+  net_total_paise: number;
+  total_adjusted_paise: number;
+  total_discount_paise: number;
+  excess_on_account_paise: number;
+}> {
+  const targetStoreId = payload.store_id;
+  const writeLock = getStoreWriteLock(targetStoreId);
+  if (writeLock) {
+    throw new Error(writeLock);
+  }
+
+  const isOnline =
+    typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured() && Boolean(supabase);
+
+  if (isOnline && supabase) {
+    try {
+      const timeout = createTimeoutSignal(15_000);
+      try {
+        const { data, error } = await supabase
+          .rpc('save_receipt_voucher_atomic', { p_payload: payload })
+          .abortSignal(timeout.signal);
+        if (error) throw error;
+        if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+          throw new Error((data as any).message || 'Could not save receipt voucher.');
+        }
+        const res = (data || {}) as any;
+        return {
+          mode: 'ONLINE',
+          receipt_id: String(res.receipt_id || payload.receipt_id || payload.idempotency_key),
+          receipt_number: String(res.receipt_number || 'RCPT'),
+          net_total_paise: Number(res.net_total_paise ?? payload.net_total_paise),
+          total_adjusted_paise: Number(res.total_adjusted_paise ?? 0),
+          total_discount_paise: Number(res.total_discount_paise ?? 0),
+          excess_on_account_paise: Number(res.excess_on_account_paise ?? 0),
+        };
+      } finally {
+        timeout.cleanup();
+      }
+    } catch (err: any) {
+      if (!isNetworkOfflineError(err)) {
+        throw new Error(formatUserError(err).message);
+      }
+      // Fall through cleanly to offline sync queue on true network drop
+    }
+  }
+
+  const db = await getDB();
+  const totalDisc = (payload.allocations || []).reduce(
+    (sum, a) => sum + Math.max(0, Math.round(Number(a.discount_paise || 0))),
+    0
+  );
+  const totalAdj = (payload.allocations || []).reduce(
+    (sum, a) => sum + Math.max(0, Math.round(Number(a.adjust_paise || 0))),
+    0
+  );
+  const excess = Math.max(0, Math.round(payload.net_total_paise || 0) - totalAdj);
+  const offlineNum = `OFF-RCPT-${Date.now().toString().slice(-6)}`;
+  const nowIso = new Date().toISOString();
+
+  await db.put('pending_sync_queue', {
+    queue_id: `receipt:${payload.idempotency_key}`,
+    entity_type: 'receipt_voucher',
+    entity_id: payload.idempotency_key,
+    store_id: targetStoreId,
+    payload,
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  // Update local IndexedDB caches optimistically for immediate offline Ledger & Cash Entry feedback
+  try {
+    const invTx = db.transaction('cached_invoices', 'readwrite');
+    for (const a of payload.allocations || []) {
+      const existingInv = await invTx.store.get(a.invoice_id);
+      if (existingInv) {
+        const settle = Math.max(0, Math.round((a.adjust_paise || 0) + (a.discount_paise || 0)));
+        const nextPaid = Math.min(
+          Number(existingInv.total_paise || 0),
+          Number(existingInv.paid_amount_paise || 0) + settle
+        );
+        const nextBal = Math.max(0, Number(existingInv.total_paise || 0) - nextPaid);
+        await invTx.store.put({
+          ...existingInv,
+          paid_amount_paise: nextPaid,
+          balance_amount_paise: nextBal,
+          balance_due_paise: nextBal,
+          payment_status: nextBal === 0 ? 'PAID' : nextPaid > 0 ? 'PARTIAL' : 'UNPAID',
+        });
+      }
+    }
+    await invTx.done;
+
+    const payTx = db.transaction('cached_payments', 'readwrite');
+    for (const a of payload.allocations || []) {
+      if ((a.adjust_paise || 0) <= 0 && (a.discount_paise || 0) <= 0) continue;
+      await payTx.store.put({
+        id: `${payload.idempotency_key}-${a.invoice_id}`,
+        store_id: targetStoreId,
+        party_id: payload.party_id,
+        invoice_id: a.invoice_id,
+        payment_number: offlineNum,
+        payment_date: payload.receipt_date,
+        amount_paise: a.adjust_paise,
+        discount_paise: a.discount_paise,
+        payment_mode: payload.payment_mode,
+        notes: a.remarks || payload.narration || 'Offline Cash Entry allocation',
+        status: 'ACTIVE',
+      });
+    }
+    if (excess > 0) {
+      await payTx.store.put({
+        id: `${payload.idempotency_key}-onacct`,
+        store_id: targetStoreId,
+        party_id: payload.party_id,
+        invoice_id: null,
+        payment_number: offlineNum,
+        payment_date: payload.receipt_date,
+        amount_paise: excess,
+        discount_paise: 0,
+        payment_mode: payload.payment_mode,
+        notes: payload.narration || 'On-Account Receipt Credit (Offline)',
+        status: 'ACTIVE',
+      });
+    }
+    await payTx.done;
+  } catch {
+    // Non-blocking optimistic local cache
+  }
+
+  emitMasterQueueUpdated({ storeId: targetStoreId, action: 'enqueued_receipt' });
+
+  return {
+    mode: 'OFFLINE_QUEUED',
+    receipt_id: payload.idempotency_key,
+    receipt_number: offlineNum,
+    net_total_paise: Math.max(0, Math.round(payload.net_total_paise || 0)),
+    total_adjusted_paise: totalAdj,
+    total_discount_paise: totalDisc,
+    excess_on_account_paise: excess,
+  };
 }

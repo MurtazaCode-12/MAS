@@ -344,11 +344,11 @@ export function generateInvoicePdfBlob(
   invoice: FlexibleInvoicePdfInput | BillPrintData,
   store?: StorePdfProfile | null,
   party?: Partial<CachedParty> | null,
-  formatOverride?: 'A4' | 'A5'
+  formatOverride?: 'MEMO_100x148' | 'A4' | 'A5'
 ): Blob {
   const { bill, storeMeta } = normalizeInvoicePdfInputData(invoice, store, party);
-  const resolvedFormat: 'A4' | 'A5' =
-    formatOverride || (bill.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5');
+  const resolvedFormat: 'MEMO_100x148' | 'A4' | 'A5' =
+    formatOverride || (bill.invoiceType === 'PAKKA_GST' ? 'A4' : 'MEMO_100x148');
   return generateVoucherPdfBlob(bill, resolvedFormat, storeMeta);
 }
 

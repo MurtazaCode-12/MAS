@@ -6,11 +6,11 @@ import { useQuery } from '@tanstack/react-query';
 import {
   BookOpen,
   Calendar,
+  Download,
   ExternalLink,
   MessageCircle,
   Printer,
   RefreshCw,
-  Search,
   UserCheck,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -23,18 +23,24 @@ import {
   cacheServerPaymentsForOffline,
   getCachedParties,
   getOfflineLedgerDataset,
+  getPendingSyncQueueItems,
   isNetworkOfflineError,
   mergePendingOfflineInvoicesForLedger,
   type CachedParty,
 } from '@/lib/offline-store';
 import {
   computeCustomerLedgerStatement,
+  formatLedgerDateDDMMYY,
+  isMemoVoucherType,
   type LedgerInvoiceInput,
   type LedgerPartyInput,
   type LedgerPaymentInput,
 } from '@/lib/ledger-utils';
 import { printCustomerLedgerStatement } from '@/lib/print-dispatcher';
 import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
+import { downloadPdfBlob, generateLedgerPdfBlob } from '@/lib/print-pdf';
+import { exportLedgerOrReportPdf, printLedgerOrReportTable, type LedgerReportExportConfig } from '@/lib/ledger-report-export';
+import MultiSelectFilter, { type MultiSelectOption } from '@/components/filters/MultiSelectFilter';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import { sanitizeWhatsAppNumber } from '@/lib/followup-message';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
@@ -57,8 +63,10 @@ function CustomerLedgerContent() {
   const { activeStore } = useTenantConfig();
   const storeId = activeStore?.id || INITIAL_MOCK_STORE.id;
 
-  const [selectedPartyId, setSelectedPartyId] = useState<string>(() => searchParams.get('partyId') || '');
-  const [partySearch, setPartySearch] = useState('');
+  const [selectedPartyIds, setSelectedPartyIds] = useState<string[]>(() => {
+    const pid = searchParams.get('partyId') || searchParams.get('party');
+    return pid ? [pid] : [];
+  });
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
@@ -71,8 +79,8 @@ function CustomerLedgerContent() {
   };
 
   useEffect(() => {
-    const paramParty = searchParams.get('partyId');
-    if (paramParty) setSelectedPartyId(paramParty);
+    const paramParty = searchParams.get('partyId') || searchParams.get('party');
+    if (paramParty) setSelectedPartyIds([paramParty]);
   }, [searchParams]);
 
   const {
@@ -101,7 +109,30 @@ function CustomerLedgerContent() {
       }
 
       try {
-        const [partiesRes, invoicesRes, paymentsRes] = await Promise.all([
+        const fetchAllInvoices = async (): Promise<LedgerInvoiceInput[]> => {
+          const all: LedgerInvoiceInput[] = [];
+          let offset = 0;
+          while (true) {
+            const { data, error } = await supabase!
+              .from('invoices')
+              .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at, idempotency_key')
+              .eq('store_id', storeId)
+              .neq('status', 'VOIDED')
+              .neq('status', 'CANCELLED')
+              .order('invoice_date', { ascending: true })
+              .order('created_at', { ascending: true })
+              .order('id', { ascending: true })
+              .range(offset, offset + 999);
+            if (error) throw error;
+            const batch = (data || []) as LedgerInvoiceInput[];
+            all.push(...batch);
+            if (batch.length < 1000) break;
+            offset += 1000;
+          }
+          return all;
+        };
+
+        const [partiesRes, allDbInvoices, paymentsRes, receiptsRes, pendingQueue] = await Promise.all([
           supabase
             .from('parties')
             .select('id, name, code, ac_code, phone, whatsapp_no, area_id, area_name, district_name, salesperson_id, salesperson_name, opening_balance_paise, current_balance_paise')
@@ -109,32 +140,71 @@ function CustomerLedgerContent() {
             .eq('is_active', true)
             .is('deleted_at', null)
             .order('name', { ascending: true }),
-          supabase
-            .from('invoices')
-            .select('id, invoice_number, invoice_type, invoice_date, due_date, party_id, total_paise, paid_amount_paise, balance_amount_paise, payment_status, status, is_converted, converted_invoice_id, salesperson_id, salesperson_name, created_at, idempotency_key')
-            .eq('store_id', storeId)
-            .neq('status', 'VOIDED')
-            .neq('status', 'CANCELLED')
-            .or('is_converted.is.null,is_converted.eq.false')
-            .order('invoice_date', { ascending: true })
-            .order('created_at', { ascending: true }),
+          fetchAllInvoices(),
           supabase
             .from('bill_payments')
-            .select('id, invoice_id, party_id, payment_number, payment_date, amount_paise, payment_mode, reference_number, notes, created_at')
+            .select('id, invoice_id, opening_bill_id, receipt_id, party_id, payment_number, payment_date, amount_paise, discount_paise, payment_mode, reference_number, notes, status, created_at')
             .eq('store_id', storeId)
             .order('payment_date', { ascending: true }),
+          supabase
+            .from('receipt_vouchers')
+            .select('id, receipt_number, receipt_date, party_id, payment_mode, net_total_paise, total_discount_paise, narration, status')
+            .eq('store_id', storeId)
+            .neq('status', 'CANCELLED')
+            .order('receipt_date', { ascending: true }),
+          getPendingSyncQueueItems(storeId),
         ]);
 
         if (partiesRes.error) throw partiesRes.error;
-        if (invoicesRes.error) throw invoicesRes.error;
         if (paymentsRes.error) throw paymentsRes.error;
 
         const dbParties = (partiesRes.data || []) as LedgerPartyInput[];
-        const dbInvoices = (invoicesRes.data || []) as LedgerInvoiceInput[];
+        const dbInvoices = allDbInvoices;
         const dbPayments = (paymentsRes.data || []) as LedgerPaymentInput[];
 
+        // Include any receipt_vouchers not yet represented in bill_payments + any pending offline receipts
+        const coveredReceiptIds = new Set(
+          dbPayments.map((bp) => bp.receipt_id).filter((id): id is string => Boolean(id))
+        );
+        const extraReceiptPayments: LedgerPaymentInput[] = (receiptsRes.data || [])
+          .filter((rv: any) => rv?.id && !coveredReceiptIds.has(rv.id))
+          .map((rv: any) => ({
+            id: `rv-${rv.id}`,
+            receipt_id: rv.id,
+            party_id: rv.party_id,
+            payment_number: rv.receipt_number,
+            payment_date: rv.receipt_date,
+            amount_paise: Math.max(0, Math.round(Number(rv.net_total_paise || 0))),
+            discount_paise: Math.max(0, Math.round(Number(rv.total_discount_paise || 0))),
+            payment_mode: rv.payment_mode,
+            notes: rv.narration || null,
+            status: rv.status || 'ACTIVE',
+          }));
+
+        const pendingOfflineReceipts: LedgerPaymentInput[] = (pendingQueue || [])
+          .filter((q: any) => q?.entity_type === 'receipt_voucher' && q?.sync_status !== 'SYNCED')
+          .map((q: any) => {
+            const p = q.payload || {};
+            const discSum = Array.isArray(p.allocations)
+              ? p.allocations.reduce((s: number, a: any) => s + Math.max(0, Math.round(Number(a?.discount_paise || 0))), 0)
+              : 0;
+            return {
+              id: q.entity_id || q.queue_id,
+              party_id: p.party_id,
+              payment_number: `OFF-RCPT-${String(q.idempotency_key || '').slice(0, 6).toUpperCase()}`,
+              payment_date: p.receipt_date || new Date().toISOString().split('T')[0],
+              amount_paise: Math.max(0, Math.round(Number(p.net_total_paise || 0))),
+              discount_paise: discSum,
+              payment_mode: p.payment_mode || 'CASH',
+              notes: p.narration || null,
+              status: 'ACTIVE',
+            };
+          });
+
+        const mergedPayments = [...dbPayments, ...extraReceiptPayments, ...pendingOfflineReceipts];
+
         void cacheServerInvoicesForOffline(storeId, dbInvoices);
-        void cacheServerPaymentsForOffline(storeId, dbPayments);
+        void cacheServerPaymentsForOffline(storeId, [...dbPayments, ...extraReceiptPayments]);
 
         const mergedInvoices = (await mergePendingOfflineInvoicesForLedger(
           storeId,
@@ -151,7 +221,7 @@ function CustomerLedgerContent() {
           parties: dbParties,
           rawParties: mergedRawParties,
           invoices: mergedInvoices,
-          payments: dbPayments,
+          payments: mergedPayments,
         };
       } catch (err) {
         if (isNetworkOfflineError(err) || (typeof navigator !== 'undefined' && !navigator.onLine)) {
@@ -169,98 +239,193 @@ function CustomerLedgerContent() {
     staleTime: 30_000,
   });
 
-  const parties = useMemo(() => ledgerDataset?.parties || [], [ledgerDataset?.parties]);
-  const filteredParties = useMemo(() => {
-    const q = partySearch.trim().toLowerCase();
-    const list = !q
-      ? parties
-      : parties.filter(
-          (p) =>
-            p.name.toLowerCase().includes(q) ||
-            (p.area_name || '').toLowerCase().includes(q) ||
-            (p.phone || '').toLowerCase().includes(q) ||
-            (p.whatsapp_no || '').toLowerCase().includes(q)
-        );
-    return list;
-  }, [parties, partySearch]);
-
-  useEffect(() => {
-    if (!selectedPartyId && filteredParties.length > 0) {
-      const nonCounter = filteredParties.find((p) => !p.name.toLowerCase().includes('counter cash'));
-      setSelectedPartyId((nonCounter || filteredParties[0]).id);
-    }
-  }, [filteredParties, selectedPartyId]);
-
-  const selectedParty = useMemo(
-    () => parties.find((p) => p.id === selectedPartyId) || null,
-    [parties, selectedPartyId]
+  const parties = useMemo(
+    () => (ledgerDataset?.parties || []).filter((p) => !p.name.toLowerCase().includes('counter cash')),
+    [ledgerDataset?.parties]
   );
 
+  const partyMultiOptions: MultiSelectOption[] = useMemo(
+    () =>
+      parties.map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: [
+          p.area_name,
+          typeof p.current_balance_paise === 'number' && p.current_balance_paise !== 0
+            ? `${formatINR(Math.abs(p.current_balance_paise))} ${p.current_balance_paise < 0 ? 'Cr' : 'Dr'}`
+            : undefined,
+        ]
+          .filter(Boolean)
+          .join(' • '),
+      })),
+    [parties]
+  );
+
+  const selectedParties = useMemo(() => {
+    if (selectedPartyIds.length === 0) return parties;
+    const set = new Set(selectedPartyIds);
+    return parties.filter((p) => set.has(p.id));
+  }, [parties, selectedPartyIds]);
+
+  const selectedParty = useMemo(
+    () => (selectedParties.length === 1 ? selectedParties[0] : null),
+    [selectedParties]
+  );
+
+  const allInvoices = ledgerDataset?.invoices || [];
+
   const scopedInvoices = useMemo(() => {
-    const all = ledgerDataset?.invoices || [];
-    if (voucherScope === 'ALL') return all;
-    return all.filter((i) => i.invoice_type === voucherScope);
-  }, [ledgerDataset?.invoices, voucherScope]);
+    if (voucherScope === 'ALL') return allInvoices;
+    return allInvoices.filter((i) => {
+      const normalizedType = isMemoVoucherType(i.invoice_type) ? 'KACCHA_ESTIMATE' : 'PAKKA_GST';
+      return normalizedType === voucherScope;
+    });
+  }, [allInvoices, voucherScope]);
 
   const statement = useMemo(() => {
     return computeCustomerLedgerStatement({
       party: selectedParty,
       invoices: scopedInvoices,
+      allInvoices,
       payments: ledgerDataset?.payments || [],
       fromDate: fromDate || undefined,
       toDate: toDate || undefined,
+      includeConvertedMemos: true,
     });
-  }, [selectedParty, scopedInvoices, ledgerDataset?.payments, fromDate, toDate]);
+  }, [selectedParty, scopedInvoices, allInvoices, ledgerDataset?.payments, fromDate, toDate]);
 
-  const handlePrintStatement = async () => {
-    if (!selectedParty) return;
+  const multiPartySummary = useMemo(() => {
+    const rows = selectedParties.map((p) => {
+      const st = computeCustomerLedgerStatement({
+        party: p,
+        invoices: scopedInvoices,
+        allInvoices,
+        payments: ledgerDataset?.payments || [],
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+        includeConvertedMemos: true,
+      });
+      return {
+        party: p,
+        openingBalancePaise: st.openingBalancePaise,
+        totalDebitsPaise: st.totalDebitsPaise,
+        totalCreditsPaise: st.totalCreditsPaise,
+        closingBalancePaise: st.closingBalancePaise,
+        txCount: st.rows.length,
+      };
+    });
+    return {
+      rows,
+      openingBalancePaise: rows.reduce((s, r) => s + r.openingBalancePaise, 0),
+      totalDebitsPaise: rows.reduce((s, r) => s + r.totalDebitsPaise, 0),
+      totalCreditsPaise: rows.reduce((s, r) => s + r.totalCreditsPaise, 0),
+      closingBalancePaise: rows.reduce((s, r) => s + r.closingBalancePaise, 0),
+    };
+  }, [selectedParties, scopedInvoices, ledgerDataset?.payments, fromDate, toDate]);
+
+  const activeTotals = selectedParty ? statement : multiPartySummary;
+
+  const buildMultiExportConfig = (): LedgerReportExportConfig => {
+    const filterDesc =
+      selectedPartyIds.length === 0
+        ? `All Customers (${multiPartySummary.rows.length})`
+        : selectedParties.map((p) => p.name).join(', ');
+    return {
+      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+      title: 'Customer-Based Ledger Summary',
+      subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+      filterSummary: `Customers: ${filterDesc}`,
+      filename: `Customer_Ledger_Summary_${getTodayISO()}`,
+      columns: [
+        { label: 'Customer Name', widthPct: 30, align: 'LEFT' },
+        { label: 'Area', widthPct: 16, align: 'LEFT' },
+        { label: 'Opening', widthPct: 13, align: 'RIGHT' },
+        { label: 'Debits Rs.', widthPct: 13, align: 'RIGHT' },
+        { label: 'Credits Rs.', widthPct: 13, align: 'RIGHT' },
+        { label: 'Closing Balance', widthPct: 15, align: 'RIGHT' },
+      ],
+      rows: multiPartySummary.rows.map((r) => [
+        r.party.name,
+        r.party.area_name || '-',
+        `${formatINR(Math.abs(r.openingBalancePaise))} ${r.openingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+        formatINR(r.totalDebitsPaise),
+        formatINR(r.totalCreditsPaise),
+        `${formatINR(Math.abs(r.closingBalancePaise))} ${r.closingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+      ]),
+      totalsRow: [
+        `TOTAL (${multiPartySummary.rows.length} Customers)`,
+        '',
+        `${formatINR(Math.abs(multiPartySummary.openingBalancePaise))} ${multiPartySummary.openingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+        formatINR(multiPartySummary.totalDebitsPaise),
+        formatINR(multiPartySummary.totalCreditsPaise),
+        `${formatINR(Math.abs(multiPartySummary.closingBalancePaise))} ${multiPartySummary.closingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+      ],
+    };
+  };
+
+  const buildSingleLedgerPdfInput = () => {
     const storeAddress =
       activeStore?.full_address ||
       [INITIAL_MOCK_STORE.address_line1, INITIAL_MOCK_STORE.city, INITIAL_MOCK_STORE.state, INITIAL_MOCK_STORE.pincode]
         .filter(Boolean)
         .join(', ');
-    const res = await printCustomerLedgerStatement(
-      {
-        store: {
-          name: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
-          legalName: activeStore?.legal_name || undefined,
-          address: storeAddress,
-          phone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
-          gstin: activeStore?.gstin || INITIAL_MOCK_STORE.gstin,
-          stateName: activeStore?.state || INITIAL_MOCK_STORE.state,
-          stateCode: activeStore?.state_code || undefined,
-        },
-        partyName: selectedParty.name,
-        partyAcCode: selectedParty.ac_code || selectedParty.code || undefined,
-        partyPhone: selectedParty.whatsapp_no || selectedParty.phone || undefined,
-        scopeLabel:
-          voucherScope === 'PAKKA_GST'
-            ? 'Customer Ledger — Tax Invoices'
-            : voucherScope === 'KACCHA_ESTIMATE'
+    return {
+      store: {
+        name: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+        legalName: activeStore?.legal_name || undefined,
+        address: storeAddress,
+        phone: activeStore?.phone || INITIAL_MOCK_STORE.phone,
+        gstin: activeStore?.gstin || INITIAL_MOCK_STORE.gstin,
+        stateName: activeStore?.state || INITIAL_MOCK_STORE.state,
+        stateCode: activeStore?.state_code || undefined,
+      },
+      partyName: selectedParty?.name || 'Customer',
+      partyAcCode: selectedParty?.ac_code || selectedParty?.code || undefined,
+      partyPhone: selectedParty?.whatsapp_no || selectedParty?.phone || undefined,
+      scopeLabel:
+        voucherScope === 'PAKKA_GST'
+          ? 'Customer Ledger — Tax Invoices'
+          : voucherScope === 'KACCHA_ESTIMATE'
             ? 'Customer Ledger — Estimate Memos'
             : 'Customer Ledger Statement',
-        fromDate: fromDate || 'Opening',
-        toDate: toDate || getTodayISO(),
-        openingBalancePaise: statement.openingBalancePaise,
-        closingBalancePaise: statement.closingBalancePaise,
-        totalDebitsPaise: statement.totalDebitsPaise,
-        totalCreditsPaise: statement.totalCreditsPaise,
-        entries: statement.rows.map((r) => ({
-          transaction_date: r.date,
-          document_number: r.docNumber,
-          document_type: r.voucherType,
-          description: r.particulars,
-          debit_paise: r.debitPaise,
-          credit_paise: r.creditPaise,
-          running_balance_paise: r.runningBalancePaise,
-        })),
-        pendingBills: [],
-      },
-      { format: 'A4' }
-    );
-    if (!res.ok) {
-      showBanner(res.error || 'Could not print customer statement.', 'error');
+      fromDate: fromDate || 'Opening',
+      toDate: toDate || getTodayISO(),
+      openingBalancePaise: statement.openingBalancePaise,
+      closingBalancePaise: statement.closingBalancePaise,
+      totalDebitsPaise: statement.totalDebitsPaise,
+      totalCreditsPaise: statement.totalCreditsPaise,
+      entries: statement.rows.map((r) => ({
+        transaction_date: formatLedgerDateDDMMYY(r.date),
+        document_number: r.docNumber,
+        document_type: r.voucherType,
+        description: r.particulars,
+        debit_paise: r.debitPaise,
+        credit_paise: r.creditPaise,
+        running_balance_paise: r.runningBalancePaise,
+      })),
+      pendingBills: [],
+    };
+  };
+
+  const handlePrintStatement = async () => {
+    if (selectedParty) {
+      const res = await printCustomerLedgerStatement(buildSingleLedgerPdfInput(), { format: 'A4' });
+      if (!res.ok) showBanner(res.error || 'Could not print customer statement.', 'error');
+      return;
     }
+    const res = await printLedgerOrReportTable(buildMultiExportConfig());
+    if (!res.ok) showBanner(res.error || 'Could not print customer ledger.', 'error');
+  };
+
+  const handleExportPdf = () => {
+    if (selectedParty) {
+      const blob = generateLedgerPdfBlob(buildSingleLedgerPdfInput(), 'A4');
+      downloadPdfBlob(blob, `Ledger_${selectedParty.name.replace(/[^A-Za-z0-9_-]/g, '_')}_${getTodayISO()}`);
+      showBanner(`Downloaded PDF ledger statement for ${selectedParty.name}.`);
+      return;
+    }
+    exportLedgerOrReportPdf(buildMultiExportConfig());
+    showBanner(`Downloaded Customer Ledger PDF (${multiPartySummary.rows.length} customers).`);
   };
 
   const handleWhatsAppStatement = async () => {
@@ -280,7 +445,7 @@ function CustomerLedgerContent() {
         activeStore,
         [],
         statement.rows.map((r) => ({
-          transaction_date: r.date,
+          transaction_date: formatLedgerDateDDMMYY(r.date),
           document_number: r.docNumber,
           document_type: r.voucherType,
           description: r.particulars,
@@ -345,7 +510,7 @@ function CustomerLedgerContent() {
               Customer Ledger
             </h1>
             <p className="text-[12px] text-[#64748B]">
-              Opening Balance, Debits, Credits &amp; Running Balance (converted Estimate Memos excluded)
+              Opening Balance, Estimate Memos (incl. converted), Tax Invoices, Receipts &amp; Running Balance
             </p>
           </div>
         </div>
@@ -361,12 +526,21 @@ function CustomerLedgerContent() {
           </button>
           <button
             type="button"
-            disabled={!selectedParty}
+            disabled={selectedParties.length === 0}
             onClick={() => void handlePrintStatement()}
             className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>Print Statement</span>
+            <span>Print</span>
+          </button>
+          <button
+            type="button"
+            disabled={selectedParties.length === 0}
+            onClick={handleExportPdf}
+            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export PDF</span>
           </button>
           <button
             type="button"
@@ -400,42 +574,18 @@ function CustomerLedgerContent() {
 
       {/* Filter Toolbar */}
       <div className="bg-white border border-[#E2E8F0] rounded-[8px] p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-3 space-y-1">
+        <div className="md:col-span-6 space-y-1">
           <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Filter Customers
+            Select Customers ({parties.length} Total)
           </label>
-          <div className="relative">
-            <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-3" />
-            <input
-              type="text"
-              value={partySearch}
-              onChange={(e) => setPartySearch(e.target.value)}
-              placeholder="Search name, area or mobile..."
-              className="w-full h-[42px] pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-sm text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-        </div>
-
-        <div className="md:col-span-4 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Select Customer ({filteredParties.length})
-          </label>
-          <select
-            value={selectedPartyId}
-            onChange={(e) => setSelectedPartyId(e.target.value)}
-            className="w-full h-[42px] px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
-          >
-            <option value="">Select customer...</option>
-            {filteredParties.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-                {p.area_name ? ` — ${p.area_name}` : ''}
-                {typeof p.current_balance_paise === 'number' && p.current_balance_paise !== 0
-                  ? ` (${formatINR(Math.abs(p.current_balance_paise))} ${p.current_balance_paise < 0 ? 'Cr' : 'Dr'})`
-                  : ''}
-              </option>
-            ))}
-          </select>
+          <MultiSelectFilter
+            label="Customers"
+            allLabel="All Customers"
+            options={partyMultiOptions}
+            selectedValues={selectedPartyIds}
+            onChange={setSelectedPartyIds}
+            placeholder="Search customer name or area..."
+          />
         </div>
 
         <div className="md:col-span-2 space-y-1">
@@ -445,7 +595,7 @@ function CustomerLedgerContent() {
           <select
             value={voucherScope}
             onChange={(e) => setVoucherScope(e.target.value as any)}
-            className="w-full h-[42px] px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring cursor-pointer"
+            className="w-full h-[38px] px-3 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-medium text-[#0F172A] mas-focus-ring cursor-pointer"
           >
             <option value="ALL">All Bills (Tax + Memo)</option>
             <option value="PAKKA_GST">Tax Invoices Only</option>
@@ -453,7 +603,7 @@ function CustomerLedgerContent() {
           </select>
         </div>
 
-        <div className="md:col-span-3 grid grid-cols-2 gap-2">
+        <div className="md:col-span-4 grid grid-cols-2 gap-2">
           <div className="space-y-1">
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
               From Date
@@ -462,7 +612,7 @@ function CustomerLedgerContent() {
               type="date"
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
-              className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
+              className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
             />
           </div>
           <div className="space-y-1">
@@ -473,7 +623,7 @@ function CustomerLedgerContent() {
               type="date"
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
-              className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
+              className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
             />
           </div>
         </div>
@@ -554,9 +704,9 @@ function CustomerLedgerContent() {
             Opening Balance
           </div>
           <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(Math.abs(statement.openingBalancePaise))}{' '}
+            {formatINR(Math.abs(activeTotals.openingBalancePaise))}{' '}
             <span className="text-xs font-semibold text-[#64748B]">
-              {statement.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
+              {activeTotals.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
             </span>
           </div>
         </div>
@@ -566,7 +716,7 @@ function CustomerLedgerContent() {
             Total Debits (Billed)
           </div>
           <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(statement.totalDebitsPaise)}
+            {formatINR(activeTotals.totalDebitsPaise)}
           </div>
         </div>
 
@@ -575,7 +725,7 @@ function CustomerLedgerContent() {
             Total Credits (Paid)
           </div>
           <div className="text-[18px] font-bold font-mono tabular-nums text-[#047857] mt-1">
-            {formatINR(statement.totalCreditsPaise)}
+            {formatINR(activeTotals.totalCreditsPaise)}
           </div>
         </div>
 
@@ -585,30 +735,85 @@ function CustomerLedgerContent() {
           </div>
           <div
             className={`text-[18px] font-bold font-mono tabular-nums mt-1 ${
-              statement.closingBalancePaise > 0
+              activeTotals.closingBalancePaise > 0
                 ? 'text-[#B45309]'
-                : statement.closingBalancePaise < 0
+                : activeTotals.closingBalancePaise < 0
                 ? 'text-[#047857]'
                 : 'text-[#0F172A]'
             }`}
           >
-            {formatINR(Math.abs(statement.closingBalancePaise))}{' '}
+            {formatINR(Math.abs(activeTotals.closingBalancePaise))}{' '}
             <span className="text-xs font-semibold">
-              {statement.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
+              {activeTotals.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
             </span>
           </div>
         </div>
       </div>
 
-      {/* Statement Ledger Table */}
+      {/* Statement Ledger Table (1 customer = itemized statement; 0/All or >=2 = multi-customer ledger summary) */}
       <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
         {isLoading ? (
           <div className="p-4">
             <SkeletonLoader rows={6} variant="table" />
           </div>
         ) : !selectedParty ? (
-          <div className="p-10 text-center text-sm text-[#64748B]">
-            Select a customer above to view their itemized debit/credit statement.
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                  <th className="py-2.5 px-3 w-12 text-center">#</th>
+                  <th className="py-2.5 px-3">Customer / Party Name</th>
+                  <th className="py-2.5 px-3 w-40">Area</th>
+                  <th className="py-2.5 px-3 text-right w-32">Opening</th>
+                  <th className="py-2.5 px-3 text-right w-32">Debits (₹)</th>
+                  <th className="py-2.5 px-3 text-right w-32">Credits (₹)</th>
+                  <th className="py-2.5 px-3 text-right w-36">Closing Balance</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] text-sm">
+                {multiPartySummary.rows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-8 text-center text-sm text-[#64748B]">
+                      No customers matched your selection.
+                    </td>
+                  </tr>
+                ) : (
+                  multiPartySummary.rows.map((r, idx) => (
+                    <tr
+                      key={r.party.id}
+                      onClick={() => setSelectedPartyIds([r.party.id])}
+                      className="hover:bg-[#F8FAFC] cursor-pointer transition-colors"
+                    >
+                      <td className="py-2 px-3 text-center font-mono text-xs text-[#64748B]">{idx + 1}</td>
+                      <td className="py-2 px-3 font-semibold text-[#2563EB] hover:underline">
+                        {r.party.name}
+                      </td>
+                      <td className="py-2 px-3 text-xs text-[#475569]">{r.party.area_name || '—'}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-xs text-[#475569]">
+                        {formatINR(Math.abs(r.openingBalancePaise))} {r.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
+                        {formatINR(r.totalDebitsPaise)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
+                        {formatINR(r.totalCreditsPaise)}
+                      </td>
+                      <td
+                        className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${
+                          r.closingBalancePaise > 0
+                            ? 'text-[#B45309]'
+                            : r.closingBalancePaise < 0
+                            ? 'text-[#047857]'
+                            : 'text-[#64748B]'
+                        }`}
+                      >
+                        {formatINR(Math.abs(r.closingBalancePaise))} {r.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -646,8 +851,13 @@ function CustomerLedgerContent() {
                   </tr>
                 ) : (
                   statement.rows.map((row) => (
-                    <tr key={row.id} className="hover:bg-[#F8FAFC] transition-colors">
-                      <td className="py-2 px-3 font-mono text-xs text-[#475569]">{row.date}</td>
+                    <tr
+                      key={row.id}
+                      className={`hover:bg-[#F8FAFC] transition-colors ${row.isConvertedMemo ? 'bg-[#F8FAFC]/60' : ''}`}
+                    >
+                      <td className="py-2 px-3 font-mono text-xs text-[#475569]">
+                        {formatLedgerDateDDMMYY(row.date)}
+                      </td>
                       <td className="py-2 px-3 font-mono font-semibold text-xs text-[#0F172A]">
                         {row.invoiceId ? (
                           <button
@@ -663,9 +873,40 @@ function CustomerLedgerContent() {
                           row.docNumber
                         )}
                       </td>
-                      <td className="py-2 px-3 text-[#0F172A]">{row.particulars}</td>
+                      <td className="py-2 px-3 text-[#0F172A]">
+                        {row.isConvertedMemo ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-[#334155]">
+                              Estimate Memo #{row.docNumber}
+                            </span>
+                            {typeof row.memoOriginalAmountPaise === 'number' && row.memoOriginalAmountPaise > 0 && (
+                              <span className="text-xs font-mono text-[#64748B]">
+                                (Orig: {formatINR(row.memoOriginalAmountPaise)})
+                              </span>
+                            )}
+                            {row.paymentStatus && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] border border-[#E2E8F0] text-[10px] font-semibold text-[#475569]">
+                                {row.paymentStatus}
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#DBEAFE] text-[11px] font-semibold text-[#1D4ED8]">
+                              Converted &rarr; {row.convertedInvoiceNumber || 'Tax Invoice'}
+                            </span>
+                          </div>
+                        ) : (
+                          row.particulars
+                        )}
+                      </td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
-                        {row.debitPaise > 0 ? formatINR(row.debitPaise) : '—'}
+                        {row.isConvertedMemo ? (
+                          <span className="text-xs text-[#64748B]" title="Converted to Tax Invoice — ₹0 impact to avoid double-counting">
+                            ₹0.00
+                          </span>
+                        ) : row.debitPaise > 0 ? (
+                          formatINR(row.debitPaise)
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
                         {row.creditPaise > 0 ? formatINR(row.creditPaise) : '—'}

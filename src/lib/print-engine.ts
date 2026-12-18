@@ -10,7 +10,7 @@
  * - Defers cleanup until `afterprint` (+ 1s) or a 120s (2-minute) fallback timeout.
  */
 
-export type PrintPageSize = 'A4' | 'A5' | '80mm' | '58mm';
+export type PrintPageSize = 'MEMO_100x148' | 'A4' | 'A5' | '80mm' | '58mm';
 
 const PRINT_IFRAME_ID = 'mas-print-iframe';
 const IMAGE_SETTLE_TIMEOUT_MS = 2500;
@@ -26,6 +26,11 @@ interface PageDimensionSpec {
 }
 
 const PAGE_DIMENSION_SPECS: Record<PrintPageSize, PageDimensionSpec> = {
+  MEMO_100x148: {
+    width: '100.6mm',
+    height: '148mm',
+    pageCss: 'size: 100.6mm 148mm; margin: 0 !important;',
+  },
   A4: {
     width: '210mm',
     height: '297mm',
@@ -61,6 +66,9 @@ export function escapeHtml(value: unknown): string {
 
 /** Normalizes any workstation or legacy format enum to a concrete PrintPageSize. */
 export function normalizePrintPageSize(format?: string | null): PrintPageSize {
+  if (format === 'MEMO_100x148' || format === '100x148' || format === '100.6mm') {
+    return 'MEMO_100x148';
+  }
   if (format === 'A5') return 'A5';
   if (format === 'THERMAL_58MM' || format === '58mm' || format === '58') return '58mm';
   if (format === 'THERMAL_80MM' || format === '80mm' || format === '80') return '80mm';
@@ -81,6 +89,7 @@ export function sanitizeDocumentTitle(title?: string | null): string {
 /** Builds forced light-mode reset CSS appended/prepended into standalone print documents. */
 export function buildStandaloneResetCss(pageSize: PrintPageSize): string {
   const spec = PAGE_DIMENSION_SPECS[pageSize] || PAGE_DIMENSION_SPECS.A4;
+  const isCustomMemo = pageSize === 'MEMO_100x148';
   return [
     ':root { color-scheme: light only; }',
     '* { box-sizing: border-box; }',
@@ -90,7 +99,9 @@ export function buildStandaloneResetCss(pageSize: PrintPageSize): string {
     '  opacity: 1 !important;',
     '  visibility: visible !important;',
     '  margin: 0;',
-    '  padding: 0;',
+    ...(isCustomMemo
+      ? ['  padding: 4mm;', '  width: 100.6mm;', '  height: auto;', '  overflow-x: hidden;']
+      : ['  padding: 0;']),
     '  -webkit-print-color-adjust: exact !important;',
     '  print-color-adjust: exact !important;',
     '}',

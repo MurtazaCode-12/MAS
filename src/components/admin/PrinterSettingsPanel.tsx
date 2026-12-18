@@ -26,6 +26,7 @@ import { formatUserError } from '@/lib/format-user-error';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 
 const PAPER_FORMAT_OPTIONS: Array<{ value: PrintPaperFormat; label: string }> = [
+  { value: 'MEMO_100x148', label: '10.06 × 14.8 cm Custom Memo (Default)' },
   { value: 'A4', label: 'A4 Laser / PDF (210 × 297 mm)' },
   { value: 'A5', label: 'A5 Half-Page PDF (148 × 210 mm)' },
   { value: 'THERMAL_80MM', label: '80mm Thermal POS (48 cols)' },

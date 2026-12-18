@@ -50,12 +50,14 @@ import { FeatureKey, ModularPermissionKey } from '@/lib/rbac';
 
 const ROUTE_TITLES: Record<string, string> = {
   '/': 'Billing',
+  '/cash-entry': 'Cash Entry',
   '/invoices': 'All Bills & Memos',
   '/customers': 'Parties',
   '/products': 'Items & Stock Matrix',
   '/daybook': 'Day Book',
   '/banking': 'Tally & Bank',
   '/reports': 'Reports',
+  '/reports/product-wise': 'Product-Wise Report',
   '/ledgers/customer': 'Customer Ledger',
   '/ledgers/area': 'Area Ledger',
   '/ledgers/salesperson': 'Salesperson Ledger',
@@ -295,9 +297,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       id: 'billing',
       label: 'Billing',
       icon: ReceiptText,
-      matchPaths: ['/', '/invoices', '/daybook', '/credit-notes', '/orders', '/packing-slips'],
+      matchPaths: ['/', '/cash-entry', '/invoices', '/daybook', '/credit-notes', '/orders', '/packing-slips'],
       items: [
         { label: 'New Bill (Tax / Memo)', href: '/', featureKey: 'invoicing' },
+        { label: 'Cash Entry (FIFO Receipts)', href: '/cash-entry', permissionKey: 'vouchers.create' },
         { label: 'All Bills & Memos', href: '/invoices', featureKey: 'invoicing' },
         ...(isReadOnlyLicense
           ? []
@@ -324,10 +327,11 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       id: 'items',
       label: 'Items',
       icon: Package,
-      matchPaths: ['/products', '/inventory-alerts', '/warehouses', '/transfers', '/bom'],
+      matchPaths: ['/products', '/reports/product-wise', '/inventory-alerts', '/warehouses', '/transfers', '/bom'],
       items: [
         { label: 'Create Item', href: '/products?action=new', featureKey: 'inventory', permissionKey: 'masters.manage' },
         { label: 'All Items / Stock Matrix', href: '/products', featureKey: 'inventory', permissionKey: 'masters.manage' },
+        { label: 'Product-Wise Sales Report', href: '/reports/product-wise', featureKey: 'inventory', permissionKey: 'reports.view' },
         { label: 'Stock Alerts', href: '/inventory-alerts', requiresStock: true, featureKey: 'inventory', permissionKey: 'masters.manage' },
         { label: 'Godowns', href: '/warehouses', moduleKey: 'inventory_godowns', featureKey: 'multi_godown', permissionKey: 'masters.manage' },
         { label: 'Godown Transfers', href: '/transfers', moduleKey: 'inventory_godowns', featureKey: 'multi_godown', permissionKey: 'masters.manage' },
@@ -338,12 +342,13 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       id: 'ledgers',
       label: 'Ledgers',
       icon: BookOpen,
-      matchPaths: ['/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/aging', '/reports', '/trial-balance'],
+      matchPaths: ['/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/aging', '/reports', '/reports/product-wise', '/trial-balance'],
       items: [
         { label: 'Customer-Based Ledger', href: '/ledgers/customer', permissionKey: 'reports.view' },
         { label: 'Area-Based Ledger', href: '/ledgers/area', permissionKey: 'reports.view' },
         { label: 'Salesperson-Based Ledger', href: '/ledgers/salesperson', permissionKey: 'reports.view' },
         { label: 'Bill-Wise Aging & Recovery', href: '/aging', permissionKey: 'reports.view' },
+        { label: 'Product-Wise Sales Report', href: '/reports/product-wise', permissionKey: 'reports.view' },
         { label: 'P&L & Sales Reports', href: '/reports', permissionKey: 'reports.view' },
         { label: 'Trial Balance', href: '/trial-balance', permissionKey: 'reports.view' },
       ],

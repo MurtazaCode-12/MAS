@@ -19,6 +19,7 @@ import {
 } from './escpos-builder';
 import {
   buildA4InvoiceHtml,
+  buildEstimateMemoHtml,
   buildLedgerStatementHtml,
   buildTestPrintHtml,
 } from './invoice-templates';
@@ -89,8 +90,11 @@ export async function printVoucher(
   };
 
   try {
-    if (format === 'A4' || format === 'A5') {
-      const html = buildA4InvoiceHtml(voucher, storeMeta, format);
+    if (format === 'MEMO_100x148' || format === 'A4' || format === 'A5') {
+      const html =
+        format === 'MEMO_100x148' && !isTax
+          ? buildEstimateMemoHtml(voucher, storeMeta)
+          : buildA4InvoiceHtml(voucher, storeMeta, format === 'MEMO_100x148' ? 'A4' : format);
       const docTitle = buildVoucherDocumentTitle(voucher);
       const res = await printHtmlDocumentSafely(html, format, docTitle);
       return {
@@ -98,7 +102,7 @@ export async function printVoucher(
         format,
         channel: 'HTML_IFRAME',
         message: res.ok
-          ? `Sent ${isTax ? 'Tax Invoice' : 'Estimate Memo'} (${format}) to isolated print dialog.`
+          ? `Sent ${isTax ? 'Tax Invoice' : 'Estimate Memo'} (${format === 'MEMO_100x148' ? '10.06×14.8cm' : format}) to print dialog.`
           : `Print failed: ${res.error || 'Unknown error'}`,
         error: res.error,
         fallbackSuggested: !res.ok,
@@ -114,7 +118,7 @@ export async function printVoucher(
     return {
       ok: false,
       format,
-      channel: format === 'A4' || format === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
+      channel: format === 'MEMO_100x148' || format === 'A4' || format === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
       message: `Print failed: ${errMsg}`,
       error: errMsg,
       fallbackSuggested: true,
@@ -124,14 +128,21 @@ export async function printVoucher(
 
 export function downloadVoucherPdf(
   voucher: BillPrintData,
-  formatOverride?: 'A4' | 'A5',
+  formatOverride?: 'MEMO_100x148' | 'A4' | 'A5',
   storeMeta?: EscPosStoreInfo
 ): void {
   const cfg = loadWorkstationPrinterConfig();
   const isTax = voucher.invoiceType === 'PAKKA_GST';
   const configured = isTax ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
-  const pdfFormat: 'A4' | 'A5' =
-    formatOverride || (configured === 'A5' ? 'A5' : isTax ? 'A4' : 'A5');
+  const pdfFormat: 'MEMO_100x148' | 'A4' | 'A5' =
+    formatOverride ||
+    (!isTax
+      ? configured === 'A5'
+        ? 'A5'
+        : 'MEMO_100x148'
+      : configured === 'A5'
+        ? 'A5'
+        : 'A4');
   const blob = generateVoucherPdfBlob(voucher, pdfFormat, storeMeta);
   const safeNum = (voucher.invoiceNumber || 'Document').replace(/[^A-Za-z0-9_-]+/g, '_');
   const filename = isTax
@@ -205,7 +216,7 @@ export async function printWorkstationTestSlip(
   };
 
   try {
-    if (fmt === 'A4' || fmt === 'A5') {
+    if (fmt === 'MEMO_100x148' || fmt === 'A4' || fmt === 'A5') {
       const html = buildTestPrintHtml(storeMeta, fmt);
       const r = await printHtmlDocumentSafely(html, fmt, `TestSlip-${fmt}`);
       return {
@@ -226,7 +237,7 @@ export async function printWorkstationTestSlip(
     return {
       ok: false,
       format: fmt,
-      channel: fmt === 'A4' || fmt === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
+      channel: fmt === 'MEMO_100x148' || fmt === 'A4' || fmt === 'A5' ? 'HTML_IFRAME' : 'THERMAL_IFRAME',
       message: `Test print failed: ${errMsg}`,
       error: errMsg,
       fallbackSuggested: true,

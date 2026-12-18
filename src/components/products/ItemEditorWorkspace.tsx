@@ -33,8 +33,9 @@ import {
 } from '@/lib/mrp-pricing';
 import { itemSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
-import { useMasterData } from '@/context/MasterDataContext';
+import { cacheProducts } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
+import { useMasterData } from '@/context/MasterDataContext';
 
 export const ITEM_UOM_OPTIONS = ['PCS', 'SET', 'BOX', 'ROLL', 'KG', 'MTR', 'PKT', 'DOZ', 'NOS', 'LTR'] as const;
 export const ITEM_GST_SLABS = [0, 5, 12, 18, 28] as const;
@@ -61,6 +62,9 @@ interface EditableVariantRow {
   purchase_rate_str: string;
   stock_str: string;
   is_hidden: boolean;
+  dirty?: boolean;
+  saveStatus?: 'idle' | 'saving' | 'saved' | 'error';
+  saveError?: string;
 }
 
 interface ItemEditorWorkspaceProps {
@@ -69,6 +73,7 @@ interface ItemEditorWorkspaceProps {
   existingProducts: CachedProduct[];
   trackStock: boolean;
   onSave: (savedProduct: CachedProduct) => Promise<void> | void;
+  onSilentRowSynced?: (savedProduct: CachedProduct) => Promise<void> | void;
   onNewItem?: () => void;
   onDelete?: (product: CachedProduct) => void;
   onClose: () => void;
@@ -104,11 +109,12 @@ export default function ItemEditorWorkspace({
   existingProducts,
   trackStock,
   onSave,
+  onSilentRowSynced,
   onNewItem,
   onDelete,
   onClose,
 }: ItemEditorWorkspaceProps) {
-  const { isReadOnlyLicense } = useTenantConfig();
+  const { activeStore, isReadOnlyLicense } = useTenantConfig();
   const { categories: liveCategories } = useMasterData();
   const workspaceRootRef = useRef<HTMLDivElement>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -335,6 +341,9 @@ export default function ItemEditorWorkspace({
         const nextRow: EditableVariantRow = {
           ...existing,
           [field]: strVal,
+          dirty: true,
+          saveStatus: 'idle',
+          saveError: undefined,
           ...(field === 'mrp_discount_str' ? { discount_overridden: true } : {}),
         };
         const recalculated = calculateMrpSalePriceRupeesString(
@@ -349,10 +358,258 @@ export default function ItemEditorWorkspace({
         return next;
       }
 
-      next[rowIdx] = { ...existing, [field]: value };
+      next[rowIdx] = {
+        ...existing,
+        [field]: value,
+        dirty: true,
+        saveStatus: 'idle',
+        saveError: undefined,
+      };
       return next;
     });
   };
+
+  const persistedProductIdRef = useRef<string>(
+    mode === 'EDIT' && initialProduct && isValidUUID(initialProduct.id)
+      ? initialProduct.id
+      : generateUUID()
+  );
+  const autoSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const rowsRef = useRef<EditableVariantRow[]>(rows);
+  rowsRef.current = rows;
+
+  const isRowCompletedForAutoSave = useCallback(
+    (r: EditableVariantRow): boolean => {
+      if (!itemName.trim()) return false;
+      const hasIdentity = Boolean(r.variant_type.trim() || r.size.trim());
+      if (!hasIdentity) return false;
+      const hasPrice =
+        (parseFloat(r.taxable_rate_str || '0') || 0) > 0 ||
+        (parseFloat(r.memo_rate_str || '0') || 0) > 0 ||
+        (parseFloat(r.mrp_str || '0') || 0) > 0;
+      if (!hasPrice) return false;
+      const hsn = r.hsn_code.trim();
+      if (hsn && !/^\d{4,8}$/.test(hsn)) return false;
+      const discVal = sanitizeNumber(r.mrp_discount_str || '0', 0);
+      if (discVal < 0 || discVal > 100) return false;
+      return true;
+    },
+    [itemName]
+  );
+
+  const buildCanonicalProductSnapshot = useCallback(
+    (sourceRows: EditableVariantRow[]): { error?: string; product?: CachedProduct } => {
+      const productId =
+        mode === 'EDIT' && initialProduct && isValidUUID(initialProduct.id)
+          ? initialProduct.id
+          : persistedProductIdRef.current;
+
+      const preparedVariants: CachedProductVariant[] = sourceRows.map((r, idx) => {
+        const mrpPaise = Math.max(0, sanitizePaise(toPaise(r.mrp_str || '0')));
+        const mrpDiscountPercent = clampMrpDiscountPercent(r.mrp_discount_str);
+        const taxablePaise = Math.max(0, sanitizePaise(toPaise(r.taxable_rate_str || '0')));
+        const memoSource = r.memo_rate_str !== '' ? r.memo_rate_str : r.taxable_rate_str;
+        const memoPaise = Math.max(0, sanitizePaise(toPaise(memoSource || '0')));
+        const purchasePaise = Math.max(0, sanitizePaise(toPaise(r.purchase_rate_str || '0')));
+        const stockQty = trackStock ? Math.max(0, sanitizeNumber(r.stock_str, 0)) : 0;
+        const vCode = generateVariantCode(itemCode, idx);
+
+        return {
+          id: isValidUUID(r.id) ? r.id : generateUUID(),
+          product_id: productId,
+          variant_code: vCode,
+          variant_type: r.variant_type.trim() || 'Standard',
+          size: r.size.trim() || 'Standard',
+          uom: r.uom || 'PCS',
+          sku: vCode,
+          hsn_code: r.hsn_code.trim(),
+          gst_rate: Math.max(0, sanitizeNumber(r.gst_rate, 18)),
+          mrp_paise: mrpPaise,
+          mrp_discount_percent: mrpDiscountPercent,
+          purchase_rate_paise: purchasePaise,
+          taxable_rate_paise: taxablePaise,
+          memo_rate_paise: memoPaise,
+          current_stock_base_qty: stockQty,
+          is_hidden: Boolean(r.is_hidden),
+        };
+      });
+
+      const primary = preparedVariants.find((v) => !v.is_hidden) || preparedVariants[0];
+      if (!primary) return { error: 'At least one variant row is required.' };
+
+      const parsedItem = itemSchema.safeParse({
+        name: itemName,
+        mrp_paise: primary.mrp_paise ?? 0,
+        mrp_discount_percent: primary.mrp_discount_percent ?? 0,
+        taxable_rate_paise: primary.taxable_rate_paise,
+        memo_rate_paise: primary.memo_rate_paise,
+        gst_rate: primary.gst_rate,
+        variants: preparedVariants,
+      });
+      if (!parsedItem.success) {
+        return { error: formatZodError(parsedItem.error) };
+      }
+
+      const primaryUom = primary.uom || 'PCS';
+      const primaryUomId = getUomIdByCode(primaryUom);
+      const totalVariantStock = trackStock
+        ? preparedVariants.reduce((sum, v) => sum + (Number(v.current_stock_base_qty) || 0), 0)
+        : initialProduct?.current_stock_base_qty || 0;
+
+      const resolvedTierMrp =
+        primary.mrp_paise && primary.mrp_paise > 0
+          ? primary.mrp_paise
+          : computePercentagePaise(primary.taxable_rate_paise, 115);
+
+      const existingTiers = initialProduct?.tiers || [];
+      const updatedTiers =
+        existingTiers.length > 0
+          ? existingTiers.map((t) =>
+              t.is_default_sales_uom || t.tier_level === 1
+                ? {
+                    ...t,
+                    uom_id: primaryUomId,
+                    uom_code: primaryUom,
+                    uom_name: primaryUom,
+                    retail_price_paise: primary.taxable_rate_paise,
+                    taxable_rate_paise: primary.taxable_rate_paise,
+                    memo_rate_paise: primary.memo_rate_paise,
+                    wholesale_price_paise:
+                      primary.purchase_rate_paise && primary.purchase_rate_paise > 0
+                        ? primary.purchase_rate_paise
+                        : computePercentagePaise(primary.taxable_rate_paise, 90),
+                    mrp_paise: resolvedTierMrp,
+                  }
+                : t
+            )
+          : [
+              {
+                uom_id: primaryUomId,
+                uom_code: primaryUom,
+                uom_name: primaryUom,
+                tier_level: 1,
+                conversion_multiplier: 1,
+                wholesale_price_paise:
+                  primary.purchase_rate_paise && primary.purchase_rate_paise > 0
+                    ? primary.purchase_rate_paise
+                    : computePercentagePaise(primary.taxable_rate_paise, 90),
+                retail_price_paise: primary.taxable_rate_paise,
+                taxable_rate_paise: primary.taxable_rate_paise,
+                memo_rate_paise: primary.memo_rate_paise,
+                mrp_paise: resolvedTierMrp,
+                is_default_sales_uom: true,
+              },
+            ];
+
+      const matchedCat = liveCategories.find(
+        (c) => c.name.trim().toLowerCase() === categoryName.trim().toLowerCase()
+      );
+
+      const product: CachedProduct = {
+        ...(initialProduct || {}),
+        id: productId,
+        store_id: activeStore?.id || initialProduct?.store_id,
+        item_code: itemCode,
+        sku: itemCode,
+        name: itemName.trim(),
+        category_id: matchedCat?.id || initialProduct?.category_id,
+        category_name: categoryName.trim() || 'General Hardware',
+        item_class: itemClass,
+        marathi_enabled: marathiEnabled,
+        marathi_name: marathiEnabled ? marathiName.trim() : '',
+        hsn_code: primary.hsn_code || initialProduct?.hsn_code || '',
+        gst_rate: primary.gst_rate,
+        mrp_paise: primary.mrp_paise ?? 0,
+        mrp_discount_percent: primary.mrp_discount_percent ?? 0,
+        taxable_rate_paise: primary.taxable_rate_paise,
+        memo_rate_paise: primary.memo_rate_paise,
+        purchase_rate_paise: primary.purchase_rate_paise ?? 0,
+        base_uom_id: primaryUomId,
+        base_uom_code: primaryUom,
+        current_stock_base_qty: totalVariantStock,
+        tiers: updatedTiers,
+        variants: preparedVariants,
+        sizes: [],
+      } as CachedProduct;
+
+      return { product };
+    },
+    [
+      mode,
+      initialProduct,
+      itemCode,
+      itemName,
+      categoryName,
+      itemClass,
+      marathiEnabled,
+      marathiName,
+      trackStock,
+      liveCategories,
+      activeStore?.id,
+    ]
+  );
+
+  const triggerRowAutoSave = useCallback(
+    (rowIdx: number) => {
+      if (isReadOnlyLicense) return;
+      const snapshotRow = rowsRef.current[rowIdx];
+      if (!snapshotRow || !isRowCompletedForAutoSave(snapshotRow)) return;
+
+      const targetRowId = snapshotRow.id;
+      setRows((prev) =>
+        prev.map((r) => (r.id === targetRowId ? { ...r, saveStatus: 'saving', saveError: undefined } : r))
+      );
+
+      autoSaveChainRef.current = autoSaveChainRef.current.then(async () => {
+        try {
+          const currentRows = rowsRef.current.filter((r) => isRowCompletedForAutoSave(r) || !isRowBlankForSubmit(r));
+          if (currentRows.length === 0) return;
+          const { error, product } = buildCanonicalProductSnapshot(currentRows);
+          if (error || !product) {
+            setRows((prev) =>
+              prev.map((r) =>
+                r.id === targetRowId
+                  ? { ...r, saveStatus: 'error', saveError: error || 'Validation failed.' }
+                  : r
+              )
+            );
+            return;
+          }
+
+          await cacheProducts([product], { storeId: activeStore?.id });
+          await onSilentRowSynced?.(product);
+
+          setRows((prev) =>
+            prev.map((r) =>
+              r.id === targetRowId ? { ...r, dirty: false, saveStatus: 'saved', saveError: undefined } : r
+            )
+          );
+        } catch (err) {
+          const msg = formatUserError(err).message;
+          setRows((prev) =>
+            prev.map((r) => (r.id === targetRowId ? { ...r, saveStatus: 'error', saveError: msg } : r))
+          );
+        }
+      });
+    },
+    [isReadOnlyLicense, isRowCompletedForAutoSave, buildCanonicalProductSnapshot, activeStore?.id, onSilentRowSynced]
+  );
+
+  const handleRowContainerBlurCapture = useCallback(
+    (e: React.FocusEvent<HTMLElement>, rowIdx: number) => {
+      const container = e.currentTarget;
+      setTimeout(() => {
+        if (typeof document !== 'undefined' && container.contains(document.activeElement)) {
+          return;
+        }
+        const row = rowsRef.current[rowIdx];
+        if (!row || !row.dirty) return;
+        if (!isRowCompletedForAutoSave(row)) return;
+        triggerRowAutoSave(rowIdx);
+      }, 45);
+    },
+    [isRowCompletedForAutoSave, triggerRowAutoSave]
+  );
 
   const appendNewRow = useCallback(
     (sourceRow?: EditableVariantRow) => {
@@ -429,141 +686,25 @@ export default function ItemEditorWorkspace({
 
     setIsSaving(true);
     try {
-      const productId =
-        mode === 'EDIT' && initialProduct && isValidUUID(initialProduct.id)
-          ? initialProduct.id
-          : generateUUID();
-
-      const preparedVariants: CachedProductVariant[] = effectiveRows.map((r, idx) => {
-        const mrpPaise = Math.max(0, sanitizePaise(toPaise(r.mrp_str || '0')));
-        const mrpDiscountPercent = clampMrpDiscountPercent(r.mrp_discount_str);
-        const taxablePaise = Math.max(0, sanitizePaise(toPaise(r.taxable_rate_str || '0')));
-        const memoSource = r.memo_rate_str !== '' ? r.memo_rate_str : r.taxable_rate_str;
-        const memoPaise = Math.max(0, sanitizePaise(toPaise(memoSource || '0')));
-        const purchasePaise = Math.max(0, sanitizePaise(toPaise(r.purchase_rate_str || '0')));
-        const stockQty = trackStock ? Math.max(0, sanitizeNumber(r.stock_str, 0)) : 0;
-        const vCode = generateVariantCode(itemCode, idx);
-
-        return {
-          id: isValidUUID(r.id) ? r.id : generateUUID(),
-          product_id: productId,
-          variant_code: vCode,
-          variant_type: r.variant_type.trim() || 'Standard',
-          size: r.size.trim() || 'Standard',
-          uom: r.uom || 'PCS',
-          sku: vCode,
-          hsn_code: r.hsn_code.trim(),
-          gst_rate: Math.max(0, sanitizeNumber(r.gst_rate, 18)),
-          mrp_paise: mrpPaise,
-          mrp_discount_percent: mrpDiscountPercent,
-          purchase_rate_paise: purchasePaise,
-          taxable_rate_paise: taxablePaise,
-          memo_rate_paise: memoPaise,
-          current_stock_base_qty: stockQty,
-          is_hidden: Boolean(r.is_hidden),
-        };
-      });
-
-      const primary =
-        preparedVariants.find((v) => !v.is_hidden) || preparedVariants[0];
-      const parsedItem = itemSchema.safeParse({
-        name: itemName,
-        mrp_paise: primary.mrp_paise ?? 0,
-        mrp_discount_percent: primary.mrp_discount_percent ?? 0,
-        taxable_rate_paise: primary.taxable_rate_paise,
-        memo_rate_paise: primary.memo_rate_paise,
-        gst_rate: primary.gst_rate,
-        variants: preparedVariants,
-      });
-      if (!parsedItem.success) {
-        setErrorMsg(formatZodError(parsedItem.error));
+      const { error: snapErr, product: savedProduct } = buildCanonicalProductSnapshot(effectiveRows);
+      if (snapErr || !savedProduct) {
+        setErrorMsg(snapErr || 'Validation failed.');
         setIsSaving(false);
         return;
       }
 
-      const primaryUom = primary.uom || 'PCS';
-      const primaryUomId = getUomIdByCode(primaryUom);
-      const totalVariantStock = trackStock
-        ? preparedVariants.reduce((sum, v) => sum + (Number(v.current_stock_base_qty) || 0), 0)
-        : initialProduct?.current_stock_base_qty || 0;
-
-      const resolvedTierMrp =
-        primary.mrp_paise && primary.mrp_paise > 0
-          ? primary.mrp_paise
-          : computePercentagePaise(primary.taxable_rate_paise, 115);
-
-      const existingTiers = initialProduct?.tiers || [];
-      const updatedTiers =
-        existingTiers.length > 0
-          ? existingTiers.map((t) =>
-              t.is_default_sales_uom || t.tier_level === 1
-                ? {
-                    ...t,
-                    uom_id: primaryUomId,
-                    uom_code: primaryUom,
-                    uom_name: primaryUom,
-                    retail_price_paise: primary.taxable_rate_paise,
-                    taxable_rate_paise: primary.taxable_rate_paise,
-                    memo_rate_paise: primary.memo_rate_paise,
-                    wholesale_price_paise:
-                      primary.purchase_rate_paise && primary.purchase_rate_paise > 0
-                        ? primary.purchase_rate_paise
-                        : computePercentagePaise(primary.taxable_rate_paise, 90),
-                    mrp_paise: resolvedTierMrp,
-                  }
-                : t
-            )
-          : [
-              {
-                uom_id: primaryUomId,
-                uom_code: primaryUom,
-                uom_name: primaryUom,
-                tier_level: 1,
-                conversion_multiplier: 1,
-                wholesale_price_paise:
-                  primary.purchase_rate_paise && primary.purchase_rate_paise > 0
-                    ? primary.purchase_rate_paise
-                    : computePercentagePaise(primary.taxable_rate_paise, 90),
-                retail_price_paise: primary.taxable_rate_paise,
-                taxable_rate_paise: primary.taxable_rate_paise,
-                memo_rate_paise: primary.memo_rate_paise,
-                mrp_paise: resolvedTierMrp,
-                is_default_sales_uom: true,
-              },
-            ];
-
-      const matchedCat = liveCategories.find(
-        (c) => c.name.trim().toLowerCase() === categoryName.trim().toLowerCase()
-      );
-
-      const savedProduct: CachedProduct = {
-        ...(initialProduct || {}),
-        id: productId,
-        item_code: itemCode,
-        sku: itemCode,
-        name: itemName.trim(),
-        category_id: matchedCat?.id || initialProduct?.category_id,
-        category_name: categoryName.trim() || 'General Hardware',
-        ...(itemClass ? { item_class: itemClass } : {}),
-        ...(marathiEnabled && marathiName.trim()
-          ? { marathi_enabled: true, marathi_name: marathiName.trim() }
-          : { marathi_enabled: false }),
-        hsn_code: primary.hsn_code || initialProduct?.hsn_code || '',
-        gst_rate: Math.max(0, sanitizeNumber(primary.gst_rate, 18)),
-        base_uom_id: primaryUomId,
-        base_uom_code: primaryUom,
-        current_stock_base_qty: Math.max(0, sanitizeNumber(totalVariantStock, 0)),
-        mrp_paise: Math.max(0, sanitizePaise(primary.mrp_paise ?? 0)),
-        mrp_discount_percent: clampMrpDiscountPercent(primary.mrp_discount_percent ?? 0),
-        taxable_rate_paise: Math.max(0, sanitizePaise(primary.taxable_rate_paise)),
-        memo_rate_paise: Math.max(0, sanitizePaise(primary.memo_rate_paise)),
-        purchase_rate_paise: Math.max(0, sanitizePaise(primary.purchase_rate_paise)),
-        variants: preparedVariants,
-        sizes: [],
-        tiers: updatedTiers,
-      };
-
       await onSave(savedProduct);
+      setRows((prev) =>
+        prev.map((r) => ({
+          ...r,
+          dirty: false,
+          saveStatus: isRowBlankForSubmit(r) ? 'idle' : 'saved',
+          saveError: undefined,
+        }))
+      );
+      if (mode === 'CREATE') {
+        persistedProductIdRef.current = generateUUID();
+      }
       setSaveToast('Item saved');
       setTimeout(() => setSaveToast(null), 3000);
     } catch (err: any) {
@@ -575,16 +716,9 @@ export default function ItemEditorWorkspace({
     isSaving,
     itemName,
     rows,
-    trackStock,
-    mode,
-    initialProduct,
-    itemCode,
-    categoryName,
-    liveCategories,
-    itemClass,
-    marathiEnabled,
-    marathiName,
+    buildCanonicalProductSnapshot,
     onSave,
+    mode,
   ]);
 
   const handleResetToNew = useCallback(() => {
@@ -592,6 +726,7 @@ export default function ItemEditorWorkspace({
     setItemName('');
     setMarathiEnabled(false);
     setMarathiName('');
+    persistedProductIdRef.current = generateUUID();
     const nextCode = generateNextItemCode(existingProducts);
     setRows([buildBlankRow(nextCode, 0, { mrp_discount_str: selectedCategoryDiscountStr })]);
     onNewItem?.();
@@ -765,18 +900,36 @@ export default function ItemEditorWorkspace({
               .map(({ row, rIdx }) => (
               <div
                 key={`mob-var-${row.id}`}
+                onBlurCapture={(e) => handleRowContainerBlurCapture(e, rIdx)}
                 className={`border border-[#E2E8F0] rounded-[6px] p-4 space-y-3 ${
                   row.is_hidden ? 'bg-[#F8FAFC] opacity-80' : 'bg-white'
                 }`}
               >
                 <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-mono font-bold bg-[#EFF6FF] text-[#1E40AF] px-2.5 py-0.5 rounded-full">
                       Variant #{rIdx + 1}
                     </span>
                     <span className="text-xs font-mono font-semibold text-[#475569]">
                       {generateVariantCode(itemCode, rIdx)}
                     </span>
+                    {row.saveStatus === 'saving' && (
+                      <span className="text-[10px] font-semibold text-[#2563EB]">Saving...</span>
+                    )}
+                    {row.saveStatus === 'saved' && (
+                      <span className="text-[10px] font-semibold text-[#047857]">Saved</span>
+                    )}
+                    {row.saveStatus === 'error' && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        data-enter-skip="true"
+                        onClick={() => triggerRowAutoSave(rIdx)}
+                        className="text-[10px] font-semibold text-[#B91C1C] underline"
+                      >
+                        Retry
+                      </button>
+                    )}
                     {row.is_hidden && (
                       <span className="text-[10px] font-bold uppercase bg-slate-200 text-[#475569] px-2 py-0.5 rounded-full">
                         HIDDEN
@@ -1023,6 +1176,7 @@ export default function ItemEditorWorkspace({
                   .map(({ row, rIdx }) => (
                   <tr
                     key={row.id}
+                    onBlurCapture={(e) => handleRowContainerBlurCapture(e, rIdx)}
                     className={`h-[44px] transition-colors ${
                       row.is_hidden
                         ? 'bg-[#F8FAFC] opacity-75 hover:bg-[#F1F5F9]'
@@ -1062,9 +1216,27 @@ export default function ItemEditorWorkspace({
                       />
                     </td>
 
-                    {/* Auto-generated Variant Code */}
+                    {/* Auto-generated Variant Code + Background Auto-Save Status */}
                     <td className="px-2.5 py-1.5 border-r border-[#E2E8F0] font-mono text-xs font-bold text-[#475569] bg-slate-50/70 whitespace-nowrap">
-                      {generateVariantCode(itemCode, rIdx)}
+                      <div>{generateVariantCode(itemCode, rIdx)}</div>
+                      {row.saveStatus === 'saving' && (
+                        <div className="text-[10px] font-sans font-semibold text-[#2563EB]">Saving...</div>
+                      )}
+                      {row.saveStatus === 'saved' && (
+                        <div className="text-[10px] font-sans font-semibold text-[#047857]">Saved</div>
+                      )}
+                      {row.saveStatus === 'error' && (
+                        <button
+                          type="button"
+                          tabIndex={-1}
+                          data-enter-skip="true"
+                          onClick={() => triggerRowAutoSave(rIdx)}
+                          className="text-[10px] font-sans font-semibold text-[#B91C1C] underline cursor-pointer"
+                          title={row.saveError || 'Auto-save failed — click to retry'}
+                        >
+                          Retry
+                        </button>
+                      )}
                     </td>
 
                     {/* 3. Unit (UOM) */}

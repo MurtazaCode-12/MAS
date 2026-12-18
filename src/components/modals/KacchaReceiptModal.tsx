@@ -69,8 +69,8 @@ export default function KacchaReceiptModal({
   };
 
   const handleDownloadPdf = () => {
-    downloadVoucherPdf(data, 'A5');
-    setFeedback(`Downloaded A5 PDF for ${data.invoiceNumber}`);
+    downloadVoucherPdf(data, 'MEMO_100x148');
+    setFeedback(`Downloaded 10.06×14.8cm Memo PDF for ${data.invoiceNumber}`);
     setTimeout(() => setFeedback(null), 3000);
   };
 

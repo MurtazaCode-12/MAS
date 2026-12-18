@@ -64,6 +64,24 @@ function AdminPageContent() {
     | 'FY_LOCKS'
     | 'PRINTING'
   >('IDENTITY');
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get('tab');
+    if (
+      tab === 'PIN' ||
+      tab === 'IDENTITY' ||
+      tab === 'TEAM' ||
+      tab === 'SUBSCRIPTION' ||
+      tab === 'BACKUP' ||
+      tab === 'AUDIT' ||
+      tab === 'FY_LOCKS' ||
+      tab === 'PRINTING'
+    ) {
+      setActiveTab(tab);
+    }
+  }, []);
   const [notice, setNotice] = useState<string | null>(null);
   const [isUpdatingStockToggle, setIsUpdatingStockToggle] = useState(false);
 
@@ -285,7 +303,7 @@ function AdminPageContent() {
             }`}
           >
             <KeyRound className="w-3.5 h-3.5" />
-            <span>Security &amp; PIN</span>
+            <span>Owner Approval PIN</span>
           </button>
           <button
             type="button"

@@ -19,7 +19,7 @@ export interface LedgerPartyInput {
 export interface LedgerInvoiceInput {
   id: string;
   invoice_number: string;
-  invoice_type: 'PAKKA_GST' | 'KACCHA_ESTIMATE';
+  invoice_type: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'ESTIMATE_MEMO';
   invoice_date: string;
   due_date?: string | null;
   party_id: string;
@@ -38,11 +38,14 @@ export interface LedgerInvoiceInput {
 
 export interface LedgerPaymentInput {
   id: string;
-  invoice_id: string;
+  invoice_id?: string | null;
+  opening_bill_id?: string | null;
+  receipt_id?: string | null;
   party_id?: string | null;
   payment_number?: string | null;
   payment_date: string;
   amount_paise: number;
+  discount_paise?: number | null;
   payment_mode?: string | null;
   reference_number?: string | null;
   notes?: string | null;
@@ -61,6 +64,10 @@ export interface CustomerLedgerTxRow {
   creditPaise: number;
   runningBalancePaise: number;
   invoiceId?: string;
+  isConvertedMemo?: boolean;
+  convertedInvoiceNumber?: string;
+  memoOriginalAmountPaise?: number;
+  paymentStatus?: string | null;
 }
 
 export interface CustomerLedgerSummary {
@@ -116,16 +123,33 @@ export interface SalespersonLedgerSummary {
   pendingBalancePaise: number;
 }
 
+export function isMemoVoucherType(invType?: string | null): boolean {
+  const norm = String(invType || '').trim().toUpperCase();
+  return norm === 'KACCHA_ESTIMATE' || norm === 'ESTIMATE_MEMO';
+}
+
+export function formatLedgerDateDDMMYY(raw?: string | null): string {
+  const str = String(raw || '').trim();
+  if (!str) return '-';
+  const ddmmyy = str.match(/^(\d{2})[-/](\d{2})[-/](\d{2})$/);
+  if (ddmmyy) return `${ddmmyy[1]}/${ddmmyy[2]}/${ddmmyy[3]}`;
+  const ddmmyyyy = str.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (ddmmyyyy) return `${ddmmyyyy[1]}/${ddmmyyyy[2]}/${ddmmyyyy[3].slice(-2)}`;
+  const iso = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[3]}/${iso[2]}/${iso[1].slice(-2)}`;
+  return str;
+}
+
 /**
  * Excludes VOIDED/CANCELLED bills AND converted Estimate Memos so financial
- * ledgers never double-count an Estimate Memo alongside its generated Tax Invoice.
+ * summary ledgers never double-count an Estimate Memo alongside its generated Tax Invoice.
  */
 export function isEffectiveLedgerVoucher(
   inv: Pick<LedgerInvoiceInput, 'status' | 'is_converted' | 'invoice_type'>
 ): boolean {
   const status = String(inv.status || 'ACTIVE').toUpperCase();
   if (status === 'VOIDED' || status === 'CANCELLED') return false;
-  if (inv.invoice_type === 'KACCHA_ESTIMATE' && Boolean(inv.is_converted)) return false;
+  if (isMemoVoucherType(inv.invoice_type) && Boolean(inv.is_converted)) return false;
   return true;
 }
 
@@ -173,15 +197,20 @@ export function resolvePartyAreaName(
 /**
  * Pure float-free computation for /ledgers/customer:
  * Computes Opening Balance, Debit/Credit ledger rows, Running Balance & Closing Balance.
+ * When `includeConvertedMemos` is true, displays all non-cancelled Estimate Memos
+ * (including converted ones with a `Converted -> <Invoice No>` tag) while keeping
+ * converted memos at ₹0 net impact on running/closing balance to prevent double-counting.
  */
 export function computeCustomerLedgerStatement(params: {
   party: LedgerPartyInput | null;
   invoices: LedgerInvoiceInput[];
+  allInvoices?: LedgerInvoiceInput[];
   payments?: LedgerPaymentInput[];
   fromDate?: string;
   toDate?: string;
+  includeConvertedMemos?: boolean;
 }): CustomerLedgerSummary {
-  const { party, invoices, payments = [], fromDate, toDate } = params;
+  const { party, invoices, allInvoices, payments = [], fromDate, toDate, includeConvertedMemos = false } = params;
   if (!party) {
     return {
       openingBalancePaise: 0,
@@ -192,34 +221,67 @@ export function computeCustomerLedgerStatement(params: {
     };
   }
 
-  const effectiveInvoices = invoices.filter(
-    (inv) => inv.party_id === party.id && isEffectiveLedgerVoucher(inv)
-  );
+  const lookupPool = allInvoices || invoices;
+  const allById = new Map(lookupPool.map((i) => [i.id, i]));
+
+  const nonCancelledPartyInvoices = invoices.filter((inv) => {
+    if (inv.party_id !== party.id) return false;
+    const status = String(inv.status || 'ACTIVE').toUpperCase();
+    if (status === 'VOIDED' || status === 'CANCELLED') return false;
+    if (!includeConvertedMemos && isMemoVoucherType(inv.invoice_type) && Boolean(inv.is_converted)) {
+      return false;
+    }
+    return true;
+  });
+
+  const effectiveInvoices = nonCancelledPartyInvoices.filter((inv) => isEffectiveLedgerVoucher(inv));
   const effectiveInvoiceIds = new Set(effectiveInvoices.map((i) => i.id));
   const invoiceById = new Map(effectiveInvoices.map((i) => [i.id, i]));
 
-  // Collect raw credit events from bill_payments linked to effective invoices
+  // Collect raw credit events from bill_payments / receipt_vouchers
   const paymentsByInvoice = new Map<string, number>();
   const rawTx: Array<Omit<CustomerLedgerTxRow, 'runningBalancePaise'>> = [];
 
-  for (const inv of effectiveInvoices) {
+  for (const inv of nonCancelledPartyInvoices) {
     const isTax = inv.invoice_type === 'PAKKA_GST';
+    const isMemo = isMemoVoucherType(inv.invoice_type);
+    const isConvertedMemo = Boolean(isMemo && inv.is_converted);
+    const origPaise = Math.max(0, Math.trunc(Number(inv.total_paise || 0)));
+    const paidPaise = Math.max(0, Math.trunc(Number(inv.paid_amount_paise || 0)));
+    const resolvedStatus =
+      inv.payment_status ||
+      (origPaise > 0 && paidPaise >= origPaise ? 'PAID' : paidPaise > 0 ? 'PARTIAL' : 'UNPAID');
+    const convertedTarget = inv.converted_invoice_id ? allById.get(inv.converted_invoice_id) : undefined;
+    const convertedNo = convertedTarget?.invoice_number;
+
+    const particulars = isTax
+      ? `Tax Invoice #${inv.invoice_number}`
+      : isConvertedMemo
+        ? `Estimate Memo #${inv.invoice_number} (Orig: Rs ${(origPaise / 100).toFixed(2)}, ${resolvedStatus}, Converted -> ${convertedNo || 'Tax Invoice'})`
+        : `Estimate Memo #${inv.invoice_number}`;
+
     rawTx.push({
       id: `inv-${inv.id}`,
       date: (inv.invoice_date || '').slice(0, 10),
-      sortOrder: 1,
+      sortOrder: isConvertedMemo ? 0 : 1,
       docNumber: inv.invoice_number,
       voucherType: isTax ? 'TAX_INVOICE' : 'ESTIMATE_MEMO',
-      particulars: isTax ? `Tax Invoice #${inv.invoice_number}` : `Estimate Memo #${inv.invoice_number}`,
-      debitPaise: Math.max(0, Math.trunc(Number(inv.total_paise || 0))),
+      particulars,
+      debitPaise: isConvertedMemo ? 0 : origPaise,
       creditPaise: 0,
       invoiceId: inv.id,
+      isConvertedMemo,
+      convertedInvoiceNumber: convertedNo,
+      memoOriginalAmountPaise: origPaise,
+      paymentStatus: resolvedStatus,
     });
   }
 
   for (const p of payments) {
-    if (String(p.status || 'ACTIVE').toUpperCase() === 'VOIDED') continue;
-    const belongsToParty = p.party_id === party.id || effectiveInvoiceIds.has(p.invoice_id);
+    const pStatus = String(p.status || 'ACTIVE').toUpperCase();
+    if (pStatus === 'VOIDED' || pStatus === 'CANCELLED') continue;
+    const belongsToParty =
+      p.party_id === party.id || Boolean(p.invoice_id && effectiveInvoiceIds.has(p.invoice_id));
     if (!belongsToParty) continue;
     // Skip payments belonging exclusively to voided/converted memos if invoice is present & excluded
     if (p.invoice_id && !effectiveInvoiceIds.has(p.invoice_id)) {
@@ -227,7 +289,9 @@ export function computeCustomerLedgerStatement(params: {
       if (excludedInv) continue;
     }
 
-    const amt = Math.max(0, Math.trunc(Number(p.amount_paise || 0)));
+    const cashAmt = Math.max(0, Math.trunc(Number(p.amount_paise || 0)));
+    const discAmt = Math.max(0, Math.trunc(Number(p.discount_paise || 0)));
+    const amt = cashAmt + discAmt;
     if (amt <= 0) continue;
 
     if (p.invoice_id) {
@@ -243,7 +307,8 @@ export function computeCustomerLedgerStatement(params: {
       voucherType: 'PAYMENT',
       particulars: [
         `Receipt${p.payment_mode ? ` (${p.payment_mode})` : ''}`,
-        linkedInv ? `against #${linkedInv.invoice_number}` : null,
+        linkedInv ? `against #${linkedInv.invoice_number}` : 'On-Account Credit',
+        discAmt > 0 ? `+ Disc ₹${(discAmt / 100).toFixed(2)}` : null,
         p.reference_number ? `Ref: ${p.reference_number}` : null,
       ]
         .filter(Boolean)
@@ -446,7 +511,7 @@ export function computeSalespersonLedgerSummary(params: {
       invoiceId: inv.id,
       invoiceDate: (inv.invoice_date || '').slice(0, 10),
       invoiceNumber: inv.invoice_number,
-      invoiceType: inv.invoice_type,
+      invoiceType: isMemoVoucherType(inv.invoice_type) ? 'KACCHA_ESTIMATE' : 'PAKKA_GST',
       partyId: inv.party_id,
       partyName: party?.name || inv.party_name || 'Counter Cash',
       areaName: resolvePartyAreaName(party, areaNameById),

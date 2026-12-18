@@ -1460,7 +1460,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
     const cfgMod = loadTsModule('src/lib/printer-config.ts');
     const defaults = cfgMod.loadWorkstationPrinterConfig();
     assert.equal(defaults.taxInvoiceFormat, 'A4');
-    assert.equal(defaults.estimateMemoFormat, 'A5');
+    assert.equal(defaults.estimateMemoFormat, 'MEMO_100x148');
     assert.equal(defaults.thermalLanPort, 9100);
     assert.equal(cfgMod.isTauriRuntime(), false);
 
@@ -4445,8 +4445,12 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
       }
     }
 
+    const customerLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/ledgers/customer/page.tsx'), 'utf8');
+    assert.equal(customerLedgerSrc.includes("neq('status', 'VOIDED')"), true);
+    assert.equal(customerLedgerSrc.includes("neq('status', 'CANCELLED')"), true);
+    assert.equal(customerLedgerSrc.includes('includeConvertedMemos: true'), true);
+
     for (const rel of [
-      'src/app/ledgers/customer/page.tsx',
       'src/app/ledgers/area/page.tsx',
       'src/app/ledgers/salesperson/page.tsx',
     ]) {
@@ -4463,7 +4467,7 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     assert.equal(billingSrc.includes('showLogisticsDrawer'), false, 'Expandable Logistics drawer removed');
     assert.equal(billingSrc.includes('Logistics & Transport (F3)'), false, 'Collapsible Transport drawer header removed');
     assert.equal(billingSrc.includes('id="billing-transporter-name"'), true, 'Flat Transporter Name input present');
-    assert.equal(billingSrc.includes('focusPaidAmountOrNext'), true);
+    assert.equal(billingSrc.includes('focusPackedByOrNext'), true);
 
     const nav = loadTsModule('src/lib/enter-navigation.ts');
     assert.equal(
@@ -4809,7 +4813,7 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     assert.equal(billingSrc.includes('handleOpenPreview'), true, 'Billing Horizontal Bar 2 must wire Preview button');
     assert.equal(billingSrc.includes('Additional Discount'), false, 'Billing Discount label must not include Additional');
     assert.equal(billingSrc.includes('Round Off'), false, 'Billing must omit Round Off');
-    assert.equal(billingSrc.includes('cashTenderedPaise > 0 &&'), true, 'Balance Due must hide cleanly when unpaid');
+    assert.equal(billingSrc.includes('Paid Amount (₹)'), false, 'Billing must omit inline Paid Amount input');
 
     const checkoutModalSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'src', 'components', 'modals', 'CheckoutBillModal.tsx'),
@@ -4821,6 +4825,497 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
       'Final Preview must gate GST summary rows strictly to PAKKA_GST'
     );
     assert.equal(checkoutModalSrc.includes('Round Off'), false, 'Final Preview must omit Round Off');
+    assert.equal(checkoutModalSrc.includes('Cash Received (₹)'), false, 'Final Preview must omit Cash Received input');
     assert.equal(checkoutModalSrc.includes('e.stopPropagation()'), true);
+  });
+});
+
+describe('Bill Modify + PIN Delete, 10.06x14.8cm Memo, Item Auto-Save, Cash Entry FIFO & Multi-Select Reports', () => {
+  test('62. Cash Entry FIFO allocation, manual Disc% recalculation & Excess/On-Account math use exact Decimal paise', () => {
+    const cashMod = loadTsModule('src/lib/cash-receipt-utils.ts');
+    const initialRows = cashMod.buildInitialCashEntryRows([
+      {
+        id: 'bill-2',
+        invoice_number: '2',
+        invoice_date: '2026-12-10',
+        invoice_type: 'KACCHA_ESTIMATE',
+        total_paise: 100000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+      },
+      {
+        id: 'bill-1',
+        invoice_number: 'INV-001',
+        invoice_date: '2026-12-01',
+        invoice_type: 'PAKKA_GST',
+        total_paise: 100000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+      },
+      {
+        id: 'bill-cancelled',
+        invoice_number: '99',
+        invoice_date: '2026-12-02',
+        invoice_type: 'KACCHA_ESTIMATE',
+        total_paise: 50000,
+        paid_amount_paise: 0,
+        status: 'CANCELLED',
+      },
+      {
+        id: 'bill-converted',
+        invoice_number: '100',
+        invoice_date: '2026-12-03',
+        invoice_type: 'KACCHA_ESTIMATE',
+        total_paise: 50000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: true,
+      },
+    ]);
+
+    assert.equal(initialRows.length, 2, 'Excludes cancelled & converted bills from unpaid open bills');
+    assert.equal(initialRows[0].invoiceId, 'bill-1', 'Sorts oldest date first for FIFO');
+    assert.equal(initialRows[0].refDate, '01/12/26', 'Formats refDate as DD/MM/YY');
+
+    // FIFO ₹1,500 across two ₹1,000 bills
+    const fifoRows = cashMod.allocateReceiptFifo(initialRows, 150000);
+    assert.equal(fifoRows[0].adjustAmtPaise, 100000);
+    assert.equal(fifoRows[0].closingAmtPaise, 0);
+    assert.equal(fifoRows[1].adjustAmtPaise, 50000);
+    assert.equal(fifoRows[1].closingAmtPaise, 50000);
+
+    // Manual 5% discount on Row 0 frees ₹50 on-account when Net Total is ₹1,000 against single ₹1,000 bill
+    const singleRow = [initialRows[0]];
+    const discApplied = cashMod.applyRowManualDiscPct(singleRow, 0, 5, 100000);
+    assert.equal(discApplied[0].discountPaise, 5000, '5% of ₹1,000 = ₹50 (5000 paise)');
+    const fifoWithDisc = cashMod.allocateReceiptFifo(discApplied, 120000);
+    assert.equal(fifoWithDisc[0].adjustAmtPaise, 95000);
+    assert.equal(fifoWithDisc[0].discountPaise, 5000);
+    assert.equal(fifoWithDisc[0].closingAmtPaise, 0);
+
+    const summary = cashMod.computeReceiptSummary(fifoWithDisc, 120000);
+    assert.equal(summary.totalAdjustPaise, 95000);
+    assert.equal(summary.totalDiscountPaise, 5000);
+    assert.equal(summary.excessOnAccountPaise, 25000, 'Excess ₹250 carried cleanly On Account');
+    assert.equal(summary.totalClosingPaise, 0);
+  });
+
+  test('63. buildEstimateMemoHtml & generateCustomMemoPdfBytes enforce 100.6x148mm custom memo layout & zero GST', () => {
+    const tplMod = loadTsModule('src/lib/invoice-templates.ts');
+    const pdfMod = loadTsModule('src/lib/print-pdf.ts');
+
+    const memoVoucher = {
+      invoiceNumber: '12',
+      invoiceType: 'KACCHA_ESTIMATE',
+      invoiceDate: '2026-12-17',
+      invoiceTime: '2026-12-17T11:30:00.000Z',
+      customerName: 'A1 HARDWARE STORES',
+      customerAddress: '45 Market Yard, Pune',
+      customerArea: 'Local Route',
+      customerPhone: '9822001122',
+      transportName: 'VRL LOGISTICS',
+      packedBy: 'Staff Member',
+      items: [
+        {
+          name: 'ADJUSTABLE BRACKET',
+          variantType: 'Heavy',
+          variantSize: '15',
+          qty: 2,
+          uom: 'PCS',
+          unitRatePaise: 5000,
+          gstRate: 0,
+          cgstPaise: 0,
+          sgstPaise: 0,
+          igstPaise: 0,
+          totalPaise: 10000,
+        },
+      ],
+      subtotalPaise: 10000,
+      discountPaise: 0,
+      additionalDiscountPaise: 1000,
+      additionalDiscountType: 'PERCENT',
+      additionalDiscountValue: 10,
+      freightChargesPaise: 500,
+      transportChargesPaise: 0,
+      totalPaise: 9500,
+      paidAmountPaise: 0,
+      balanceAmountPaise: 9500,
+    };
+
+    const html = tplMod.buildEstimateMemoHtml(memoVoucher, {
+      name: 'SHREE TRADERS',
+      address: 'SECRET BILLER STREET 99',
+      phone: '9999999999',
+      gstin: '27AABCU9603R1ZM',
+    });
+
+    assert.equal(html.includes('100.6mm 148mm'), true, 'HTML @page must target 100.6mm x 148mm');
+    assert.equal(html.includes('SHREE TRADERS'), true, 'Store name must appear at top');
+    assert.equal(html.includes('SECRET BILLER STREET 99'), false, 'Biller address must be omitted on custom memo');
+    assert.equal(html.includes('9999999999'), false, 'Biller phone must be omitted on custom memo');
+    assert.equal(html.includes('27AABCU9603R1ZM'), false, 'Biller GSTIN must be omitted on custom memo');
+    assert.equal(html.includes('A1 HARDWARE STORES'), true);
+    assert.equal(html.includes('45 Market Yard, Pune'), true);
+    assert.equal(html.includes('Local Route'), true);
+    assert.equal(html.includes('17/12/26'), true, 'Date must format as DD/MM/YY');
+    assert.equal(html.includes('VRL LOGISTICS'), true);
+    assert.equal(html.includes('TAX INVOICE'), false);
+    assert.equal(html.includes('CGST'), false);
+
+    const pdfBytes = pdfMod.generateCustomMemoPdfBytes(memoVoucher, { name: 'SHREE TRADERS' });
+    const pdfStr = Buffer.from(pdfBytes).toString('latin1');
+    assert.equal(pdfStr.startsWith('%PDF-'), true, 'Custom memo PDF must emit valid PDF header');
+    assert.equal(pdfStr.includes('285.17 419.53'), true, 'Custom memo PDF MediaBox must match 100.6mm x 148mm');
+    assert.equal(pdfStr.includes('TAX INVOICE'), false);
+  });
+
+  test('64. aggregateProductWiseReport & getMonthDateRange exclude cancelled/converted vouchers accurately', () => {
+    const prodRepMod = loadTsModule('src/lib/product-report-utils.ts');
+
+    assert.deepEqual(prodRepMod.getMonthDateRange('2026-02'), { from: '2026-02-01', to: '2026-02-28' });
+    assert.deepEqual(prodRepMod.getMonthDateRange('2024-02'), { from: '2024-02-01', to: '2024-02-29' });
+    assert.equal(prodRepMod.getMonthDateRange('bad'), null);
+
+    const report = prodRepMod.aggregateProductWiseReport({
+      products: [
+        {
+          id: 'p1',
+          name: 'BRACKET',
+          category_name: 'Hardware',
+          base_uom_code: 'PCS',
+          variants: [{ id: 'v1', variant_type: 'Heavy', size: '15mm', uom: 'PCS' }],
+        },
+      ],
+      invoices: [
+        {
+          id: 'inv-1',
+          invoice_date: '2026-12-05',
+          invoice_type: 'PAKKA_GST',
+          status: 'ACTIVE',
+          invoice_items: [
+            {
+              product_id: 'p1',
+              variant_id: 'v1',
+              quantity_billed: 10,
+              taxable_value_paise: 100000,
+              cgst_paise: 9000,
+              sgst_paise: 9000,
+              igst_paise: 0,
+              total_item_paise: 118000,
+            },
+          ],
+        },
+        {
+          id: 'inv-2',
+          invoice_date: '2026-12-06',
+          invoice_type: 'KACCHA_ESTIMATE',
+          status: 'ACTIVE',
+          invoice_items: [
+            {
+              product_id: 'p1',
+              variant_id: 'v1',
+              quantity_billed: 5,
+              taxable_value_paise: 50000,
+              total_item_paise: 50000,
+            },
+          ],
+        },
+        {
+          id: 'inv-cancelled',
+          invoice_date: '2026-12-07',
+          invoice_type: 'PAKKA_GST',
+          status: 'CANCELLED',
+          invoice_items: [{ product_id: 'p1', variant_id: 'v1', quantity_billed: 99, total_item_paise: 990000 }],
+        },
+        {
+          id: 'inv-converted',
+          invoice_date: '2026-12-08',
+          invoice_type: 'KACCHA_ESTIMATE',
+          status: 'ACTIVE',
+          is_converted: true,
+          invoice_items: [{ product_id: 'p1', variant_id: 'v1', quantity_billed: 50, total_item_paise: 500000 }],
+        },
+      ],
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+      voucherTypeFilter: 'ALL',
+    });
+
+    assert.equal(report.rows.length, 1);
+    assert.equal(report.totalQty, 15);
+    assert.equal(report.totalTaxablePaise, 150000);
+    assert.equal(report.totalTaxPaise, 18000);
+    assert.equal(report.totalNetBilledPaise, 168000);
+  });
+
+  test('65. Migration 1027 RPCs, dynamic operator resolution, routes & zero hardcoded legacy names', () => {
+    const mig1027 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1027_bill_modify_pin_delete_and_cash_receipts.sql'),
+      'utf8'
+    );
+    for (const sym of [
+      'set_store_owner_approval_pin',
+      'get_store_owner_approval_pin_status',
+      'update_invoice_atomic',
+      'delete_invoice_with_pin_atomic',
+      'save_receipt_voucher_atomic',
+      'receipt_vouchers',
+      'receipt_allocations',
+      "NOTIFY pgrst, 'reload schema'",
+    ]) {
+      assert.equal(mig1027.includes(sym), true, `Migration 1027 must define ${sym}`);
+    }
+
+    const adminSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/admin/page.tsx'), 'utf8');
+    const invoicesSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/invoices/page.tsx'), 'utf8');
+    const cashEntrySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/cash-entry/page.tsx'), 'utf8');
+    const offlineStoreSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/offline-store.ts'), 'utf8');
+    const productWiseSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/reports/product-wise/page.tsx'), 'utf8');
+    const reportsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/reports/page.tsx'), 'utf8');
+
+    assert.equal(adminSrc.includes('Owner Approval PIN'), true, 'Admin tabs must expose Owner Approval PIN');
+    assert.equal(invoicesSrc.includes('/?edit='), true, 'Invoices register must route Edit / Modify to /?edit=<id>');
+    assert.equal(cashEntrySrc.includes('queueOrSaveReceiptVoucher'), true, 'Cash Entry must persist via queueOrSaveReceiptVoucher');
+    assert.equal(offlineStoreSrc.includes('save_receipt_voucher_atomic'), true, 'Offline store must sync receipts via save_receipt_voucher_atomic');
+    assert.equal(productWiseSrc.includes('aggregateProductWiseReport'), true, 'Product-wise report route must exist');
+    assert.equal(reportsSrc.includes('SAMPLE_HISTORICAL_INVOICES'), false, 'Reports page must not retain mock fixture arrays');
+    assert.equal(reportsSrc.includes('INITIAL_MOCK_STORE'), false, 'Reports page must not reference INITIAL_MOCK_STORE');
+
+    for (const rel of [
+      'src/components/billing/BillingScreen.tsx',
+      'src/app/invoices/page.tsx',
+      'src/app/cash-entry/page.tsx',
+      'src/lib/invoice-templates.ts',
+      'supabase/migrations/1027_bill_modify_pin_delete_and_cash_receipts.sql',
+    ]) {
+      const legacyNameRe = new RegExp('fakh' + 'ruddin', 'i');
+      const content = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      assert.equal(legacyNameRe.test(content), false, `${rel} must contain zero hardcoded personal names`);
+    }
+  });
+});
+
+describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash Entry & Complete Customer Ledger', () => {
+  test('66. Estimate Memo print CSS forces margin: 0 !important and omits min-height overflow triggers', () => {
+    const printEngineSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/print-engine.ts'), 'utf8');
+    const tplMod = loadTsModule('src/lib/invoice-templates.ts');
+
+    assert.equal(
+      printEngineSrc.includes("pageCss: 'size: 100.6mm 148mm; margin: 0 !important;'"),
+      true,
+      'print-engine MEMO_100x148 must strip browser headers/footers with margin: 0 !important'
+    );
+
+    const html = tplMod.buildEstimateMemoHtml(
+      {
+        invoiceNumber: '25',
+        invoiceType: 'KACCHA_ESTIMATE',
+        invoiceDate: '2026-12-17',
+        customerName: 'TEST HARDWARE',
+        customerAddress: 'Shop 9 Market Yard',
+        customerArea: 'Pune Route',
+        items: [
+          {
+            name: 'HINGE',
+            qty: 10,
+            uom: 'PCS',
+            unitRatePaise: 2500,
+            totalPaise: 25000,
+          },
+        ],
+        subtotalPaise: 25000,
+        totalPaise: 25000,
+      },
+      { name: 'SHREE HARDWARE' }
+    );
+
+    assert.equal(
+      html.includes('@page { size: 100.6mm 148mm; margin: 0 !important; }'),
+      true,
+      'buildEstimateMemoHtml must declare @page { size: 100.6mm 148mm; margin: 0 !important; }'
+    );
+    assert.equal(html.includes('padding: 4mm;'), true, 'Body must enforce clean 4mm internal safe padding');
+    assert.equal(html.includes('min-height: 148mm'), false, 'Must omit min-height: 148mm to prevent blank page 2');
+    assert.equal(html.includes('min-height: 141mm'), false, 'Must omit min-height: 141mm to prevent blank page 2');
+  });
+
+  test('67. Cash Entry manual checkbox selection, uncheck reset & 1-click Smart Auto-Fill FIFO math', () => {
+    const cashMod = loadTsModule('src/lib/cash-receipt-utils.ts');
+    const bills = [
+      {
+        id: 'm1',
+        invoice_number: '101',
+        invoice_date: '2026-12-01',
+        invoice_type: 'KACCHA_ESTIMATE',
+        total_paise: 100000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+      },
+      {
+        id: 'm2',
+        invoice_number: '102',
+        invoice_date: '2026-12-05',
+        invoice_type: 'KACCHA_ESTIMATE',
+        total_paise: 80000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+      },
+    ];
+
+    // Initial rows after entering Net Total remain unallocated (AdjustAmt = 0)
+    const rows0 = cashMod.buildInitialCashEntryRows(bills);
+    assert.equal(rows0[0].adjustAmtPaise, 0);
+    assert.equal(rows0[1].adjustAmtPaise, 0);
+
+    // Manually tick Row 1 (bill #102) with ₹1,200 Net Total -> allocates min(80000, 120000) = 80000 to Row 1 only
+    const afterTick1 = cashMod.toggleCashEntryRowSelection(rows0, 1, true, 120000);
+    assert.equal(afterTick1[0].adjustAmtPaise, 0, 'Unticked oldest row stays 0 on manual selection');
+    assert.equal(afterTick1[1].adjustAmtPaise, 80000, 'Ticked row takes full remaining due ₹800');
+    assert.equal(afterTick1[1].closingAmtPaise, 0);
+
+    // Manually tick Row 0 (bill #101) with ₹400 unallocated left -> takes min(100000, 40000) = 40000
+    const afterTick0 = cashMod.toggleCashEntryRowSelection(afterTick1, 0, true, 120000);
+    assert.equal(afterTick0[0].adjustAmtPaise, 40000);
+    assert.equal(afterTick0[0].closingAmtPaise, 60000);
+
+    // Unticking Row 1 resets AdjustAmt & Discount back to 0 and keeps On-Account difference accurate
+    const afterUntick1 = cashMod.toggleCashEntryRowSelection(afterTick0, 1, false, 120000);
+    assert.equal(afterUntick1[1].adjustAmtPaise, 0);
+    assert.equal(afterUntick1[1].discountPaise, 0);
+    assert.equal(afterUntick1[1].closingAmtPaise, 80000);
+
+    const summaryAfterUntick = cashMod.computeReceiptSummary(afterUntick1, 120000);
+    assert.equal(summaryAfterUntick.totalAdjustPaise, 40000);
+    assert.equal(summaryAfterUntick.excessOnAccountPaise, 80000);
+
+    // 1-click Smart Auto-Fill resets & distributes oldest-first across #101 (₹1,000) then #102 (₹200)
+    const smartRows = cashMod.allocateReceiptFifo(rows0, 120000);
+    assert.equal(smartRows[0].adjustAmtPaise, 100000);
+    assert.equal(smartRows[1].adjustAmtPaise, 20000);
+    assert.equal(smartRows[1].closingAmtPaise, 60000);
+
+    const cashEntrySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/cash-entry/page.tsx'), 'utf8');
+    assert.equal(cashEntrySrc.includes('Smart Auto-Fill (Oldest First)'), true);
+    assert.equal(cashEntrySrc.includes('toggleCashEntryRowSelection'), true);
+  });
+
+  test('68. Customer Ledger includes unconverted + converted Estimate Memos with zero converted running-balance impact', () => {
+    const ledgerMod = loadTsModule('src/lib/ledger-utils.ts');
+    const party = { id: 'p-1', name: 'BHARAT TRADERS', opening_balance_paise: 10000 };
+
+    const allInvoices = [
+      {
+        id: 'memo-conv',
+        invoice_number: '1',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-01',
+        party_id: 'p-1',
+        total_paise: 50000,
+        paid_amount_paise: 0,
+        balance_amount_paise: 0,
+        payment_status: 'UNPAID',
+        status: 'ACTIVE',
+        is_converted: true,
+        converted_invoice_id: 'inv-1',
+      },
+      {
+        id: 'inv-1',
+        invoice_number: 'INV/26-27/0010',
+        invoice_type: 'PAKKA_GST',
+        invoice_date: '2026-12-02',
+        party_id: 'p-1',
+        total_paise: 59000,
+        paid_amount_paise: 0,
+        balance_amount_paise: 59000,
+        payment_status: 'UNPAID',
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'memo-open',
+        invoice_number: '2',
+        invoice_type: 'ESTIMATE_MEMO',
+        invoice_date: '2026-12-03',
+        party_id: 'p-1',
+        total_paise: 30000,
+        paid_amount_paise: 0,
+        balance_amount_paise: 30000,
+        payment_status: 'UNPAID',
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'memo-cancelled',
+        invoice_number: '3',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-04',
+        party_id: 'p-1',
+        total_paise: 99900,
+        paid_amount_paise: 0,
+        balance_amount_paise: 99900,
+        status: 'CANCELLED',
+      },
+    ];
+
+    const stmt = ledgerMod.computeCustomerLedgerStatement({
+      party,
+      invoices: allInvoices,
+      payments: [{ id: 'pay-1', party_id: 'p-1', invoice_id: 'inv-1', payment_date: '2026-12-05', amount_paise: 20000, status: 'ACTIVE' }],
+      includeConvertedMemos: true,
+    });
+
+    // Rows must contain converted memo #1, tax invoice #INV/26-27/0010, open memo #2, and payment (4 rows total, excluding cancelled)
+    assert.equal(stmt.rows.length, 4);
+    const convRow = stmt.rows.find((r) => r.docNumber === '1');
+    assert.equal(Boolean(convRow?.isConvertedMemo), true, 'Converted memo must appear in Customer Ledger rows');
+    assert.equal(convRow?.convertedInvoiceNumber, 'INV/26-27/0010');
+    assert.equal(convRow?.debitPaise, 0, 'Converted memo must count as Rs 0 in debits');
+    assert.equal(convRow?.runningBalancePaise, 10000, 'Converted memo must keep running balance unchanged');
+    assert.equal(convRow?.particulars.includes('Converted -> INV/26-27/0010'), true);
+
+    const openMemoRow = stmt.rows.find((r) => r.docNumber === '2');
+    assert.equal(openMemoRow?.debitPaise, 30000, 'Unconverted ESTIMATE_MEMO must debit customer ledger');
+
+    // Total debits = Tax Invoice (59000) + Unconverted Memo (30000) = 89000 (NEVER + 50000 from converted memo)
+    assert.equal(stmt.totalDebitsPaise, 89000);
+    assert.equal(stmt.totalCreditsPaise, 20000);
+    // Closing = Opening (10000) + Debits (89000) - Credits (20000) = 79000
+    assert.equal(stmt.closingBalancePaise, 79000);
+  });
+
+  test('69. Zero-scroll Billing layout, synced Discount %/Rs, Remarks & Classic Bottom Action Strip source guards', () => {
+    const appShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/layout/AppShell.tsx'), 'utf8');
+    const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/billing/BillingScreen.tsx'), 'utf8');
+    const custLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/ledgers/customer/page.tsx'), 'utf8');
+
+    assert.equal(appShellSrc.includes('h-dvh max-h-dvh overflow-hidden'), true);
+    for (const label of ['Save (F4)', 'Modify', 'Ledger', 'WhatsApp', 'PDF', 'Delete (PIN)', 'Other Charges / Freight', 'Net Total', 'F4 Save']) {
+      assert.equal(billingSrc.includes(label), true, `Billing must include ${label}`);
+    }
+    assert.equal(custLedgerSrc.includes('includeConvertedMemos: true'), true);
+  });
+
+  test('70. Post-Save Auto-Preview, 1:1 Iframe Print Dispatch, Duplicate-Save Guard & Manual New Reset contracts', () => {
+    const previewSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/modals/PakkaGSTInvoiceModal.tsx'), 'utf8');
+    const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/billing/BillingScreen.tsx'), 'utf8');
+
+    // Final Preview uses 1:1 print templates in an iframe + unified printVoucher (zero window.print)
+    for (const token of ['<iframe', 'srcDoc={previewHtml}', 'buildEstimateMemoHtml', 'buildA4InvoiceHtml', 'printVoucher', 'Download PDF', 'WhatsApp', 'Close (Esc)']) {
+      assert.equal(previewSrc.includes(token), true, `PakkaGSTInvoiceModal must include ${token}`);
+    }
+    assert.equal(/\bwindow\.print\s*\(/.test(previewSrc), false, 'PakkaGSTInvoiceModal must never call raw window.print()');
+
+    // Billing post-save auto-preview, duplicate-save guard, idempotency lookup, and manual New reset
+    for (const token of [
+      'openPreviewAfterSave: true',
+      "eq('idempotency_key', payload.idempotency_key)",
+      'update_invoice_atomic',
+      'isSavedOnScreen',
+      "isSavedOnScreen ? 'Saved'",
+      'setLastSavedBillData(null)',
+      'setShowPakkaModal(false)',
+    ]) {
+      assert.equal(billingSrc.includes(token), true, `BillingScreen must include ${token}`);
+    }
   });
 });

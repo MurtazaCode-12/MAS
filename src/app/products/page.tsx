@@ -1399,7 +1399,8 @@ function StockPageContent() {
     }
 
     // Update React / TanStack state & close workspace immediately with zero lag
-    const updated = isEdit
+    const alreadyExists = isEdit || products.some((p) => p.id === canonicalProd.id);
+    const updated = alreadyExists
       ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
       : [canonicalProd, ...products];
     await setProducts(updated);
@@ -1419,6 +1420,20 @@ function StockPageContent() {
     }
   };
 
+  const handleSilentRowSynced = React.useCallback(
+    async (canonicalProd: CachedProduct) => {
+      const exists = products.some((p) => p.id === canonicalProd.id);
+      const updated = exists
+        ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
+        : [canonicalProd, ...products];
+      await setProducts(updated);
+      if (activeStore?.id) {
+        queryClient.setQueryData<CachedProduct[]>(['products', activeStore.id], updated);
+      }
+    },
+    [products, setProducts, activeStore?.id, queryClient]
+  );
+
   if (showAddModal || editingProduct) {
     return (
       <div className="w-full flex-1 min-h-0 flex flex-col bg-[#F8FAFC]">
@@ -1435,6 +1450,7 @@ function StockPageContent() {
           existingProducts={products}
           trackStock={isStockTrackingEnabled}
           onSave={handleSaveFromWorkspace}
+          onSilentRowSynced={handleSilentRowSynced}
           onNewItem={() => {
             setEditingProduct(null);
             setShowAddModal(true);

@@ -35,6 +35,7 @@ import {
   Camera,
   ArrowRightLeft,
   ExternalLink,
+  Pencil,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
@@ -2582,6 +2583,20 @@ function InvoicesPageContent() {
                             >
                               <Printer className="w-4 h-4" />
                             </button>
+                            {inv.status === 'ACTIVE' && !inv.is_converted && !inv.is_pending_sync && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  router.push(`/?edit=${encodeURIComponent(inv.id)}`);
+                                }}
+                                className="min-h-[44px] lg:min-h-[32px] px-2 inline-flex items-center justify-center gap-1 bg-white hover:bg-[#EFF6FF] border border-blue-200 rounded-[6px] text-[#1D4ED8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                title="Edit / Modify saved bill in Billing"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span className="hidden xl:inline">Edit</span>
+                              </button>
+                            )}
                             {inv.invoice_type === 'KACCHA_ESTIMATE' && !inv.is_converted && inv.status === 'ACTIVE' && !inv.is_pending_sync && (
                               <button
                                 type="button"
@@ -2756,6 +2771,17 @@ function InvoicesPageContent() {
                         <Eye className="w-4 h-4 text-[#1E40AF]" />
                         <span>Open</span>
                       </button>
+
+                      {inv.status === 'ACTIVE' && !inv.is_converted && !inv.is_pending_sync && (
+                        <button
+                          type="button"
+                          onClick={() => router.push(`/?edit=${encodeURIComponent(inv.id)}`)}
+                          className="min-h-[44px] px-3 rounded-lg border border-blue-200 bg-white hover:bg-[#EFF6FF] text-[#1D4ED8] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Pencil className="w-4 h-4" />
+                          <span>Edit / Modify</span>
+                        </button>
+                      )}
 
                       {inv.invoice_type === 'KACCHA_ESTIMATE' && !inv.is_converted && inv.status === 'ACTIVE' && !inv.is_pending_sync && (
                         <button
@@ -3695,6 +3721,20 @@ function InvoicesPageContent() {
             {/* Drawer Footer Actions */}
             <div className="bg-slate-50 border-t border-slate-300 p-3 flex flex-wrap justify-between items-center gap-2 select-none">
               <div className="flex items-center gap-2">
+                {detailInvoice.status === 'ACTIVE' && !detailInvoice.is_converted && !detailInvoice.is_pending_sync && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = detailInvoice.id;
+                      setDetailInvoice(null);
+                      router.push(`/?edit=${encodeURIComponent(targetId)}`);
+                    }}
+                    className="px-3 py-1.5 bg-white hover:bg-[#EFF6FF] border border-blue-300 text-[#1D4ED8] rounded font-bold text-xs flex items-center space-x-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit / Modify</span>
+                  </button>
+                )}
                 {!detailInvoice.is_converted && (
                   <button
                     onClick={() => handleInitiateVoid(detailInvoice)}

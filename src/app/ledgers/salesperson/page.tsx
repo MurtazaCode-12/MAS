@@ -5,7 +5,9 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Calendar,
+  Download,
   ExternalLink,
+  Printer,
   RefreshCw,
   UserCheck,
 } from 'lucide-react';
@@ -31,6 +33,11 @@ import {
 } from '@/lib/ledger-utils';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
+import {
+  exportLedgerOrReportPdf,
+  printLedgerOrReportTable,
+  type LedgerReportExportConfig,
+} from '@/lib/ledger-report-export';
 
 interface AreaRow {
   id: string;
@@ -224,6 +231,59 @@ function SalespersonLedgerContent() {
     });
   }, [selectedSalesperson, spDataset?.parties, scopedInvoices, areaNameById, fromDate, toDate]);
 
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+
+  const buildSalespersonExportConfig = (): LedgerReportExportConfig => {
+    return {
+      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+      title: `Salesperson Ledger — ${selectedSalesperson || 'All'}`,
+      subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+      filterSummary: `Salesperson: ${selectedSalesperson || 'Unassigned'} (${spSummary.voucherCount} bills)`,
+      filename: `Salesperson_Ledger_${(selectedSalesperson || 'All').replace(/[^A-Za-z0-9_-]/g, '_')}_${getTodayISO()}`,
+      columns: [
+        { label: 'Date', widthPct: 12, align: 'LEFT' },
+        { label: 'Doc #', widthPct: 15, align: 'LEFT' },
+        { label: 'Type', widthPct: 13, align: 'LEFT' },
+        { label: 'Customer Name', widthPct: 24, align: 'LEFT' },
+        { label: 'Area', widthPct: 12, align: 'LEFT' },
+        { label: 'Billed Rs.', widthPct: 8, align: 'RIGHT' },
+        { label: 'Paid Rs.', widthPct: 8, align: 'RIGHT' },
+        { label: 'Balance', widthPct: 8, align: 'RIGHT' },
+      ],
+      rows: spSummary.rows.map((r) => [
+        r.invoiceDate,
+        r.invoiceNumber,
+        r.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo',
+        r.partyName,
+        r.areaName || '-',
+        formatINR(r.totalPaise),
+        formatINR(r.paidAmountPaise),
+        formatINR(r.balanceAmountPaise),
+      ]),
+      totalsRow: [
+        `TOTAL (${spSummary.voucherCount})`,
+        '',
+        '',
+        `${spSummary.partyCount} Parties`,
+        '',
+        formatINR(spSummary.totalSalesPaise),
+        formatINR(spSummary.totalCollectedPaise),
+        formatINR(spSummary.pendingBalancePaise),
+      ],
+    };
+  };
+
+  const handlePrintSalesperson = async () => {
+    const res = await printLedgerOrReportTable(buildSalespersonExportConfig());
+    if (!res.ok) setExportMsg(res.error || 'Could not print salesperson ledger.');
+  };
+
+  const handleExportSalespersonPdf = () => {
+    exportLedgerOrReportPdf(buildSalespersonExportConfig());
+    setExportMsg(`Downloaded Salesperson Ledger PDF for ${selectedSalesperson}.`);
+    setTimeout(() => setExportMsg(null), 3000);
+  };
+
   return (
     <div className="w-full min-h-[calc(100vh-56px)] bg-[#F8FAFC] text-[#0F172A] px-4 lg:px-6 py-4 space-y-4">
       {/* Header */}
@@ -242,15 +302,41 @@ function SalespersonLedgerContent() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            disabled={spSummary.rows.length === 0}
+            onClick={() => void handlePrintSalesperson()}
+            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
+            <span>Print</span>
+          </button>
+          <button
+            type="button"
+            disabled={spSummary.rows.length === 0}
+            onClick={handleExportSalespersonPdf}
+            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export PDF</span>
+          </button>
+        </div>
       </div>
+
+      {exportMsg && (
+        <div className="px-4 py-2 rounded-[6px] border bg-[#EFF6FF] border-blue-200 text-[#1D4ED8] text-xs font-medium">
+          {exportMsg}
+        </div>
+      )}
 
       {fetchError && (
         <div className="px-4 py-2.5 rounded-[6px] border bg-[#FEF2F2] border-red-200 text-[#B91C1C] text-xs font-medium">

@@ -376,23 +376,36 @@ export function StaffRoleProvider({ children }: { children: React.ReactNode }) {
     if (!isSupabaseConfigured() || !supabase) {
       throw new Error('Supabase is not configured.');
     }
-    const { data, error } = await supabase.rpc('set_approval_pin', {
+    const { data, error } = await supabase.rpc('set_store_owner_approval_pin', {
       p_store_id: activeStore.id,
-      p_pin: pin.trim(),
+      p_new_pin: pin.trim(),
     });
     if (error) throw error;
     return data;
   };
 
-  const getApprovalPinStatus = async (): Promise<{ is_pin_configured: boolean; is_locked: boolean; minutes_remaining: number }> => {
+  const getApprovalPinStatus = async (): Promise<{
+    has_owner_approval_pin?: boolean;
+    is_pin_configured: boolean;
+    is_locked: boolean;
+    minutes_remaining: number;
+  }> => {
     if (!activeStore?.id || !isSupabaseConfigured() || !supabase) {
-      return { is_pin_configured: false, is_locked: false, minutes_remaining: 0 };
+      return { has_owner_approval_pin: false, is_pin_configured: false, is_locked: false, minutes_remaining: 0 };
     }
-    const { data, error } = await supabase.rpc('get_approval_pin_status', {
+    const { data, error } = await supabase.rpc('get_store_owner_approval_pin_status', {
       p_store_id: activeStore.id,
     });
-    if (error || !data) return { is_pin_configured: false, is_locked: false, minutes_remaining: 0 };
-    return data;
+    if (error || !data) {
+      return { has_owner_approval_pin: false, is_pin_configured: false, is_locked: false, minutes_remaining: 0 };
+    }
+    const configured = Boolean(data.has_owner_approval_pin ?? data.is_pin_configured);
+    return {
+      has_owner_approval_pin: configured,
+      is_pin_configured: configured,
+      is_locked: Boolean(data.is_locked),
+      minutes_remaining: Number(data.minutes_remaining || 0),
+    };
   };
 
   return (

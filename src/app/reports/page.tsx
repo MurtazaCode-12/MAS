@@ -20,7 +20,8 @@ import {
 } from 'lucide-react';
 import { formatINR } from '@/lib/money';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
+import { useTenantConfig } from '@/context/TenantConfigContext';
+import { getCachedServerInvoicesForOffline } from '@/lib/offline-store';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import RestrictedAccessView from '@/components/layout/RestrictedAccessView';
 import ActiveFilterChips, { FilterChipItem } from '@/components/ui/ActiveFilterChips';
@@ -55,104 +56,6 @@ interface ProductSalesRow {
   totalPaise: number;
 }
 
-const SAMPLE_HISTORICAL_INVOICES = [
-  {
-    invoice_date: '2026-11-23',
-    invoice_type: 'PAKKA_GST',
-    invoice_number: 'INV-20261123-0101',
-    subtotal_paise: 440000,
-    discount_paise: 0,
-    freight_charges_paise: 25000,
-    transport_charges_paise: 15000,
-    taxable_value_paise: 440000,
-    cgst_paise: 39600,
-    sgst_paise: 39600,
-    igst_paise: 0,
-    total_paise: 559200,
-    paid_amount_paise: 559200,
-    balance_amount_paise: 0,
-    items: [
-      { product_name: 'ADJUSTABLE BRACKET', size_name: '11', category_name: 'Fittings & Valves', hsn_code: '8538', quantity_billed: 10, uom_code: 'PCS', taxable_value_paise: 440000, cgst_paise: 39600, sgst_paise: 39600, total_item_paise: 519200 },
-    ],
-  },
-  {
-    invoice_date: '2026-11-23',
-    invoice_type: 'KACCHA_ESTIMATE',
-    invoice_number: 'EST-20261123-0102',
-    subtotal_paise: 820000,
-    discount_paise: 20000,
-    freight_charges_paise: 0,
-    transport_charges_paise: 0,
-    taxable_value_paise: 800000,
-    cgst_paise: 0,
-    sgst_paise: 0,
-    igst_paise: 0,
-    total_paise: 800000,
-    paid_amount_paise: 0,
-    balance_amount_paise: 800000,
-    items: [
-      { product_name: 'ANCHOR ROMA SWITCH', size_name: '1-WAY 6A', category_name: 'Switches & Sockets', hsn_code: '8536', quantity_billed: 80, uom_code: 'PCS', taxable_value_paise: 800000, cgst_paise: 0, sgst_paise: 0, total_item_paise: 800000 },
-    ],
-  },
-  {
-    invoice_date: '2026-11-22',
-    invoice_type: 'PAKKA_GST',
-    invoice_number: 'INV-20261122-0089',
-    subtotal_paise: 1250000,
-    discount_paise: 50000,
-    freight_charges_paise: 50000,
-    transport_charges_paise: 20000,
-    taxable_value_paise: 1200000,
-    cgst_paise: 108000,
-    sgst_paise: 108000,
-    igst_paise: 0,
-    total_paise: 1486000,
-    paid_amount_paise: 1486000,
-    balance_amount_paise: 0,
-    items: [
-      { product_name: 'HAVELLS LED PANEL LIGHT', size_name: '12W SLIM ROUND', category_name: 'Lighting & Fixtures', hsn_code: '9405', quantity_billed: 25, uom_code: 'PCS', taxable_value_paise: 1200000, cgst_paise: 108000, sgst_paise: 108000, total_item_paise: 1416000 },
-    ],
-  },
-  {
-    invoice_date: '2026-10-15',
-    invoice_type: 'PAKKA_GST',
-    invoice_number: 'INV-20261015-0012',
-    subtotal_paise: 2200000,
-    discount_paise: 100000,
-    freight_charges_paise: 60000,
-    transport_charges_paise: 30000,
-    taxable_value_paise: 2100000,
-    cgst_paise: 189000,
-    sgst_paise: 189000,
-    igst_paise: 0,
-    total_paise: 2568000,
-    paid_amount_paise: 2568000,
-    balance_amount_paise: 0,
-    items: [
-      { product_name: 'ADJUSTABLE BRACKET', size_name: '11', category_name: 'Fittings & Valves', hsn_code: '8538', quantity_billed: 50, uom_code: 'PCS', taxable_value_paise: 2100000, cgst_paise: 189000, sgst_paise: 189000, total_item_paise: 2478000 },
-    ],
-  },
-  {
-    invoice_date: '2026-10-18',
-    invoice_type: 'KACCHA_ESTIMATE',
-    invoice_number: 'EST-20261018-0045',
-    subtotal_paise: 1500000,
-    discount_paise: 0,
-    freight_charges_paise: 0,
-    transport_charges_paise: 0,
-    taxable_value_paise: 1500000,
-    cgst_paise: 0,
-    sgst_paise: 0,
-    igst_paise: 0,
-    total_paise: 1500000,
-    paid_amount_paise: 500000,
-    balance_amount_paise: 1000000,
-    items: [
-      { product_name: 'ANCHOR ROMA SWITCH', size_name: '1-WAY 6A', category_name: 'Switches & Sockets', hsn_code: '8536', quantity_billed: 150, uom_code: 'PCS', taxable_value_paise: 1500000, cgst_paise: 0, sgst_paise: 0, total_item_paise: 1500000 },
-    ],
-  },
-];
-
 function ReportsPageContent() {
   const { hasPermission } = useStaffRole();
 
@@ -165,60 +68,90 @@ function ReportsPageContent() {
   const [voucherTypeFilter, setVoucherTypeFilter] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
   const [productCategoryFilter, setProductCategoryFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const { activeStore } = useTenantConfig();
+  const activeStoreId = activeStore?.id || '';
   const [invoices, setInvoices] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
+
+    const mapInvoiceRow = (inv: any) => ({
+      invoice_date: inv.invoice_date,
+      invoice_type: inv.invoice_type,
+      invoice_number: inv.invoice_number,
+      subtotal_paise: Number(inv.subtotal_paise || 0),
+      discount_paise: Number(inv.discount_paise || 0),
+      freight_charges_paise: Number(inv.freight_charges_paise || 0),
+      transport_charges_paise: Number(inv.transport_charges_paise || 0),
+      taxable_value_paise: Number(inv.taxable_value_paise || 0),
+      cgst_paise: Number(inv.cgst_paise || 0),
+      sgst_paise: Number(inv.sgst_paise || 0),
+      igst_paise: Number(inv.igst_paise || 0),
+      total_paise: Number(inv.total_paise || 0),
+      paid_amount_paise: Number(inv.paid_amount_paise || 0),
+      balance_amount_paise: Number(inv.balance_amount_paise || 0),
+      items: (inv.invoice_items || inv.items || []).map((it: any) => ({
+        product_name: it.product_name || 'Item',
+        size_name: it.size_name || undefined,
+        category_name: it.category_name || 'General',
+        hsn_code: it.hsn_code || '8536',
+        quantity_billed: Number(it.quantity_billed || 1),
+        uom_code: it.uom_code || 'PCS',
+        taxable_value_paise: Number(it.taxable_value_paise || 0),
+        cgst_paise: Number(it.cgst_paise || 0),
+        sgst_paise: Number(it.sgst_paise || 0),
+        total_item_paise: Number(it.total_item_paise || 0),
+      })),
+    });
+
     async function fetchInvoices() {
-      if (!isSupabaseConfigured() || !supabase) return;
+      if (!activeStoreId) {
+        if (!cancelled) setInvoices([]);
+        return;
+      }
       setIsLoading(true);
       try {
-        const { data, error } = await supabase
-          .from('invoices')
-          .select('*, invoice_items(*)')
-          .eq('store_id', INITIAL_MOCK_STORE.id)
-          .neq('status', 'VOIDED')
-          .order('invoice_date', { ascending: false });
+        if (isSupabaseConfigured() && supabase && (typeof navigator === 'undefined' || navigator.onLine)) {
+          const { data, error } = await supabase
+            .from('invoices')
+            .select('*, invoice_items(*)')
+            .eq('store_id', activeStoreId)
+            .neq('status', 'CANCELLED')
+            .neq('status', 'VOIDED')
+            .or('is_converted.is.null,is_converted.eq.false')
+            .order('invoice_date', { ascending: false });
 
-        if (!error && data && data.length > 0) {
-          const formatted = data.map((inv: any) => ({
-            invoice_date: inv.invoice_date,
-            invoice_type: inv.invoice_type,
-            invoice_number: inv.invoice_number,
-            subtotal_paise: Number(inv.subtotal_paise || 0),
-            discount_paise: Number(inv.discount_paise || 0),
-            freight_charges_paise: Number(inv.freight_charges_paise || 0),
-            transport_charges_paise: Number(inv.transport_charges_paise || 0),
-            taxable_value_paise: Number(inv.taxable_value_paise || 0),
-            cgst_paise: Number(inv.cgst_paise || 0),
-            sgst_paise: Number(inv.sgst_paise || 0),
-            igst_paise: Number(inv.igst_paise || 0),
-            total_paise: Number(inv.total_paise || 0),
-            paid_amount_paise: Number(inv.paid_amount_paise || 0),
-            balance_amount_paise: Number(inv.balance_amount_paise || 0),
-            items: (inv.invoice_items || []).map((it: any) => ({
-              product_name: it.product_name || 'Item',
-              size_name: it.size_name || undefined,
-              category_name: it.category_name || 'General',
-              hsn_code: it.hsn_code || '8536',
-              quantity_billed: Number(it.quantity_billed || 1),
-              uom_code: it.uom_code || 'PCS',
-              taxable_value_paise: Number(it.taxable_value_paise || 0),
-              cgst_paise: Number(it.cgst_paise || 0),
-              sgst_paise: Number(it.sgst_paise || 0),
-              total_item_paise: Number(it.total_item_paise || 0),
-            })),
-          }));
-          setInvoices(formatted);
+          if (!error && Array.isArray(data)) {
+            if (!cancelled) setInvoices(data.map(mapInvoiceRow));
+            return;
+          }
         }
+        const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+        const filteredCached = (cached || []).filter(
+          (inv: any) => inv.status !== 'CANCELLED' && inv.status !== 'VOIDED' && !inv.is_converted
+        );
+        if (!cancelled) setInvoices(filteredCached.map(mapInvoiceRow));
       } catch (e) {
-        console.warn('Could not fetch invoices from Supabase, using local data:', e);
+        console.warn('Could not fetch invoices from Supabase, using offline cache:', e);
+        try {
+          const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+          const filteredCached = (cached || []).filter(
+            (inv: any) => inv.status !== 'CANCELLED' && inv.status !== 'VOIDED' && !inv.is_converted
+          );
+          if (!cancelled) setInvoices(filteredCached.map(mapInvoiceRow));
+        } catch {
+          if (!cancelled) setInvoices([]);
+        }
       } finally {
-        setIsLoading(false);
+        if (!cancelled) setIsLoading(false);
       }
     }
     fetchInvoices();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStoreId]);
 
   // Filtered Invoices
   const filteredInvoices = useMemo(() => {

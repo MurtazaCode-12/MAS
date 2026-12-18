@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
+import Decimal from 'decimal.js';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { 
   Plus, 
+  PlusCircle,
   Trash2, 
   Printer, 
   FileText, 
@@ -16,6 +18,8 @@ import {
   RotateCcw,
   Layers,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CheckCircle2,
   UserPlus,
   Clock,
@@ -34,6 +38,8 @@ import {
   Camera,
   Eye,
   Save,
+  Download,
+  BookOpen,
 } from 'lucide-react';
 import { 
   toPaise, 
@@ -75,6 +81,7 @@ import {
   clearActiveBillingDraft,
   getDuplicateBillingDraft,
   clearDuplicateBillingDraft,
+  getCachedServerInvoicesForOffline,
 } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { handleFormEnterNavigation, hasActiveNavigationOverlay } from '@/lib/enter-navigation';
@@ -109,6 +116,9 @@ import QuickCreateCustomerModal from '@/components/modals/QuickCreateCustomerMod
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 import { useMasterData } from '@/context/MasterDataContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useAuth } from '@/context/AuthContext';
+import BillSearchModal, { LoadedBillingInvoiceRecord } from '@/components/billing/BillSearchModal';
+import PinDeleteBillModal from '@/components/billing/PinDeleteBillModal';
 import CheckoutBillModal from '@/components/modals/CheckoutBillModal';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
 import KacchaReceiptModal from '@/components/modals/KacchaReceiptModal';
@@ -198,15 +208,15 @@ export const BillingLineRow = React.memo(function BillingLineRow({
   const variantLabel = [item.variantType, item.variantSize || item.sizeName].filter(Boolean).join(' • ');
 
   return (
-    <tr className="hover:bg-[#F1F5F9] h-[46px] border-b border-[#E2E8F0] text-[15px] transition-none">
-      <td className="py-2 px-2.5 text-center text-[#64748B] font-mono tabular-nums text-sm border-r border-[#E2E8F0]">
+    <tr className="hover:bg-[#F1F5F9] min-h-[46px] h-[46px] border-b border-[#E2E8F0] text-[16px] transition-none">
+      <td className="py-1.5 px-2 text-center text-[#475569] font-mono tabular-nums text-[15px] font-bold border-r border-[#E2E8F0]">
         {index + 1}
       </td>
-      <td className="py-2 px-3 font-medium text-[#0F172A] text-left border-r border-[#E2E8F0]">
+      <td className="py-1.5 px-3 font-semibold text-[#0F172A] text-left border-r border-[#E2E8F0]">
         <div className="flex items-center flex-wrap gap-1.5 leading-snug">
-          <span className="font-semibold text-[15px] text-[#0F172A]">{item.productName}</span>
+          <span className="font-bold text-[16.5px] text-[#0F172A]">{item.productName}</span>
           {variantLabel && (
-            <span className="bg-[#EFF6FF] text-[#2563EB] text-xs font-semibold px-2 py-0.5 rounded-full">
+            <span className="bg-[#EFF6FF] text-[#1D4ED8] border border-[#DBEAFE] text-xs font-bold px-2 py-0.5 rounded-full">
               {variantLabel}
             </span>
           )}
@@ -220,17 +230,17 @@ export const BillingLineRow = React.memo(function BillingLineRow({
           )}
         </div>
         {isTaxInvoice && item.hsnCode && (
-          <div className="text-[13px] text-[#475569] font-mono">
+          <div className="text-[12px] text-[#475569] font-mono">
             <span>HSN: {item.hsnCode}</span>
           </div>
         )}
       </td>
-      <td className="py-2 px-2.5 text-center border-r border-[#E2E8F0]">
-        <span className="bg-[#F8FAFC] border border-[#E2E8F0] text-[#0F172A] px-2 py-0.5 rounded-[4px] font-medium text-sm">
+      <td className="py-1.5 px-2 text-center border-r border-[#E2E8F0]">
+        <span className="bg-[#F8FAFC] border border-[#CBD5E1] text-[#0F172A] px-2 py-0.5 rounded-[4px] font-bold text-sm">
           {item.uomCode}
         </span>
       </td>
-      <td className="py-1.5 px-1.5 num-align font-semibold font-mono text-[15px] tabular-nums text-right border-r border-[#E2E8F0]">
+      <td className="py-1 px-1.5 num-align font-bold font-mono text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
         {onUpdateQty ? (
           <input
             ref={(el) => registerCellRef?.(index, 'qty', el)}
@@ -252,13 +262,13 @@ export const BillingLineRow = React.memo(function BillingLineRow({
               }
             }}
             aria-label={`Row ${index + 1} Qty`}
-            className="w-full max-w-[78px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#E2E8F0] font-mono text-[15px] tabular-nums font-semibold mas-focus-ring"
+            className="w-full max-w-[82px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#94A3B8] font-mono text-[16px] tabular-nums font-bold text-[#0F172A] mas-focus-ring"
           />
         ) : (
           item.quantity
         )}
       </td>
-      <td className="py-1.5 px-1.5 num-align font-mono font-medium text-[#0F172A] text-[15px] tabular-nums text-right border-r border-[#E2E8F0]">
+      <td className="py-1 px-1.5 num-align font-mono font-bold text-[#0F172A] text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
         {onUpdateRate ? (
           <input
             ref={(el) => registerCellRef?.(index, 'rate', el)}
@@ -275,14 +285,14 @@ export const BillingLineRow = React.memo(function BillingLineRow({
               }
             }}
             aria-label={`Row ${index + 1} Rate`}
-            className="w-full max-w-[100px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-2 border border-transparent hover:border-[#E2E8F0] font-mono text-[15px] tabular-nums font-semibold mas-focus-ring"
+            className="w-full max-w-[106px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-2 border border-transparent hover:border-[#94A3B8] font-mono text-[16px] tabular-nums font-bold text-[#0F172A] mas-focus-ring"
             title="Click or Enter to edit rate directly"
           />
         ) : (
           formatINR(item.unitRatePaise)
         )}
       </td>
-      <td className="py-1.5 px-1.5 num-align font-mono text-[15px] tabular-nums text-right border-r border-[#E2E8F0]">
+      <td className="py-1 px-1.5 num-align font-mono text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
         {onUpdateDiscount ? (
           <input
             ref={(el) => registerCellRef?.(index, 'disc', el)}
@@ -305,10 +315,10 @@ export const BillingLineRow = React.memo(function BillingLineRow({
               }
             }}
             aria-label={`Row ${index + 1} Discount`}
-            className="w-full max-w-[74px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#E2E8F0] font-mono text-[15px] tabular-nums font-semibold text-[#B45309] mas-focus-ring"
+            className="w-full max-w-[76px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#94A3B8] font-mono text-[16px] tabular-nums font-bold text-[#B45309] mas-focus-ring"
           />
         ) : item.discountPaise > 0 ? (
-          <span className="text-[#B45309] font-semibold tabular-nums">
+          <span className="text-[#B45309] font-bold tabular-nums">
             {item.discountType === 'FLAT' ? `₹${toRupees(item.discountPaise)}` : `${item.discountValue}%`}
           </span>
         ) : (
@@ -316,12 +326,12 @@ export const BillingLineRow = React.memo(function BillingLineRow({
         )}
       </td>
       {isTaxInvoice && (
-        <td className="py-2 px-2.5 num-align font-mono text-sm tabular-nums text-right text-[#475569] border-r border-[#E2E8F0]">
-          <div className="font-semibold text-[#0F172A] tabular-nums">{formatINR(itemTaxPaise, false)}</div>
+        <td className="py-1.5 px-2.5 num-align font-mono text-[15px] tabular-nums text-right text-[#475569] border-r border-[#E2E8F0]">
+          <div className="font-bold text-[#0F172A] tabular-nums">{formatINR(itemTaxPaise, false)}</div>
           <div className="text-xs text-[#64748B] tabular-nums">{item.gstRate}%</div>
         </td>
       )}
-      <td className="py-2 px-3 num-align font-mono font-bold text-[#0F172A] text-base tabular-nums text-right border-r border-[#E2E8F0]">
+      <td className="py-1.5 px-3 num-align font-mono font-extrabold text-[#0F172A] text-[17px] tabular-nums text-right border-r border-[#E2E8F0]">
         {formatINR(item.totalPaise)}
       </td>
       <td className="py-1.5 pl-2 pr-4 text-center">
@@ -454,6 +464,8 @@ const MobileLineItemCard = React.memo(function MobileLineItemCard({
 export default function BillingScreen() {
   const queryClient = useQueryClient();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const { profile, user } = useAuth();
   // Master Catalog Data (Global In-Memory Cache with Zero-Wait)
   const {
     products,
@@ -469,6 +481,17 @@ export default function BillingScreen() {
 
   // Staff Role & Permissions (RBAC)
   const { activeStaff, staffMembers, switchActiveStaff, hasPermission, hasModularPermission, canUsePaymentMode } = useStaffRole();
+  const operatorDisplayName = useMemo(
+    () =>
+      (
+        profile?.full_name ||
+        profile?.username ||
+        activeStaff?.name ||
+        user?.email?.split('@')[0] ||
+        ''
+      ).trim(),
+    [profile?.full_name, profile?.username, activeStaff?.name, user?.email]
+  );
   const [showOwnerPinModal, setShowOwnerPinModal] = useState(false);
   const [pendingPinAction, setPendingPinAction] = useState<{
     reason: string;
@@ -522,9 +545,6 @@ export default function BillingScreen() {
   const [showProductDropdown, setShowProductDropdown] = useState(false);
   const [dropdownIndex, setDropdownIndex] = useState(0);
 
-  // Cashier Payment calculation state
-  const [cashTenderedRupees, setCashTenderedRupees] = useState<string>('');
-
   // Modals state
   const [showCustomerModal, setShowCustomerModal] = useState(false);
   const [showQuickCreateCustomerModal, setShowQuickCreateCustomerModal] = useState(false);
@@ -538,6 +558,17 @@ export default function BillingScreen() {
   const [showQuickAddProductModal, setShowQuickAddProductModal] = useState(false);
   const [showHotkeysHelp, setShowHotkeysHelp] = useState(false);
   const [showScanBillModal, setShowScanBillModal] = useState(false);
+  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
+  const [editingInvoiceStatus, setEditingInvoiceStatus] = useState<string>('ACTIVE');
+  const [editingInvoiceIsConverted, setEditingInvoiceIsConverted] = useState<boolean>(false);
+  const [isSavedOnScreen, setIsSavedOnScreen] = useState<boolean>(false);
+  const [savedCycleTick, setSavedCycleTick] = useState<number>(0);
+  const [showBillSearchModal, setShowBillSearchModal] = useState<boolean>(false);
+  const [showPinDeleteModal, setShowPinDeleteModal] = useState<boolean>(false);
+  const [navLoading, setNavLoading] = useState<boolean>(false);
+  const justHydratedSavedRef = useRef<boolean>(false);
+  const hydratedEditQueryRef = useRef<string | null>(null);
+  const operatorInitRef = useRef<boolean>(false);
   const [waMultiModalData, setWaMultiModalData] = useState<{
     bill: BillPrintData;
     resolvedPartyId?: string;
@@ -704,6 +735,8 @@ export default function BillingScreen() {
   // Wholesale & Logistics State (Module 1, 2, 3)
   const [invoiceDiscountType, setInvoiceDiscountType] = useState<'PERCENT' | 'FLAT_RUPEES'>('PERCENT');
   const [invoiceDiscountValue, setInvoiceDiscountValue] = useState<number>(0);
+  const [discountPercentText, setDiscountPercentText] = useState<string>('');
+  const [discountRupeesText, setDiscountRupeesText] = useState<string>('');
   const [freightChargesRupees, setFreightChargesRupees] = useState<string>('');
   const savedTaxFreightGstRateRef = useRef<number>(18);
   const savedTaxTransportGstRateRef = useRef<number>(18);
@@ -718,6 +751,7 @@ export default function BillingScreen() {
   const [bookingStation, setBookingStation] = useState<string>('');
   const [dispatchMode, setDispatchMode] = useState<'ROAD' | 'COURIER' | 'TEMPO' | 'SELF_PICKUP'>('ROAD');
   const [packedBy, setPackedBy] = useState<string>('');
+  const [billRemarks, setBillRemarks] = useState<string>('');
   const [showLoadOrderModal, setShowLoadOrderModal] = useState<boolean>(false);
   const [salesOrderId, setSalesOrderId] = useState<string | undefined>(undefined);
   const [salesOrderNumber, setSalesOrderNumber] = useState<string | undefined>(undefined);
@@ -737,7 +771,6 @@ export default function BillingScreen() {
   const refUom = useRef<HTMLInputElement>(null);
   const refRate = useRef<HTMLInputElement>(null);
   const refDisc = useRef<HTMLInputElement>(null);
-  const refCashTendered = useRef<HTMLInputElement>(null);
   const refAdditionalDiscount = useRef<HTMLInputElement>(null);
   const refFreight = useRef<HTMLInputElement>(null);
   const refPackedByInput = useRef<HTMLInputElement>(null);
@@ -747,6 +780,7 @@ export default function BillingScreen() {
   // Synchronous Ref-Map for Desktop-Speed Row & Cell Focus (keyed by `${rowIndex}-${field}`)
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
   const isSubmittingCheckoutRef = useRef<boolean>(false);
+  const handleSaveOnlyRef = useRef<() => void>(() => {});
 
   const registerCellRef = useCallback(
     (rowIndex: number, field: BillingGridField, el: HTMLInputElement | null) => {
@@ -787,13 +821,7 @@ export default function BillingScreen() {
     return false;
   }, []);
 
-  const focusPaidAmountOrNext = useCallback(() => {
-    if (refCashTendered.current) {
-      refCashTendered.current.scrollIntoView({ block: 'nearest' });
-      refCashTendered.current.focus();
-      refCashTendered.current.select();
-      return;
-    }
+  const focusPackedByOrNext = useCallback(() => {
     if (focusPackedBy()) return;
     refCheckoutBtn.current?.focus();
   }, [focusPackedBy]);
@@ -811,8 +839,8 @@ export default function BillingScreen() {
       refFreight.current.select();
       return;
     }
-    focusPaidAmountOrNext();
-  }, [focusPaidAmountOrNext]);
+    focusPackedByOrNext();
+  }, [focusPackedByOrNext]);
 
   const handleDoubleEnterExit = useCallback(() => {
     // Minimum One Item Guard: If bill has 0 items, disable Double-Enter exit to footer completely
@@ -839,16 +867,30 @@ export default function BillingScreen() {
     return opts;
   }, [canUsePaymentMode]);
 
-  const packedByOptions: AutoCompleteOption[] = useMemo(
-    () =>
-      staffMembers.map((s) => ({
-        value: s.name,
-        label: s.name,
-        sublabel: s.role.replace('_', ' '),
-        keywords: `${s.name} ${s.role}`,
-      })),
-    [staffMembers]
-  );
+  const packedByOptions: AutoCompleteOption[] = useMemo(() => {
+    const map = new Map<string, AutoCompleteOption>();
+    if (operatorDisplayName) {
+      map.set(operatorDisplayName.toLowerCase(), {
+        value: operatorDisplayName,
+        label: operatorDisplayName,
+        sublabel: 'Logged-in User',
+        keywords: `${operatorDisplayName} current user`,
+      });
+    }
+    for (const s of staffMembers) {
+      if (!s.name) continue;
+      const key = s.name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          value: s.name,
+          label: s.name,
+          sublabel: s.role.replace('_', ' '),
+          keywords: `${s.name} ${s.role}`,
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [staffMembers, operatorDisplayName]);
 
   const activeProductUomOptions: AutoCompleteOption[] = useMemo(() => {
     if (!matchedProduct || !matchedProduct.tiers?.length) {
@@ -1053,6 +1095,7 @@ export default function BillingScreen() {
               if (chosenDraft.lrNumber) setLrNumber(chosenDraft.lrNumber);
               if (chosenDraft.vehicleNumber) setVehicleNumber(chosenDraft.vehicleNumber);
               if (chosenDraft.bookingStation) setBookingStation(chosenDraft.bookingStation);
+              if (chosenDraft.billRemarks) setBillRemarks(chosenDraft.billRemarks);
               setShowRestoredDraftBanner(true);
             } else {
               await clearActiveBillingDraft();
@@ -1117,6 +1160,7 @@ export default function BillingScreen() {
           lrNumber,
           vehicleNumber,
           bookingStation,
+          billRemarks,
         };
         const serialized = JSON.stringify(payload);
         if (serialized !== lastSerializedDraftRef.current) {
@@ -1129,7 +1173,7 @@ export default function BillingScreen() {
     }, 1000);
 
     return () => clearTimeout(timer);
-  }, [items, selectedParty, customerSearchQuery, invoiceDate, invoiceType, posMode, invoiceDiscountType, invoiceDiscountValue, freightChargesRupees, transportChargesRupees, applyFreightTransportGst, packingChargesRupees, transporterName, lrNumber, vehicleNumber, bookingStation]);
+  }, [items, selectedParty, customerSearchQuery, invoiceDate, invoiceType, posMode, invoiceDiscountType, invoiceDiscountValue, freightChargesRupees, transportChargesRupees, applyFreightTransportGst, packingChargesRupees, transporterName, lrNumber, vehicleNumber, bookingStation, billRemarks]);
 
   const activeMasterRatePaise = useMemo(() => {
     if (!matchedProduct) return 0;
@@ -1264,9 +1308,9 @@ export default function BillingScreen() {
   // Keep monthly plain Estimate Memo / Tax Invoice preview aligned once store loads on empty draft
   useEffect(() => {
     if (!isValidUUID(activeStoreId)) return;
-    if (items.length > 0) return;
+    if (items.length > 0 || isSavedOnScreen || editingInvoiceId) return;
     void generateNewInvoiceNumber(invoiceType, invoiceDate);
-  }, [activeStoreId, invoiceType, invoiceDate, items.length, generateNewInvoiceNumber]);
+  }, [activeStoreId, invoiceType, invoiceDate, items.length, isSavedOnScreen, editingInvoiceId, generateNewInvoiceNumber]);
 
   // --------------------------------------------------------------------------
   // Financial Computations for whole bill (using canonical invoice math engine)
@@ -1333,10 +1377,8 @@ export default function BillingScreen() {
     roundOffPaise: canonicalBill.roundOffPaise,
   };
 
-  const cashTenderedPaise = toPaise(cashTenderedRupees);
-  const clampedCashAppliedPaise = Math.min(cashTenderedPaise, roundedTotalPaise);
-  const changeReturnedPaise = cashTenderedPaise > roundedTotalPaise ? cashTenderedPaise - roundedTotalPaise : 0;
-  const balanceDuePaise = paymentMode === 'CREDIT' ? roundedTotalPaise : Math.max(0, roundedTotalPaise - clampedCashAppliedPaise);
+  const effectiveBillingPaidPaise = paymentMode === 'CREDIT' ? 0 : roundedTotalPaise;
+  const balanceDuePaise = Math.max(0, roundedTotalPaise - effectiveBillingPaidPaise);
 
   const isPartyNearOrOverCreditLimit = useMemo(() => {
     if (isCounterCashParty || !selectedParty) return false;
@@ -1364,12 +1406,16 @@ export default function BillingScreen() {
     router.push('/invoices');
   });
 
-  useHotkeys('f4', (e) => {
-    e.preventDefault();
-    lastEmptyEnterTimeRef.current = null;
-    exitArmedRef.current = false;
-    setShowCustomerOverlay(true);
-  });
+  useHotkeys(
+    'f4',
+    (e) => {
+      e.preventDefault();
+      lastEmptyEnterTimeRef.current = null;
+      exitArmedRef.current = false;
+      handleSaveOnlyRef.current();
+    },
+    { enableOnFormTags: true }
+  );
 
   useHotkeys('alt+v', (e) => {
     if (!showCustomerOverlay && !showItemOverlay) {
@@ -1473,6 +1519,11 @@ export default function BillingScreen() {
     if (items.length === 0) {
       setAlertMessage('Please add at least one item before saving.');
       setTimeout(() => setAlertMessage(null), 3000);
+      return;
+    }
+    if (isSavedOnScreen) {
+      setAlertMessage('Already saved. Edit any field to update, or click New for a fresh bill.');
+      setTimeout(() => setAlertMessage(null), 3500);
       return;
     }
     setShowSaveConfirmDialog(true);
@@ -1672,7 +1723,9 @@ export default function BillingScreen() {
         showQuickAddProductModal ||
         showHotkeysHelp ||
         showScanBillModal ||
-        showOwnerPinModal
+        showOwnerPinModal ||
+        showBillSearchModal ||
+        showPinDeleteModal
       ) {
         return;
       }
@@ -2050,6 +2103,13 @@ export default function BillingScreen() {
     lastEmptyEnterTimeRef.current = null;
     exitArmedRef.current = false;
     if (invoiceType === nextType) return;
+    if (editingInvoiceId) {
+      setAlertMessage(
+        'Cannot change document type while editing a saved bill. Click Create New for a new bill, or convert Estimate Memos from All Bills.'
+      );
+      setTimeout(() => setAlertMessage(null), 4500);
+      return;
+    }
     if (nextType === 'KACCHA_ESTIMATE' && !isModuleEnabled('estimate_memos')) {
       setAlertMessage('⚠️ Estimate Memo module is disabled for this organization.');
       setTimeout(() => setAlertMessage(null), 3500);
@@ -2390,11 +2450,35 @@ export default function BillingScreen() {
     setItems((prev) => prev.filter((_, i) => i !== index));
   }, []);
 
+  const isWalkInParty = useCallback(
+    (party?: CachedParty | null) => {
+      if (!party) return true;
+      if ((party as any).is_cash_counter) return true;
+      const code = (party.ac_code || party.code || '').trim();
+      const name = (party.name || '').trim();
+      return (
+        party.id === 'party-cash' ||
+        party.id === 'f0000000-0000-0000-0000-000000000003' ||
+        /^(CASH|COUNTER|CASH-COUNTER|CUST-CASH)$/i.test(code) ||
+        /counter\s*cash/i.test(name) ||
+        /^walk-?in\s+counter\s+customer$/i.test(name)
+      );
+    },
+    []
+  );
+
   const applyPartySelectionState = (party: CachedParty) => {
     setSelectedParty(party);
     setCustomerSearchQuery(party.name);
     setTransporterName(party.transport_name || party.logistics_details?.transporter_name || '');
     setBookingStation(party.booking_station || party.logistics_details?.booking_station || '');
+    if (!editingInvoiceId) {
+      if (isWalkInParty(party)) {
+        setPaymentMode('CASH');
+      } else if (canUsePaymentMode('CREDIT')) {
+        setPaymentMode('CREDIT');
+      }
+    }
     setShowCustomerDropdown(false);
     setShowCustomerModal(false);
   };
@@ -2407,7 +2491,345 @@ export default function BillingScreen() {
     }, 50);
   };
 
+  // Initialize Packed By from currently logged-in profile/staff dynamically
+  useEffect(() => {
+    if (!operatorInitRef.current && operatorDisplayName) {
+      operatorInitRef.current = true;
+      setPackedBy((prev) => (prev.trim() ? prev : operatorDisplayName));
+    }
+  }, [operatorDisplayName]);
+
+  // Flip "Saved" badge -> "Editing: DocNo" if user edits any field on an already-saved bill
+  useEffect(() => {
+    if (!editingInvoiceId && savedCycleTick === 0) return;
+    if (justHydratedSavedRef.current) {
+      justHydratedSavedRef.current = false;
+      return;
+    }
+    setIsSavedOnScreen(false);
+  }, [
+    editingInvoiceId,
+    savedCycleTick,
+    items,
+    selectedParty.id,
+    invoiceDate,
+    paymentMode,
+    invoiceDiscountType,
+    invoiceDiscountValue,
+    freightChargesRupees,
+    transportChargesRupees,
+    packingChargesRupees,
+    transporterName,
+    packedBy,
+    billRemarks,
+  ]);
+
+  const loadSavedInvoiceIntoBilling = useCallback(
+    (bill: LoadedBillingInvoiceRecord, bannerMsg?: string) => {
+      const targetParty =
+        parties.find((p) => p.id === bill.party_id) ||
+        (bill.party?.id
+          ? ({
+              ...COUNTER_CASH_PARTY,
+              id: bill.party.id,
+              store_id: bill.store_id,
+              name: bill.party.name || bill.party_name || 'Customer',
+              area_name: bill.party.area || undefined,
+              district_name: bill.party.district || undefined,
+              phone: bill.party.phone || undefined,
+              gstin: bill.party.gstin || undefined,
+              is_cash_counter: false,
+            } as CachedParty)
+          : resolvedCounterCashParty);
+
+      const isTax = bill.invoice_type === 'PAKKA_GST';
+      const rawItems = Array.isArray(bill.invoice_items) ? bill.invoice_items : [];
+      const mappedItems: BilledLineItem[] = rawItems.map((it: any) => {
+        const qty = Number(it.quantity_billed ?? it.quantity ?? 1) || 1;
+        const unitRate = Number(it.unit_rate_paise ?? 0);
+        const gstRate = isTax ? Number(it.gst_rate ?? 0) : 0;
+        const discType: 'PERCENT' | 'FLAT' = it.discount_type === 'FLAT' ? 'FLAT' : 'PERCENT';
+        const discVal =
+          discType === 'FLAT'
+            ? Number(it.discount_value ?? (it.discount_paise ? toRupees(it.discount_paise) : 0))
+            : Number(it.discount_value ?? it.discount_percent ?? 0);
+        const fin = calculateItemFinancials({
+          quantity: qty,
+          unitRatePaise: unitRate,
+          discountType: discType,
+          discountValue: discVal,
+          gstRate,
+          isInterState: Boolean((it.igst_paise || 0) > 0),
+        });
+        return {
+          productId: String(it.product_id || ''),
+          sizeId: it.size_id || undefined,
+          variantId: it.variant_id || undefined,
+          itemCode: it.item_code || undefined,
+          variantCode: it.variant_code || undefined,
+          productName: String(it.product_name || it.description || 'Item'),
+          sku: String(it.sku || it.variant_code || it.item_code || ''),
+          hsnCode: it.hsn_code || undefined,
+          uomId: String(it.uom_id || getUomIdByCode('PCS')),
+          uomCode: String(it.uom_code || 'PCS'),
+          tierLevel: Number(it.tier_level || 1),
+          conversionMultiplier: Number(it.conversion_multiplier || 1),
+          quantity: qty,
+          baseQuantityDeducted: Number(it.base_quantity_deducted ?? qty * Number(it.conversion_multiplier || 1)),
+          unitRatePaise: unitRate,
+          discountType: discType,
+          discountValue: discVal,
+          discountPercent: discType === 'PERCENT' ? discVal : 0,
+          discountPaise: fin.discountPaise,
+          taxablePaise: isTax ? Number(it.taxable_value_paise ?? fin.taxableValuePaise) : fin.taxableValuePaise,
+          gstRate,
+          cgstPaise: isTax ? Number(it.cgst_paise ?? fin.cgstPaise) : 0,
+          sgstPaise: isTax ? Number(it.sgst_paise ?? fin.sgstPaise) : 0,
+          igstPaise: isTax ? Number(it.igst_paise ?? fin.igstPaise) : 0,
+          totalPaise: Number(it.total_item_paise ?? it.total_paise ?? fin.totalPaise),
+        };
+      });
+
+      const repaired = repairCartLineItems(mappedItems, products, false);
+
+      justHydratedSavedRef.current = true;
+      setSavedCycleTick((t) => t + 1);
+      setEditingInvoiceId(bill.id);
+      setEditingInvoiceStatus(bill.status || 'ACTIVE');
+      setEditingInvoiceIsConverted(Boolean(bill.is_converted));
+      setIsSavedOnScreen(true);
+      setLastSavedBillData(null);
+
+      setInvoiceType(isTax ? 'PAKKA_GST' : 'KACCHA_ESTIMATE');
+      setInvoiceNumber(bill.invoice_number);
+      setInvoiceDate(String(bill.invoice_date || '').slice(0, 10) || new Date().toISOString().split('T')[0]);
+      setPaymentMode((bill.payment_mode as any) || (isWalkInParty(targetParty) ? 'CASH' : 'CREDIT'));
+      setPosMode((bill.billing_mode as any) || 'RETAIL');
+      setSelectedParty(targetParty);
+      setCustomerSearchQuery(targetParty.name);
+
+      const discType = bill.additional_discount_type === 'FLAT' ? 'FLAT_RUPEES' : 'PERCENT';
+      setInvoiceDiscountType(discType);
+      setInvoiceDiscountValue(
+        discType === 'FLAT_RUPEES'
+          ? Number(bill.additional_discount_value || (bill.additional_discount_paise ? toRupees(bill.additional_discount_paise) : 0))
+          : Number(bill.additional_discount_value || 0)
+      );
+      setFreightChargesRupees(
+        bill.freight_charges_paise && Number(bill.freight_charges_paise) > 0
+          ? String(toRupees(Number(bill.freight_charges_paise)))
+          : ''
+      );
+      setTransportChargesRupees(
+        bill.transport_charges_paise && Number(bill.transport_charges_paise) > 0
+          ? String(toRupees(Number(bill.transport_charges_paise)))
+          : ''
+      );
+      setPackingChargesRupees(
+        bill.packing_charges_paise && Number(bill.packing_charges_paise) > 0
+          ? String(toRupees(Number(bill.packing_charges_paise)))
+          : ''
+      );
+      if (isTax) {
+        const fGst = Number(bill.freight_gst_rate ?? 0);
+        const tGst = Number(bill.transport_gst_rate ?? 0);
+        setFreightGstRate(fGst);
+        setTransportGstRate(tGst);
+        setApplyFreightTransportGst(fGst > 0 || tGst > 0);
+      } else {
+        setFreightGstRate(0);
+        setTransportGstRate(0);
+        setApplyFreightTransportGst(false);
+      }
+      setTransporterName(bill.transport_name || bill.transporter_name || targetParty.transport_name || '');
+      setBookingStation(bill.booking_station || targetParty.booking_station || '');
+      setLrNumber(bill.lr_number || '');
+      setPackedBy(bill.packed_by || operatorDisplayName);
+      setBillRemarks(bill.notes || '');
+      setItems(repaired);
+      setShowBillSearchModal(false);
+      setLastSavedBillMeta({ partyId: targetParty.id, invoiceId: bill.id });
+
+      if (bannerMsg) {
+        setAlertMessage(bannerMsg);
+        setTimeout(() => setAlertMessage(null), 3500);
+      }
+    },
+    [parties, products, resolvedCounterCashParty, operatorDisplayName, isWalkInParty]
+  );
+
+  const handleNavigateSavedBill = async (direction: 'PREV' | 'NEXT') => {
+    if (navLoading || !activeStoreId) return;
+    setNavLoading(true);
+    try {
+      const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
+      let targetBill: LoadedBillingInvoiceRecord | null = null;
+
+      if (isOnline && supabase) {
+        const { data: listRows, error } = await supabase
+          .from('invoices')
+          .select('id, invoice_number, invoice_date, created_at')
+          .eq('store_id', activeStoreId)
+          .neq('status', 'CANCELLED')
+          .neq('status', 'VOIDED')
+          .order('invoice_date', { ascending: true })
+          .order('created_at', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(500);
+
+        if (!error && Array.isArray(listRows) && listRows.length > 0) {
+          let targetIdx = -1;
+          if (!editingInvoiceId) {
+            targetIdx = direction === 'PREV' ? listRows.length - 1 : -1;
+          } else {
+            const curIdx = listRows.findIndex((r: any) => r.id === editingInvoiceId);
+            if (curIdx === -1) {
+              targetIdx = direction === 'PREV' ? listRows.length - 1 : -1;
+            } else {
+              targetIdx = direction === 'PREV' ? curIdx - 1 : curIdx + 1;
+            }
+          }
+
+          if (targetIdx < 0 || targetIdx >= listRows.length) {
+            setAlertMessage(
+              direction === 'PREV' ? 'Reached the oldest saved bill.' : 'Already on the newest saved bill.'
+            );
+            setTimeout(() => setAlertMessage(null), 2500);
+            return;
+          }
+
+          const targetId = (listRows[targetIdx] as any).id;
+          const { data: fullBill, error: detailErr } = await supabase
+            .from('invoices')
+            .select(
+              '*, party:parties(id, name, area, district, phone, gstin), invoice_items(*)'
+            )
+            .eq('store_id', activeStoreId)
+            .eq('id', targetId)
+            .maybeSingle();
+
+          if (detailErr || !fullBill) {
+            setAlertMessage(detailErr ? formatUserError(detailErr).message : 'Could not load saved bill.');
+            setTimeout(() => setAlertMessage(null), 3500);
+            return;
+          }
+          targetBill = fullBill as unknown as LoadedBillingInvoiceRecord;
+        }
+      }
+
+      if (!targetBill) {
+        const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+        const sorted = (cached || [])
+          .filter((inv: any) => inv?.status !== 'CANCELLED' && inv?.status !== 'VOIDED')
+          .sort((a: any, b: any) => {
+            const dCmp = String(a.invoice_date || '').localeCompare(String(b.invoice_date || ''));
+            if (dCmp !== 0) return dCmp;
+            return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+          });
+
+        if (sorted.length === 0) {
+          setAlertMessage('No saved bills available yet.');
+          setTimeout(() => setAlertMessage(null), 2500);
+          return;
+        }
+
+        let targetIdx = -1;
+        if (!editingInvoiceId) {
+          targetIdx = direction === 'PREV' ? sorted.length - 1 : -1;
+        } else {
+          const curIdx = sorted.findIndex((r: any) => r.id === editingInvoiceId);
+          targetIdx = curIdx === -1 ? (direction === 'PREV' ? sorted.length - 1 : -1) : direction === 'PREV' ? curIdx - 1 : curIdx + 1;
+        }
+
+        if (targetIdx < 0 || targetIdx >= sorted.length) {
+          setAlertMessage(
+            direction === 'PREV' ? 'Reached the oldest cached bill.' : 'Already on the newest bill.'
+          );
+          setTimeout(() => setAlertMessage(null), 2500);
+          return;
+        }
+        targetBill = sorted[targetIdx] as LoadedBillingInvoiceRecord;
+      }
+
+      if (targetBill) {
+        loadSavedInvoiceIntoBilling(
+          targetBill,
+          `Loaded ${targetBill.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${targetBill.invoice_number}`
+        );
+      }
+    } catch (err) {
+      setAlertMessage(formatUserError(err).message);
+      setTimeout(() => setAlertMessage(null), 3500);
+    } finally {
+      setNavLoading(false);
+    }
+  };
+
+  // Support /?edit=<invoiceId> navigation from /invoices
+  useEffect(() => {
+    const editId =
+      searchParams?.get('edit') ||
+      (typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('edit') : null);
+    if (!editId || !activeStoreId || hydratedEditQueryRef.current === editId) return;
+    hydratedEditQueryRef.current = editId;
+
+    let cancelled = false;
+    const loadForEdit = async () => {
+      setNavLoading(true);
+      try {
+        const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
+        if (isOnline && supabase) {
+          const { data: fullBill, error } = await supabase
+            .from('invoices')
+            .select(
+              '*, party:parties(id, name, area, district, phone, gstin), invoice_items(*)'
+            )
+            .eq('store_id', activeStoreId)
+            .eq('id', editId)
+            .maybeSingle();
+          if (!error && fullBill && !cancelled) {
+            loadSavedInvoiceIntoBilling(
+              fullBill as unknown as LoadedBillingInvoiceRecord,
+              `Editing ${(fullBill as any).invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${(fullBill as any).invoice_number}`
+            );
+            return;
+          }
+        }
+        const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+        const found = (cached || []).find((inv: any) => inv?.id === editId);
+        if (found && !cancelled) {
+          loadSavedInvoiceIntoBilling(found as LoadedBillingInvoiceRecord);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAlertMessage(formatUserError(err).message);
+          setTimeout(() => setAlertMessage(null), 4000);
+        }
+      } finally {
+        if (!cancelled) setNavLoading(false);
+      }
+    };
+    void loadForEdit();
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams, activeStoreId, loadSavedInvoiceIntoBilling]);
+
   const handleResetBill = async () => {
+    setEditingInvoiceId(null);
+    setEditingInvoiceStatus('ACTIVE');
+    setEditingInvoiceIsConverted(false);
+    setIsSavedOnScreen(false);
+    setSavedCycleTick(0);
+    justHydratedSavedRef.current = false;
+    setShowPakkaModal(false);
+    setShowKacchaModal(false);
+    setShowCheckoutModal(false);
+    setShowCustomerOverlay(false);
+    setShowItemOverlay(false);
+    setActivePrintData(null);
+    setLastSavedBillData(null);
+    setLastSavedBillMeta(null);
     setItems([]);
     setSearchQuery('');
     setMatchedProduct(null);
@@ -2416,13 +2838,21 @@ export default function BillingScreen() {
     setDrilldownStep('NONE');
     setDrilldownCategory(null);
     setDrilldownProduct(null);
-    setCashTenderedRupees('');
+    setEntryQty('1');
+    setEntryRatePaise(0);
+    setIsEntryRateManuallyEdited(false);
+    setEntryDiscType('PERCENT');
+    setEntryDiscValue('0');
+    setEntryDiscPct('0');
+    setPaymentMode('CASH');
     void generateNewInvoiceNumber(invoiceType);
     setSelectedParty(resolvedCounterCashParty);
-    setCustomerSearchQuery(resolvedCounterCashParty.name);
+    setCustomerSearchQuery('');
     setShowCustomerDropdown(false);
     setInvoiceDiscountType('PERCENT');
     setInvoiceDiscountValue(0);
+    setDiscountPercentText('');
+    setDiscountRupeesText('');
     setFreightChargesRupees('');
     setTransportChargesRupees('');
     setPackingChargesRupees('');
@@ -2441,11 +2871,15 @@ export default function BillingScreen() {
     setBookingStation('');
     setDispatchMode('ROAD');
     setPackedBy('');
+    setBillRemarks('');
     setSalesOrderId(undefined);
     setSalesOrderNumber(undefined);
     setLastSoldInfo(null);
     await clearActiveBillingDraft();
     setShowRestoredDraftBanner(false);
+    if (typeof window !== 'undefined' && window.location.search.includes('edit=')) {
+      router.replace('/');
+    }
     setTimeout(() => {
       refCustomer.current?.focus();
       refCustomer.current?.select();
@@ -2607,7 +3041,7 @@ export default function BillingScreen() {
         : selectedParty?.area_name);
 
     const effectiveTransportName = transporterName.trim() || undefined;
-    const effectivePaidPaise = paymentMode === 'CREDIT' ? 0 : clampedCashAppliedPaise;
+    const effectivePaidPaise = paymentMode === 'CREDIT' ? 0 : roundedTotalPaise;
 
     return {
       invoiceNumber,
@@ -2667,15 +3101,13 @@ export default function BillingScreen() {
       totalPaise: roundedTotalPaise,
       paymentMode,
       paidPaise: effectivePaidPaise,
-      cashTenderedPaise,
-      changeReturnedPaise,
       balanceDuePaise,
       transporterName: effectiveTransportName,
       transportName: effectiveTransportName,
       lrNumber: lrNumber || undefined,
       vehicleNumber: vehicleNumber || undefined,
       dispatchMode: dispatchMode || undefined,
-      packedBy: packedBy || undefined,
+      packedBy: packedBy || operatorDisplayName || undefined,
     };
   };
 
@@ -2808,7 +3240,7 @@ export default function BillingScreen() {
       refSearch.current?.focus();
       return;
     }
-    setActivePrintData(null);
+    setActivePrintData(isSavedOnScreen && lastSavedBillData ? lastSavedBillData : null);
     setShowPakkaModal(true);
   };
 
@@ -2820,26 +3252,196 @@ export default function BillingScreen() {
     });
   };
 
+  useEffect(() => {
+    if (!invoiceDiscountValue || invoiceDiscountValue <= 0) {
+      setDiscountPercentText('');
+      setDiscountRupeesText('');
+      return;
+    }
+    if (invoiceDiscountType === 'PERCENT') {
+      const pctStr = new Decimal(invoiceDiscountValue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toString();
+      const rsStr =
+        itemsNetSubtotalPaise > 0
+          ? new Decimal(itemsNetSubtotalPaise)
+              .mul(invoiceDiscountValue)
+              .div(10000)
+              .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+              .toFixed(2)
+          : '';
+      setDiscountPercentText(pctStr);
+      setDiscountRupeesText(rsStr);
+    } else {
+      const rsStr = new Decimal(invoiceDiscountValue).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toString();
+      const pctStr =
+        itemsNetSubtotalPaise > 0
+          ? new Decimal(invoiceDiscountValue)
+              .mul(10000)
+              .div(itemsNetSubtotalPaise)
+              .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+              .toString()
+          : '';
+      setDiscountRupeesText(rsStr);
+      setDiscountPercentText(pctStr);
+    }
+  }, [invoiceDiscountType, invoiceDiscountValue, itemsNetSubtotalPaise]);
+
+  const handleDiscountPercentChange = (raw: string) => {
+    setDiscountPercentText(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setInvoiceDiscountType('PERCENT');
+      setInvoiceDiscountValue(0);
+      setDiscountRupeesText('');
+      return;
+    }
+    try {
+      const dec = new Decimal(trimmed);
+      const clamped = Decimal.max(0, Decimal.min(100, dec)).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+      const pctNum = clamped.toNumber();
+      setInvoiceDiscountType('PERCENT');
+      setInvoiceDiscountValue(pctNum);
+      if (itemsNetSubtotalPaise > 0 && pctNum > 0) {
+        setDiscountRupeesText(
+          new Decimal(itemsNetSubtotalPaise)
+            .mul(clamped)
+            .div(10000)
+            .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+            .toFixed(2)
+        );
+      } else {
+        setDiscountRupeesText('');
+      }
+    } catch {
+      // Ignore intermediate invalid keystroke
+    }
+  };
+
+  const handleDiscountRupeesChange = (raw: string) => {
+    setDiscountRupeesText(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setInvoiceDiscountType('FLAT_RUPEES');
+      setInvoiceDiscountValue(0);
+      setDiscountPercentText('');
+      return;
+    }
+    try {
+      const dec = new Decimal(trimmed);
+      const clamped = Decimal.max(0, dec).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+      const rsNum = clamped.toNumber();
+      setInvoiceDiscountType('FLAT_RUPEES');
+      setInvoiceDiscountValue(rsNum);
+      if (itemsNetSubtotalPaise > 0 && rsNum > 0) {
+        setDiscountPercentText(
+          clamped.mul(10000).div(itemsNetSubtotalPaise).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toString()
+        );
+      } else {
+        setDiscountPercentText('');
+      }
+    } catch {
+      // Ignore intermediate invalid keystroke
+    }
+  };
+
+  const handleDownloadDirectPdf = () => {
+    const targetBill =
+      (isSavedOnScreen || items.length === 0) && lastSavedBillData
+        ? lastSavedBillData
+        : items.length > 0
+          ? buildPrintData()
+          : null;
+    if (!targetBill) {
+      setAlertMessage('Add at least one item before downloading PDF.');
+      setTimeout(() => setAlertMessage(null), 3500);
+      refSearch.current?.focus();
+      return;
+    }
+    const pdfFormat = targetBill.invoiceType === 'PAKKA_GST' ? 'A4' : 'MEMO_100x148';
+    const blob = generateInvoicePdfBlob(targetBill, activeStore, selectedParty, pdfFormat);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const prefix = targetBill.invoiceType === 'PAKKA_GST' ? 'TaxInvoice' : 'EstimateMemo';
+    const safeNo = String(targetBill.invoiceNumber || 'Document').replace(/[^A-Za-z0-9_-]/g, '_');
+    a.download = `${prefix}_${safeNo}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    setAlertMessage(`✓ Downloaded ${prefix}_${safeNo}.pdf`);
+    setTimeout(() => setAlertMessage(null), 3000);
+  };
+
+  const handlePrintCurrentAction = () => {
+    const cfg = loadWorkstationPrinterConfig();
+    const targetFormat: PrintPaperFormat =
+      invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
+    if ((isSavedOnScreen || items.length === 0) && lastSavedBillData) {
+      void dispatchBillPrint(lastSavedBillData, targetFormat, true);
+      return;
+    }
+    validateBeforeBillAction(() => {
+      const autoPaid = paymentMode === 'CREDIT' ? 0 : roundedTotalPaise;
+      void handleConfirmAndPrint(paymentMode, autoPaid, targetFormat);
+    });
+  };
+
+  const handleModifyAction = () => {
+    if (editingInvoiceId && !editingInvoiceIsConverted) {
+      setIsSavedOnScreen(false);
+      if (items.length > 0) {
+        focusGridCell(0, 'qty');
+      } else {
+        refSearch.current?.focus();
+      }
+      setAlertMessage(`Editing ${invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${invoiceNumber}`);
+      setTimeout(() => setAlertMessage(null), 3000);
+      return;
+    }
+    setShowBillSearchModal(true);
+  };
+
+  const handleOpenSelectedPartyLedger = () => {
+    const path =
+      !isCounterCashParty && selectedParty?.id
+        ? `/ledgers/customer?party=${encodeURIComponent(selectedParty.id)}`
+        : '/ledgers/customer';
+    router.push(path);
+  };
+
   const handleSaveOnly = () => {
+    if (isSavedOnScreen) {
+      setAlertMessage('Already saved. Edit any field to update, or click New for a fresh bill.');
+      setTimeout(() => setAlertMessage(null), 3500);
+      return;
+    }
     validateBeforeBillAction(() => {
       const cfg = loadWorkstationPrinterConfig();
       const defaultTarget: PrintPaperFormat =
         invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
-      void handleConfirmAndPrint(paymentMode, cashTenderedPaise, defaultTarget, {
+      const autoPaid = paymentMode === 'CREDIT' ? 0 : roundedTotalPaise;
+      void handleConfirmAndPrint(paymentMode, autoPaid, defaultTarget, {
         skipPrint: true,
+        openPreviewAfterSave: true,
       });
     });
   };
+  handleSaveOnlyRef.current = handleSaveOnly;
 
   const handleConfirmAndPrint = async (
     mode: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER',
     tenderedPaise: number,
     target: PrintPaperFormat,
-    options?: { skipPrint?: boolean }
+    options?: { skipPrint?: boolean; openPreviewAfterSave?: boolean }
   ) => {
     if (isSubmittingCheckoutRef.current) return;
     isSubmittingCheckoutRef.current = true;
     try {
+      if (isSavedOnScreen) {
+        setAlertMessage('Already saved. Edit any field to update, or click New for a fresh bill.');
+        setTimeout(() => setAlertMessage(null), 3500);
+        return;
+      }
       if (isReadOnlyLicense) {
         setAlertMessage('⚠️ Organization license is suspended/expired. Operating in Read-Only Mode.');
         setTimeout(() => setAlertMessage(null), 4000);
@@ -2853,7 +3455,6 @@ export default function BillingScreen() {
         return;
       }
       setPaymentMode(mode);
-    setCashTenderedRupees(toRupees(tenderedPaise).toString());
 
     const isTax = invoiceType === 'PAKKA_GST';
     const canonicalCommitted = calculateCanonicalInvoice({
@@ -2997,9 +3598,10 @@ export default function BillingScreen() {
       lr_number: lrNumber || null,
       vehicle_number: vehicleNumber || null,
       dispatch_mode: dispatchMode || 'ROAD',
-      packed_by: packedBy || null,
+      packed_by: packedBy || operatorDisplayName || null,
+      notes: billRemarks.trim(),
       sales_order_id: salesOrderId || null,
-      created_by: activeStaff?.username || activeStaff?.name || 'owner',
+      created_by: operatorDisplayName || 'Staff',
       salesman_id: activeStaff?.id || null,
       salesperson_id: selectedParty?.salesperson_id || selectedParty?.default_salesman_id || null,
       salesperson_name: selectedParty?.salesperson_name || null,
@@ -3111,6 +3713,89 @@ export default function BillingScreen() {
 
     const isOnline = typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured();
 
+    // If editing an existing saved bill on server, invoke update_invoice_atomic instead of creating a duplicate
+    if (editingInvoiceId) {
+      if (editingInvoiceIsConverted) {
+        setShowCheckoutModal(false);
+        setAlertMessage('Cannot modify an Estimate Memo that has already been converted to a Tax Invoice.');
+        setTimeout(() => setAlertMessage(null), 5000);
+        return;
+      }
+      if (!isOnline || !supabase) {
+        setShowCheckoutModal(false);
+        setAlertMessage('Internet connection required to update an already-saved bill.');
+        setTimeout(() => setAlertMessage(null), 5000);
+        return;
+      }
+
+      const updatePayload = {
+        ...payload,
+        invoice_id: editingInvoiceId,
+        id: editingInvoiceId,
+      };
+      const { data: updData, error: updErr } = await supabase.rpc('update_invoice_atomic', {
+        p_payload: updatePayload,
+      });
+      if (updErr) {
+        setShowCheckoutModal(false);
+        setAlertMessage(`⛔ ${formatUserError(updErr).message}`);
+        setTimeout(() => setAlertMessage(null), 7000);
+        return;
+      }
+      if (updData && typeof updData === 'object' && 'success' in updData && !(updData as any).success) {
+        setShowCheckoutModal(false);
+        setAlertMessage(`⛔ ${(updData as any).message || 'Failed to update saved bill.'}`);
+        setTimeout(() => setAlertMessage(null), 6500);
+        return;
+      }
+
+      const updNumber = (updData as any)?.invoice_number || invoiceNumber;
+      const updTotalPaise = Number((updData as any)?.total_paise ?? commitTotalPaise);
+      const updPaidPaise = Number((updData as any)?.paid_amount_paise ?? actualPaidPaise);
+      const updBalPaise = Number((updData as any)?.balance_amount_paise ?? Math.max(0, updTotalPaise - updPaidPaise));
+
+      await syncAccountingState(queryClient, payload.store_id, {
+        partyId: payload.party_id,
+        scope: 'INVOICE_SAVED',
+      });
+
+      const printData: BillPrintData = {
+        ...buildPrintData(),
+        invoiceNumber: updNumber,
+        totalPaise: updTotalPaise,
+        paidPaise: updPaidPaise,
+        balanceDuePaise: updBalPaise,
+      };
+      await clearActiveBillingDraft();
+
+      justHydratedSavedRef.current = true;
+      setSavedCycleTick((t) => t + 1);
+      setInvoiceNumber(updNumber);
+      setIsSavedOnScreen(true);
+      setActivePrintData(printData);
+      setLastSavedBillData(printData);
+      setLastSavedBillMeta({
+        partyId: effectiveParty.id,
+        invoiceId: editingInvoiceId,
+      });
+      setShowCheckoutModal(false);
+      setShowRestoredDraftBanner(false);
+      setAlertMessage(`✓ Updated ${isTax ? 'Tax Invoice' : 'Estimate Memo'} #${updNumber}`);
+      setTimeout(() => setAlertMessage(null), 4000);
+
+      if (options?.openPreviewAfterSave) {
+        setShowPakkaModal(true);
+      }
+
+      if (!options?.skipPrint) {
+        const printed = await dispatchBillPrint(printData, target);
+        if (!printed && (target === 'THERMAL_80MM' || target === 'THERMAL_58MM')) {
+          setShowKacchaModal(true);
+        }
+      }
+      return;
+    }
+
     let fkCheck = await isEntityQueuedInSyncQueue(payload.store_id, {
       partyId: isValidUUID(payload.party_id) ? payload.party_id : undefined,
       productIds: referencedProductIds,
@@ -3148,6 +3833,7 @@ export default function BillingScreen() {
 
     // If online, immediately sync to Supabase so it surfaces in Master Register, Daily Pulse and Customer Ledger
     let finalSyncedNumber = payload.invoice_number;
+    let finalSyncedInvoiceId: string | null = null;
     if (isOnline) {
       try {
         const syncResult = await syncPendingInvoices(true, payload.store_id);
@@ -3166,7 +3852,21 @@ export default function BillingScreen() {
           setAlertMessage(`⚠️ Bill saved locally, but cloud sync failed: ${cleanErrMsg}`);
           setTimeout(() => setAlertMessage(null), 6000);
         } else if (syncResult.synced > 0) {
-          finalSyncedNumber = syncResult.syncedInvoices?.[0]?.server_invoice_number || payload.invoice_number;
+          const matchedSynced = syncResult.syncedInvoices?.[0];
+          finalSyncedNumber = matchedSynced?.server_invoice_number || payload.invoice_number;
+          if (matchedSynced?.invoice_id && isValidUUID(matchedSynced.invoice_id)) {
+            finalSyncedInvoiceId = matchedSynced.invoice_id;
+          } else if (supabase && payload.idempotency_key) {
+            const { data: lookupInv } = await supabase
+              .from('invoices')
+              .select('id')
+              .eq('store_id', payload.store_id)
+              .eq('idempotency_key', payload.idempotency_key)
+              .maybeSingle();
+            if (lookupInv?.id && isValidUUID(lookupInv.id)) {
+              finalSyncedInvoiceId = lookupInv.id;
+            }
+          }
           await syncAccountingState(queryClient, payload.store_id, {
             partyId: payload.party_id,
             scope: 'INVOICE_SAVED',
@@ -3244,34 +3944,40 @@ export default function BillingScreen() {
       ...buildPrintData(),
       invoiceNumber: finalSyncedNumber,
       balanceDuePaise: actualBalPaise,
-      cashTenderedPaise: mode === 'CREDIT' ? 0 : (actualTendered || actualPaidPaise),
-      changeReturnedPaise: changePaise,
+      paidPaise: actualPaidPaise,
     };
+    await clearActiveBillingDraft();
+
+    // Keep the saved bill visible on screen (do NOT auto-reset); switch into Saved state
+    justHydratedSavedRef.current = true;
+    setSavedCycleTick((t) => t + 1);
     setActivePrintData(printData);
     setLastSavedBillData(printData);
     setLastSavedBillMeta({
       partyId: effectiveParty.id,
-      invoiceId: idempotencyKey,
+      invoiceId: finalSyncedInvoiceId || idempotencyKey,
     });
     setShowCheckoutModal(false);
-    await handleResetBill();
+    setInvoiceNumber(finalSyncedNumber);
+    if (finalSyncedInvoiceId) {
+      setEditingInvoiceId(finalSyncedInvoiceId);
+      setEditingInvoiceStatus('ACTIVE');
+      setEditingInvoiceIsConverted(false);
+    }
+    setIsSavedOnScreen(true);
+    setShowRestoredDraftBanner(false);
+
+    if (options?.openPreviewAfterSave) {
+      setShowPakkaModal(true);
+    }
 
     if (options?.skipPrint) {
-      setTimeout(() => {
-        refCustomer.current?.focus();
-        refCustomer.current?.select();
-      }, 80);
       return;
     }
 
     const printed = await dispatchBillPrint(printData, target);
     if (!printed && (target === 'THERMAL_80MM' || target === 'THERMAL_58MM')) {
       setShowKacchaModal(true);
-    } else {
-      setTimeout(() => {
-        refCustomer.current?.focus();
-        refCustomer.current?.select();
-      }, 80);
     }
     } finally {
       isSubmittingCheckoutRef.current = false;
@@ -3642,7 +4348,7 @@ export default function BillingScreen() {
           ),
         })
       }
-      className="flex-1 min-h-0 flex flex-col bg-[#F8FAFC] text-[#0F172A] w-full max-w-full overflow-x-clip lg:h-full lg:overflow-hidden pb-[calc(140px+env(safe-area-inset-bottom))] md:pb-0 text-xs"
+      className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#F8FAFC] text-[#0F172A] w-full max-w-full text-xs"
     >
       {/* Executive Daily Pulse Bar */}
       <DailyCashPulse />
@@ -3757,84 +4463,40 @@ export default function BillingScreen() {
         </div>
       )}
 
-      {/* Post-Save Quick Dispatch Strip (WhatsApp Alt+W | Email Alt+M | PDF/Reprint) */}
-      {lastSavedBillData && !showPakkaModal && !showKacchaModal && (
-        <div className="bg-emerald-50 border-b border-emerald-300 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs select-none no-print">
-          <div className="flex items-center space-x-2 text-emerald-900">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>
-              Last Saved: <strong className="font-mono">{lastSavedBillData.invoiceNumber}</strong> &bull;{' '}
-              <strong>{lastSavedBillData.customerName}</strong> ({formatINR(lastSavedBillData.totalPaise)})
-            </span>
-          </div>
-          <div className="flex items-center space-x-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                void dispatchBillPrint(
-                  lastSavedBillData,
-                  lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5',
-                  true
-                )
-              }
-              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded font-bold text-[11px] flex items-center space-x-1 cursor-pointer"
-              title={`Print ${lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'Tax Invoice A4' : 'Estimate Memo A5'}`}
-            >
-              <Printer className="w-3 h-3" />
-              <span>Print {lastSavedBillData.invoiceType === 'PAKKA_GST' ? 'A4' : 'A5'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDispatchBillWhatsApp(lastSavedBillData)}
-              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold text-[11px] flex items-center space-x-1 cursor-pointer"
-              title="Send Saved Bill PDF & Message via WhatsApp (Alt+W)"
-            >
-              <MessageCircle className="w-3 h-3" />
-              <span>WhatsApp (Alt+W)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleDispatchBillEmail(lastSavedBillData)}
-              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-bold text-[11px] flex items-center space-x-1 cursor-pointer"
-              title="Send Saved Bill via Accounts Email (Alt+M)"
-            >
-              <Mail className="w-3 h-3" />
-              <span>Email (Alt+M)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActivePrintData(lastSavedBillData);
-                setShowPakkaModal(true);
-              }}
-              className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 rounded font-semibold text-[11px] flex items-center space-x-1 cursor-pointer"
-            >
-              <Printer className="w-3 h-3 text-blue-600" />
-              <span>PDF / Reprint</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setLastSavedBillData(null)}
-              className="text-emerald-700 hover:text-emerald-900 px-1"
-              title="Dismiss"
-            >
-              &times;
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Full-Width Commercial Billing Workspace + Compact Bottom Horizontal Summary & Action Bars */}
-      <div className="flex-1 min-h-0 w-full max-w-full min-w-0 overflow-hidden flex flex-col bg-white border-t border-[#E2E8F0]">
+      {/* Full-Width Zero-Scroll Billing Workspace + Compact Horizontal Summary & Action Strip */}
+      <div className="flex-1 min-h-0 w-full max-w-full min-w-0 overflow-hidden flex flex-col bg-white border-t border-[#CBD5E1]">
         {/* MAIN WORKSPACE */}
-        <section aria-label="Billing Entry Workspace" className="flex-1 min-w-0 min-h-0 flex flex-col bg-white">
-          {/* Compact 52px Top Strip (Restored Customer Selector w/ List/Tiles Toggle, Tax/Memo Segmented Toggle, Doc#, Date, Pay Mode) */}
-          <div className="min-h-[54px] bg-white border-b border-[#E2E8F0] px-3 lg:px-4 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 shrink-0">
-            {/* Restored Customer Selector Button/Input with Integrated List/Tiles Toggle */}
-            <div className="min-w-0 flex-1 w-full lg:w-auto lg:max-w-[420px]">
-              <div className="relative w-full min-w-0 flex items-center min-h-[44px] lg:min-h-[40px] lg:h-10 bg-white hover:bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] mas-focus-ring transition-colors duration-150">
-                <div className="pl-2.5 pr-1.5 flex items-center shrink-0">
-                  <User className="w-4 h-4 text-[#64748B]" />
+        <section aria-label="Billing Entry Workspace" className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-white">
+          {/* Single Compact Top Customer + Document Header Band */}
+          <div className="min-h-[54px] bg-white border-b border-[#CBD5E1] px-3 lg:px-4 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 shrink-0">
+            {/* Status Badge + High-Contrast Customer Selection Bar */}
+            <div className="min-w-0 flex-1 w-full lg:w-auto flex items-center gap-2">
+              {isSavedOnScreen ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-[#ECFDF5] border border-emerald-300 text-[#047857] shrink-0 whitespace-nowrap">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    Saved &bull; {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Memo'} #{invoiceNumber}
+                  </span>
+                </span>
+              ) : editingInvoiceId ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-[#FFFBEB] border border-amber-300 text-[#B45309] shrink-0 whitespace-nowrap">
+                  <Pencil className="w-3 h-3" />
+                  <span>Editing: {invoiceNumber}</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold bg-[#F8FAFC] border border-[#CBD5E1] text-[#334155] shrink-0">
+                  Draft
+                </span>
+              )}
+              {editingInvoiceIsConverted && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-amber-50 border border-amber-300 text-amber-900 shrink-0">
+                  Locked (Tax Invoice Issued)
+                </span>
+              )}
+
+              <div className="relative w-full min-w-0 flex-1 lg:max-w-[440px] flex items-center min-h-[46px] bg-white hover:bg-[#F8FAFC] border border-[#94A3B8] rounded-[6px] mas-focus-ring transition-colors duration-150">
+                <div className="pl-3 pr-2 flex items-center shrink-0">
+                  <User className="w-4 h-4 text-[#1D4ED8]" />
                 </div>
                 <input
                   ref={refCustomer}
@@ -3851,13 +4513,13 @@ export default function BillingScreen() {
                       setShowCustomerOverlay(true);
                     }
                   }}
-                  placeholder="Select Customer (Enter / F4)..."
+                  placeholder="Select Customer (Enter)..."
                   title={
                     [selectedParty?.name, selectedParty?.district_name, selectedParty?.area_name]
                       .filter(Boolean)
                       .join(' • ') || 'Select Customer'
                   }
-                  className="bg-transparent text-[15px] font-semibold text-[#0F172A] w-full min-w-0 focus:outline-none !shadow-none !border-none leading-tight cursor-pointer truncate"
+                  className="bg-transparent text-[17px] font-bold text-[#0F172A] w-full min-w-0 focus:outline-none !shadow-none !border-none leading-tight cursor-pointer truncate"
                 />
                 <button
                   type="button"
@@ -3866,7 +4528,7 @@ export default function BillingScreen() {
                   onClick={handleToggleCustomerViewMode}
                   title={`Customer Selector View: ${customerViewMode === 'TILES' ? 'Tiles' : 'List'} (Alt+V)`}
                   aria-label="Toggle Customer View Mode"
-                  className={`h-[42px] lg:h-[38px] w-9 border-l border-[#E2E8F0] flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                  className={`h-[44px] w-9 border-l border-[#CBD5E1] flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
                     customerViewMode === 'TILES'
                       ? 'text-[#2563EB] bg-[#EFF6FF]'
                       : 'text-[#475569] hover:text-[#2563EB] hover:bg-[#F1F5F9]'
@@ -3884,7 +4546,7 @@ export default function BillingScreen() {
                   data-enter-skip="true"
                   onClick={() => handleOpenQuickCreateCustomer(customerSearchQuery)}
                   title="Quick Add Customer (+)"
-                  className="h-[42px] lg:h-[38px] w-9 text-[#475569] hover:text-[#047857] hover:bg-[#ECFDF5] border-l border-[#E2E8F0] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+                  className="h-[44px] w-9 text-[#475569] hover:text-[#047857] hover:bg-[#ECFDF5] border-l border-[#CBD5E1] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
                 </button>
@@ -3893,15 +4555,15 @@ export default function BillingScreen() {
                   tabIndex={-1}
                   data-enter-skip="true"
                   onClick={() => setShowCustomerOverlay(true)}
-                  title="Open Full Customer Directory (F4)"
-                  className="h-[42px] lg:h-[38px] px-2 text-[#475569] hover:text-[#2563EB] border-l border-[#E2E8F0] text-[11px] font-mono font-semibold flex items-center justify-center hover:bg-[#F1F5F9] transition-colors shrink-0 cursor-pointer rounded-r-[6px]"
+                  title="Open Full Customer Directory"
+                  className="h-[44px] px-2.5 text-[#334155] hover:text-[#1D4ED8] border-l border-[#CBD5E1] text-xs font-semibold flex items-center justify-center hover:bg-[#F1F5F9] transition-colors shrink-0 cursor-pointer rounded-r-[6px]"
                 >
-                  F4
+                  List
                 </button>
               </div>
             </div>
 
-            {/* Voucher Mode Segmented Toggle + Doc # + Date + Payment Mode */}
+            {/* Voucher Mode Segmented Toggle + Doc # + Date + Price Tier + Order */}
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0 shrink-0 w-full lg:w-auto justify-between lg:justify-end">
               {/* Scan Bill / Memo (AI Vision) */}
               <button
@@ -3915,20 +4577,24 @@ export default function BillingScreen() {
                     ? 'Scan Bill / Memo disabled in Read-Only Support Mode or Restricted license'
                     : 'Scan handwritten memo or printed Tax Invoice photo with AI'
                 }
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-[#0F172A] text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 shrink-0"
+                className="min-h-[42px] px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-[6px] text-[#0F172A] text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors duration-150 shrink-0"
               >
                 <Camera className="w-4 h-4 text-[#2563EB] shrink-0" />
-                <span className="whitespace-nowrap">Scan Bill / Memo</span>
+                <span className="whitespace-nowrap hidden xl:inline">Scan Bill</span>
               </button>
 
-              {/* Segmented Voucher Mode Toggle */}
-              <div className="inline-flex items-center bg-[#F8FAFC] p-0.5 rounded-[6px] border border-[#E2E8F0] min-h-[44px] lg:min-h-[40px] lg:h-10 shrink-0">
+              {/* Segmented Voucher Mode Toggle (locked when editing an existing saved bill) */}
+              <div
+                className="inline-flex items-center bg-[#F8FAFC] p-0.5 rounded-[6px] border border-[#CBD5E1] min-h-[42px] shrink-0"
+                title={editingInvoiceId ? 'Document type is fixed on saved bills (New to switch)' : 'Switch Document Type (F8 / Shift+F8)'}
+              >
                 <button
                   type="button"
                   tabIndex={-1}
                   data-enter-skip="true"
+                  disabled={Boolean(editingInvoiceId && invoiceType !== 'PAKKA_GST')}
                   onClick={() => handleSwitchInvoiceType('PAKKA_GST')}
-                  className={`h-[38px] lg:h-[34px] px-2.5 rounded-[4px] font-semibold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer ${
+                  className={`h-[34px] px-2.5 rounded-[4px] font-bold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                     invoiceType === 'PAKKA_GST'
                       ? 'bg-[#2563EB] text-white'
                       : 'bg-transparent text-[#475569] hover:text-[#0F172A]'
@@ -3941,10 +4607,11 @@ export default function BillingScreen() {
                   type="button"
                   tabIndex={-1}
                   data-enter-skip="true"
+                  disabled={Boolean(editingInvoiceId && invoiceType !== 'KACCHA_ESTIMATE')}
                   onClick={() => handleSwitchInvoiceType('KACCHA_ESTIMATE')}
-                  className={`h-[38px] lg:h-[34px] px-2.5 rounded-[4px] font-semibold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer ${
+                  className={`h-[34px] px-2.5 rounded-[4px] font-bold text-sm whitespace-nowrap transition-colors duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                     invoiceType === 'KACCHA_ESTIMATE'
-                      ? 'bg-white text-[#2563EB] border border-[#E2E8F0]'
+                      ? 'bg-[#0F172A] text-white'
                       : 'bg-transparent text-[#475569] hover:text-[#0F172A]'
                   }`}
                   title="Switch to Estimate Memo (Shift+F8)"
@@ -3960,7 +4627,7 @@ export default function BillingScreen() {
                 value={invoiceNumber}
                 onChange={(e) => setInvoiceNumber(e.target.value)}
                 title="Document Number"
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 w-24 xl:w-28 bg-white border border-[#E2E8F0] rounded-[6px] px-2.5 font-mono font-semibold text-[#0F172A] text-sm mas-focus-ring shrink-0"
+                className="min-h-[42px] w-24 xl:w-28 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 font-mono font-bold text-[#0F172A] text-[15px] mas-focus-ring shrink-0"
               />
 
               {/* Date */}
@@ -3995,29 +4662,36 @@ export default function BillingScreen() {
                     refCustomer.current?.select();
                   }
                 }}
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 w-[140px] bg-white border border-[#E2E8F0] rounded-[6px] px-2 font-mono font-medium text-[#0F172A] text-sm mas-focus-ring shrink-0"
+                className="min-h-[42px] w-[142px] bg-white border border-[#CBD5E1] rounded-[6px] px-2 font-mono font-bold text-[#0F172A] text-sm mas-focus-ring shrink-0"
               />
 
-              {/* Payment Mode */}
-              <AutoCompleteInput
-                ariaLabel="Payment Mode"
-                value={paymentMode}
-                options={paymentModeOptions}
-                allowCustom={false}
-                maxVisible={40}
-                minDropdownWidth={170}
-                containerClassName="w-[148px] shrink-0"
-                className="min-h-[44px] lg:min-h-[40px] lg:h-10 w-full bg-white border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#0F172A] text-sm mas-focus-ring"
-                onChange={(val) => {
-                  if (val) setPaymentMode(val as any);
-                }}
-                onSelectAndAdvance={() => {
-                  requestAnimationFrame(() => {
-                    refSearch.current?.focus();
-                    refSearch.current?.select();
-                  });
-                }}
-              />
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={handleTogglePosMode}
+                title="Toggle Pricing Tier (F11)"
+                className="min-h-[42px] hidden xl:inline-flex items-center gap-1 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] px-2 rounded-[6px] font-semibold text-xs cursor-pointer shrink-0"
+              >
+                <Layers className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>{posMode}</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={() => setShowLoadOrderModal(true)}
+                className={`min-h-[42px] hidden xl:inline-flex items-center gap-1 border px-2 rounded-[6px] font-semibold text-xs cursor-pointer shrink-0 ${
+                  salesOrderId
+                    ? 'bg-[#ECFDF5] border-emerald-200 text-[#047857]'
+                    : 'bg-white hover:bg-[#F1F5F9] border-[#CBD5E1] text-[#0F172A]'
+                }`}
+                title="Load Sales Order (F5)"
+              >
+                <ShoppingBag className="w-3.5 h-3.5 text-[#047857]" />
+                <span>{salesOrderNumber || 'Order'}</span>
+              </button>
             </div>
           </div>
 
@@ -4079,26 +4753,26 @@ export default function BillingScreen() {
           )}
 
           {/* FULL-HEIGHT TRUE SPREADSHEET LINE-ITEM GRID (Desktop & Tablet >=768px — Embedded Active Row) */}
-          <div className="hidden md:flex flex-1 min-h-0 flex-col overflow-auto bg-white">
+          <div className="hidden md:flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-auto bg-white">
             <table className="w-full border-collapse text-left">
-              <thead className="sticky top-0 z-10 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#475569] text-sm font-semibold select-none">
+              <thead className="sticky top-0 z-10 bg-[#F8FAFC] border-b border-[#CBD5E1] text-[#0F172A] text-[15px] font-bold select-none">
                 <tr className="h-10">
-                  <th className="py-2 px-2.5 w-10 text-center border-r border-[#E2E8F0]">#</th>
-                  <th className="py-2 px-3 min-w-[200px] border-r border-[#E2E8F0]">
-                    Product &mdash; Type (Size) + HSN
+                  <th className="py-2 px-2 w-10 text-center border-r border-[#CBD5E1]">#</th>
+                  <th className="py-2 px-3 min-w-[220px] border-r border-[#CBD5E1]">
+                    Product &mdash; Type (Size)
                   </th>
-                  <th className="py-2 px-2.5 w-24 text-center border-r border-[#E2E8F0]">Unit</th>
-                  <th className="py-2 px-2.5 w-20 text-right tabular-nums border-r border-[#E2E8F0]">Qty</th>
-                  <th className="py-2 px-2.5 w-28 text-right tabular-nums border-r border-[#E2E8F0]">Rate (₹)</th>
-                  <th className="py-2 px-2.5 w-24 text-right tabular-nums border-r border-[#E2E8F0]">Disc %</th>
+                  <th className="py-2 px-2 w-24 text-center border-r border-[#CBD5E1]">Unit</th>
+                  <th className="py-2 px-2 w-20 text-right tabular-nums border-r border-[#CBD5E1]">Qty</th>
+                  <th className="py-2 px-2 w-28 text-right tabular-nums border-r border-[#CBD5E1]">Rate (₹)</th>
+                  <th className="py-2 px-2 w-24 text-right tabular-nums border-r border-[#CBD5E1]">Disc %</th>
                   {invoiceType === 'PAKKA_GST' && (
-                    <th className="py-2 px-2.5 w-24 text-right tabular-nums border-r border-[#E2E8F0]">Tax</th>
+                    <th className="py-2 px-2 w-24 text-right tabular-nums border-r border-[#CBD5E1]">Tax</th>
                   )}
-                  <th className="py-2 px-3 w-28 text-right tabular-nums border-r border-[#E2E8F0]">Amount</th>
+                  <th className="py-2 px-3 w-28 text-right tabular-nums border-r border-[#CBD5E1]">Amount</th>
                   <th className="py-2 pl-2 pr-4 w-14 text-center">Del</th>
                 </tr>
               </thead>
-              <tbody className="text-[15px]">
+              <tbody className="text-[16px]">
                 {items.map((item, idx) => (
                   <BillingLineRow
                     key={`${item.productId}-${item.sizeId || ''}-${item.variantId || ''}-${idx}`}
@@ -4115,7 +4789,7 @@ export default function BillingScreen() {
                 ))}
 
                 {/* Embedded Active Enter-Driven Entry Row directly inside the Spreadsheet Table */}
-                <tr className="bg-[#EFF6FF]/40 border-b border-[#E2E8F0] h-[44px]">
+                <tr className="bg-[#EFF6FF]/50 border-b border-[#CBD5E1] min-h-[48px] h-[48px]">
                   <td className="py-1 px-2 text-center font-mono font-bold text-[#2563EB] text-[13px] border-r border-[#E2E8F0]">
                     +
                   </td>
@@ -4230,7 +4904,7 @@ export default function BillingScreen() {
                               : 'Next item (Enter: Catalog | 2x Enter: Discount)'
                           }
                           aria-label="Product Search Entry Cell"
-                          className="w-full h-10 pl-8 pr-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-medium text-[#0F172A] mas-focus-ring"
+                          className="w-full h-10 pl-8 pr-2 bg-white border border-[#94A3B8] rounded-[6px] text-[16px] font-bold text-[#0F172A] mas-focus-ring"
                         />
                       </div>
                       {matchedProduct && (selectedSize || selectedVariant) && (
@@ -4293,7 +4967,7 @@ export default function BillingScreen() {
                         }
                       }}
                       aria-label="Entry Quantity"
-                      className="w-full h-9 px-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono tabular-nums font-semibold text-right text-[#0F172A] mas-focus-ring"
+                      className="w-full h-10 px-2 bg-white border border-[#94A3B8] rounded-[6px] text-[16px] font-mono tabular-nums font-bold text-right text-[#0F172A] mas-focus-ring"
                     />
                   </td>
 
@@ -4446,8 +5120,8 @@ export default function BillingScreen() {
             </table>
           </div>
 
-          {/* MOBILE (<768px) Inline Add Card + Stacked Line-Item Cards */}
-          <div className="md:hidden p-3 space-y-2.5 bg-[#F8FAFC]">
+          {/* MOBILE (<768px) Inline Add Card + Stacked Line-Item Cards (only central area scrolls) */}
+          <div className="md:hidden flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 bg-[#F8FAFC]">
             {/* Mobile Inline Entry Card */}
             <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-3 space-y-2">
               <div className="relative">
@@ -4687,41 +5361,19 @@ export default function BillingScreen() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block mas-label mb-1">Paid Amount (₹)</label>
-                  <input
-                    ref={isMobileViewport ? refCashTendered : undefined}
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={cashTenderedRupees}
-                    onChange={(e) => {
-                      const rawVal = e.target.value;
-                      setCashTenderedRupees(rawVal);
-                      if (toPaise(rawVal) > 0 && paymentMode === 'CREDIT') {
-                        setPaymentMode('CASH');
-                      }
-                    }}
-                    onFocus={(e) => e.target.select()}
-                    placeholder="0.00"
-                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-right font-mono tabular-nums font-semibold text-base text-[#047857] mas-focus-ring"
-                  />
-                </div>
-                <div>
-                  <label className="block mas-label mb-1">Packed By</label>
-                  <AutoCompleteInput
-                    inputRef={isMobileViewport ? refPackedByInput : undefined}
-                    ariaLabel="Mobile Packed By Staff"
-                    value={packedBy}
-                    options={packedByOptions}
-                    allowCustom={true}
-                    maxVisible={40}
-                    placeholder="Select or type..."
-                    className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring"
-                    onChange={(val) => setPackedBy(val)}
-                  />
-                </div>
+              <div>
+                <label className="block mas-label mb-1">Packed By</label>
+                <AutoCompleteInput
+                  inputRef={isMobileViewport ? refPackedByInput : undefined}
+                  ariaLabel="Mobile Packed By Staff"
+                  value={packedBy}
+                  options={packedByOptions}
+                  allowCustom={true}
+                  maxVisible={40}
+                  placeholder="Select or type..."
+                  className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring"
+                  onChange={(val) => setPackedBy(val)}
+                />
               </div>
 
               <div>
@@ -4738,6 +5390,19 @@ export default function BillingScreen() {
                 />
               </div>
 
+              <div>
+                <label className="block mas-label mb-1">Remarks</label>
+                <input
+                  type="text"
+                  data-enter-skip="true"
+                  data-enter-ignore="true"
+                  value={billRemarks}
+                  onChange={(e) => setBillRemarks(e.target.value)}
+                  placeholder="Remarks / Notes (Optional)"
+                  className="w-full min-h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-medium text-[#0F172A] mas-focus-ring"
+                />
+              </div>
+
               {invoiceType === 'PAKKA_GST' && (
                 <div className="flex items-center justify-between text-sm pt-1 border-t border-[#E2E8F0]">
                   <span className="text-[#475569]">Tax (GST)</span>
@@ -4746,477 +5411,422 @@ export default function BillingScreen() {
                   </span>
                 </div>
               )}
-
-              {cashTenderedPaise > 0 && (
-                <div className="flex items-center justify-between text-sm pt-1 border-t border-[#E2E8F0]">
-                  <span className="font-semibold text-[#475569]">
-                    {changeReturnedPaise > 0 ? 'Change Return' : 'Balance Due'}
-                  </span>
-                  <span
-                    className={`font-mono font-bold tabular-nums ${
-                      changeReturnedPaise > 0 || balanceDuePaise === 0 ? 'text-[#047857]' : 'text-[#B45309]'
-                    }`}
-                  >
-                    {changeReturnedPaise > 0 ? formatINR(changeReturnedPaise) : formatINR(balanceDuePaise)}
-                  </span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-3 gap-2 pt-1">
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-enter-skip="true"
-                  onClick={handleOpenPreview}
-                  disabled={items.length === 0}
-                  className="min-h-[42px] bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-45 rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <Eye className="w-3.5 h-3.5 text-[#475569]" />
-                  <span>Preview</span>
-                </button>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-enter-skip="true"
-                  onClick={handleSaveOnly}
-                  disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
-                  className="min-h-[42px] bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>Save</span>
-                </button>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-enter-skip="true"
-                  onClick={() => handleDispatchBillWhatsApp()}
-                  disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
-                  className="min-h-[42px] bg-white hover:bg-[#ECFDF5] border border-[#E2E8F0] disabled:opacity-45 rounded-[6px] text-xs font-semibold text-[#047857] inline-flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>WhatsApp</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Slim Left Workspace Bottom Utility Bar */}
-          <div className="border-t border-[#E2E8F0] bg-[#F8FAFC] px-3 lg:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-sm shrink-0">
-            <div className="flex items-center gap-3 font-mono tabular-nums text-[#475569]">
-              <span>
-                Lines: <strong className="text-[#0F172A]">{items.length}</strong>
-              </span>
-              <span>
-                Total Qty: <strong className="text-[#0F172A]">{items.reduce((acc, it) => acc + it.quantity, 0)}</strong>
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                tabIndex={-1}
-                data-enter-skip="true"
-                onClick={handleTogglePosMode}
-                title="Toggle Pricing Tier (F11)"
-                className="min-h-[38px] inline-flex items-center gap-1.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#0F172A] px-2.5 rounded-[6px] font-medium text-sm cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5 text-[#2563EB]" />
-                <span>{posMode} (F11)</span>
-              </button>
-
-              <button
-                type="button"
-                tabIndex={-1}
-                data-enter-skip="true"
-                onClick={() => setShowLoadOrderModal(true)}
-                className={`min-h-[38px] inline-flex items-center gap-1.5 border px-2.5 rounded-[6px] font-medium text-sm cursor-pointer ${
-                  salesOrderId
-                    ? 'bg-[#ECFDF5] border-emerald-200 text-[#047857]'
-                    : 'bg-white hover:bg-[#F1F5F9] border-[#E2E8F0] text-[#0F172A]'
-                }`}
-                title="Load Sales Order (F5)"
-              >
-                <ShoppingBag className="w-3.5 h-3.5 text-[#047857]" />
-                <span>{salesOrderNumber || 'Order (F5)'}</span>
-                {salesOrderId && (
-                  <span
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSalesOrderId(undefined);
-                      setSalesOrderNumber(undefined);
-                    }}
-                    className="text-[#64748B] hover:text-[#B91C1C] font-bold ml-0.5"
-                    title="Unlink order"
-                  >
-                    &times;
-                  </span>
-                )}
-              </button>
-
-              <AutoCompleteInput
-                ariaLabel="Active Staff"
-                data-enter-skip="true"
-                value={activeStaff?.id || ''}
-                options={staffMembers.map((s) => ({
-                  value: s.id,
-                  label: `${s.name} (${s.role.replace('_', ' ')})`,
-                }))}
-                allowCustom={false}
-                minDropdownWidth={180}
-                containerClassName="max-w-[175px]"
-                className="min-h-[38px] w-full bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] px-2.5 rounded-[6px] font-medium text-[#475569] text-sm truncate"
-                title="Switch Active Staff"
-                onChange={(val) => {
-                  if (val) switchActiveStaff(val);
-                }}
-              />
-
-              <button
-                type="button"
-                tabIndex={-1}
-                data-enter-skip="true"
-                disabled={items.length === 0 && !showRestoredDraftBanner}
-                onClick={() => setShowDiscardConfirmDialog(true)}
-                className="min-h-[38px] inline-flex items-center gap-1 bg-white hover:bg-[#FEF2F2] hover:text-[#B91C1C] hover:border-rose-200 border border-[#E2E8F0] disabled:opacity-40 disabled:cursor-not-allowed text-[#475569] px-2.5 rounded-[6px] font-medium text-sm cursor-pointer transition-colors"
-                title="Discard / Clear Current Draft"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Discard</span>
-              </button>
             </div>
           </div>
         </section>
 
-        {/* FULL-WIDTH HORIZONTAL SUMMARY & ACTION STRIP (Bar 1: Financial Totals, Bar 2: Flat Logistics & Actions) */}
+        {/* DESKTOP & TABLET (>=768px): COMPACT HORIZONTAL BOTTOM SUMMARY + CLASSIC SINGLE-ROW ACTION STRIP */}
         <div
           data-final-billing-panel="true"
           aria-label="Billing Summary and Action Strip"
-          className="hidden md:flex flex-col shrink-0 bg-white border-t border-[#E2E8F0] select-none w-full min-w-0"
+          className="hidden md:flex flex-col shrink-0 bg-white border-t border-[#CBD5E1] select-none w-full min-w-0"
         >
-          {/* Horizontal Bar 1 — Financial Totals Strip (Side-by-Side) */}
-          <div className="px-3 lg:px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap lg:flex-nowrap items-end justify-between gap-3 lg:gap-4 min-w-0">
-            {/* Subtotal (read-only) */}
-            <div className="shrink-0">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] leading-tight">
-                Subtotal
+          {/* Compact Horizontal Bottom Summary Area (Two Halves Side-by-Side) */}
+          <div className="px-3 lg:px-4 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] flex flex-wrap xl:flex-nowrap items-center justify-between gap-3 min-w-0">
+            {/* Left Side: Clean Compact 3x2 Metadata & Logistics Grid */}
+            <div className="grid grid-cols-3 lg:grid-cols-6 xl:grid-cols-3 gap-x-2.5 gap-y-1.5 flex-1 min-w-[380px] xl:max-w-[590px]">
+              <div className="flex items-center justify-between px-2.5 h-9 bg-white border border-[#CBD5E1] rounded-[6px]">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-[#475569]">No of Items</span>
+                <span className="font-mono font-extrabold text-[15px] tabular-nums text-[#0F172A]">
+                  {items.length}
+                </span>
               </div>
-              <div className="h-9 flex items-center text-base font-mono font-bold tabular-nums text-[#0F172A] whitespace-nowrap">
-                {formatINR(itemsNetSubtotalPaise)}
-              </div>
-            </div>
 
-            {/* Discount (editable bill-level discount, labeled simply "Discount") */}
-            <div className="shrink-0">
-              <div className="flex items-center gap-1.5 mb-0.5">
-                <label
-                  htmlFor="billing-summary-discount"
-                  className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] cursor-pointer"
-                  title="Bill Discount (F6)"
-                >
-                  Discount
-                </label>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  data-enter-skip="true"
-                  onClick={() => setInvoiceDiscountType((prev) => (prev === 'PERCENT' ? 'FLAT_RUPEES' : 'PERCENT'))}
-                  className="h-5 px-1.5 rounded border border-[#E2E8F0] bg-[#FFFBEB] text-[#B45309] text-[11px] font-semibold cursor-pointer leading-none"
-                  title="Toggle Discount Mode (% or ₹)"
-                >
-                  {invoiceDiscountType === 'PERCENT' ? '%' : '₹'}
-                </button>
-                {billFinancials.invoiceDiscountPaise > 0 && (
-                  <span className="text-xs font-mono tabular-nums font-semibold text-[#B45309] whitespace-nowrap">
-                    -{formatINR(billFinancials.invoiceDiscountPaise, false)}
-                  </span>
-                )}
+              <div className="flex items-center justify-between px-2.5 h-9 bg-white border border-[#CBD5E1] rounded-[6px]">
+                <span className="text-[11px] font-bold uppercase tracking-wide text-[#475569]">Total Qty</span>
+                <span className="font-mono font-extrabold text-[15px] tabular-nums text-[#0F172A]">
+                  {items.reduce((acc, it) => acc + it.quantity, 0)}
+                </span>
               </div>
+
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="text-[11px] font-bold uppercase text-[#475569] shrink-0 hidden 2xl:inline">Pay</span>
+                <AutoCompleteInput
+                  ariaLabel="Payment Mode"
+                  value={paymentMode}
+                  options={paymentModeOptions}
+                  allowCustom={false}
+                  maxVisible={40}
+                  minDropdownWidth={165}
+                  containerClassName="w-full min-w-0"
+                  className="h-9 w-full bg-white border border-[#CBD5E1] px-2 rounded-[6px] font-bold text-[#0F172A] text-sm mas-focus-ring"
+                  onChange={(val) => {
+                    if (val) setPaymentMode(val as any);
+                  }}
+                />
+              </div>
+
               <input
-                id="billing-summary-discount"
-                ref={!isMobileViewport ? refAdditionalDiscount : undefined}
-                data-bill-summary="discount"
-                type="number"
-                step="any"
-                min="0"
-                value={invoiceDiscountValue || ''}
-                onChange={(e) => setInvoiceDiscountValue(parseFloat(e.target.value) || 0)}
-                onFocus={(e) => e.target.select()}
+                id="billing-transporter-name"
+                ref={!isMobileViewport ? refTransporterName : undefined}
+                type="text"
+                aria-label="Transport Name"
+                data-enter-skip="true"
+                data-enter-ignore="true"
+                value={transporterName}
+                onChange={(e) => setTransporterName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (e.shiftKey) {
-                      refSearch.current?.focus();
-                      refSearch.current?.select();
-                    } else if (refFreight.current) {
-                      refFreight.current.focus();
-                      refFreight.current.select();
-                    } else {
-                      focusPaidAmountOrNext();
+                    if (!focusPackedBy()) {
+                      refCheckoutBtn.current?.focus();
                     }
-                  } else if (e.key === 'Backspace' && (!invoiceDiscountValue || invoiceDiscountValue === 0)) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    refSearch.current?.focus();
-                    refSearch.current?.select();
                   }
                 }}
-                placeholder="0"
-                className="w-24 xl:w-28 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#B45309] mas-focus-ring"
+                placeholder="Transport..."
+                title="Transporter Name"
+                className="w-full h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 text-sm font-semibold text-[#0F172A] mas-focus-ring"
               />
-            </div>
 
-            {/* Tax (GST) — ONLY when Tax Invoice (PAKKA_GST); hidden in Estimate Memo */}
-            {invoiceType === 'PAKKA_GST' && (
-              <div className="shrink-0">
-                <label className="flex items-center gap-1.5 mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569] cursor-pointer hover:text-[#0F172A]">
-                  <input
-                    type="checkbox"
-                    tabIndex={-1}
-                    data-enter-skip="true"
-                    checked={applyFreightTransportGst}
-                    onChange={(e) => setApplyFreightTransportGst(e.target.checked)}
-                    className="w-3.5 h-3.5 text-[#2563EB] rounded cursor-pointer"
-                    title="Include GST on Freight"
-                  />
-                  <span>Tax (GST)</span>
-                </label>
-                <div
-                  className="h-9 flex items-center gap-1.5 text-base font-mono font-bold tabular-nums text-[#0F172A] whitespace-nowrap"
-                  title={
-                    igstPaise > 0
-                      ? `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • IGST ${formatINR(igstPaise)}`
-                      : `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • CGST ${formatINR(cgstPaise)} + SGST ${formatINR(sgstPaise)}`
-                  }
-                >
-                  <span>{formatINR(billFinancials.totalTaxPaise)}</span>
-                  <span className="text-xs font-medium text-[#64748B]">
-                    {igstPaise > 0 ? '(IGST)' : '(C+S)'}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Freight (flat numeric input — NO expandable Transport drawer) */}
-            <div className="shrink-0">
-              <label
-                htmlFor="billing-summary-freight"
-                className="block mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569]"
-              >
-                Freight (₹)
-              </label>
-              <input
-                id="billing-summary-freight"
-                ref={!isMobileViewport ? refFreight : undefined}
-                data-bill-summary="freight"
-                type="number"
-                step="any"
-                min="0"
-                value={freightChargesRupees}
-                onChange={(e) => setFreightChargesRupees(e.target.value)}
-                onFocus={(e) => e.target.select()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (e.shiftKey) {
-                      refAdditionalDiscount.current?.focus();
-                      refAdditionalDiscount.current?.select();
-                    } else {
-                      focusPaidAmountOrNext();
-                    }
-                  } else if (e.key === 'Backspace' && (!freightChargesRupees || freightChargesRupees === '')) {
-                    e.preventDefault();
-                    e.stopPropagation();
+              <AutoCompleteInput
+                inputRef={!isMobileViewport ? refPackedByInput : undefined}
+                data-bill-summary="packed-by"
+                ariaLabel="Packed By Staff"
+                value={packedBy}
+                options={packedByOptions}
+                allowCustom={true}
+                maxVisible={40}
+                minDropdownWidth={210}
+                placeholder="Packed By..."
+                title="Packed By"
+                containerClassName="w-full min-w-0"
+                className="w-full min-w-0 h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 text-sm font-semibold text-[#0F172A] mas-focus-ring truncate"
+                onChange={(val) => setPackedBy(val)}
+                onSelectAndAdvance={() => {
+                  requestAnimationFrame(() => {
+                    refCheckoutBtn.current?.focus();
+                  });
+                }}
+                onShiftEnter={() => {
+                  if (refFreight.current) {
+                    refFreight.current.focus();
+                    refFreight.current.select();
+                  } else {
                     refAdditionalDiscount.current?.focus();
                     refAdditionalDiscount.current?.select();
                   }
                 }}
-                placeholder="0"
-                className="w-24 xl:w-28 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#0F172A] mas-focus-ring"
               />
-            </div>
 
-            {/* Paid Amount (editable numeric input) */}
-            <div className="shrink-0">
-              <label
-                htmlFor="billing-summary-paid"
-                className="block mb-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#475569]"
-              >
-                Paid Amount (₹)
-              </label>
               <input
-                id="billing-summary-paid"
-                ref={!isMobileViewport ? refCashTendered : undefined}
-                data-bill-summary="paid-amount"
-                type="number"
-                step="any"
-                min="0"
-                value={cashTenderedRupees}
-                onChange={(e) => {
-                  const rawVal = e.target.value;
-                  setCashTenderedRupees(rawVal);
-                  if (toPaise(rawVal) > 0 && paymentMode === 'CREDIT') {
-                    setPaymentMode('CASH');
-                  }
-                }}
-                onFocus={(e) => e.target.select()}
+                id="billing-summary-remarks"
+                type="text"
+                aria-label="Remarks"
+                data-enter-skip="true"
+                data-enter-ignore="true"
+                value={billRemarks}
+                onChange={(e) => setBillRemarks(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (e.shiftKey) {
-                      if (refFreight.current) {
-                        refFreight.current.focus();
-                        refFreight.current.select();
-                      } else {
-                        refAdditionalDiscount.current?.focus();
-                        refAdditionalDiscount.current?.select();
-                      }
-                    } else if (!focusPackedBy()) {
-                      refCheckoutBtn.current?.focus();
-                    }
-                  } else if (e.key === 'Backspace' && (!cashTenderedRupees || cashTenderedRupees === '')) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (refFreight.current) {
-                      refFreight.current.focus();
-                      refFreight.current.select();
-                    } else {
-                      refAdditionalDiscount.current?.focus();
-                      refAdditionalDiscount.current?.select();
-                    }
+                    refCheckoutBtn.current?.focus();
                   }
                 }}
-                placeholder="0.00"
-                className="w-28 xl:w-32 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-right font-mono tabular-nums font-semibold text-base text-[#047857] mas-focus-ring"
+                placeholder="Remarks..."
+                title="Bill Remarks / Notes"
+                className="w-full h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 text-sm font-semibold text-[#0F172A] mas-focus-ring"
               />
             </div>
 
-            {/* Balance Due — ONLY when paidAmount > 0; hidden cleanly when unpaid */}
-            {cashTenderedPaise > 0 && (
+            {/* Middle / Right Financial Summary + Prominent Net Total */}
+            <div className="flex flex-wrap lg:flex-nowrap items-end justify-end gap-3 shrink-0 ml-auto">
+              {/* Total Amount (Subtotal) */}
               <div className="shrink-0">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#475569] leading-tight">
-                  {changeReturnedPaise > 0 ? 'Change Return' : 'Balance Due'}
+                <div className="text-[11px] font-bold uppercase tracking-wide text-[#475569] leading-tight">
+                  Total Amount
                 </div>
-                <div
-                  className={`h-9 flex items-center text-base font-mono font-bold tabular-nums whitespace-nowrap ${
-                    changeReturnedPaise > 0 || balanceDuePaise === 0 ? 'text-[#047857]' : 'text-[#B45309]'
-                  }`}
-                >
-                  {changeReturnedPaise > 0 ? formatINR(changeReturnedPaise) : formatINR(balanceDuePaise)}
+                <div className="h-9 flex items-center text-[17px] font-mono font-extrabold tabular-nums text-[#0F172A] whitespace-nowrap">
+                  {formatINR(itemsNetSubtotalPaise)}
                 </div>
               </div>
-            )}
 
-            {/* Grand Total (prominent right-most cell) */}
-            <div className="lg:ml-auto shrink-0 text-right pl-4 border-l border-[#E2E8F0]">
-              <div className="flex items-center justify-end gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                  Grand Total
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-                    invoiceType === 'PAKKA_GST'
-                      ? 'bg-[#EFF6FF] text-[#2563EB]'
-                      : 'bg-[#F1F5F9] text-[#475569]'
-                  }`}
-                >
-                  {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
-                </span>
+              {/* Discount (% and ₹ synced via decimal.js) */}
+              <div className="shrink-0">
+                <div className="flex items-center justify-between gap-1.5 mb-0.5">
+                  <label
+                    htmlFor="billing-summary-discount"
+                    className="text-[11px] font-bold uppercase tracking-wide text-[#475569] cursor-pointer"
+                    title="Discount (F6)"
+                  >
+                    Discount
+                  </label>
+                  {billFinancials.invoiceDiscountPaise > 0 && (
+                    <span className="text-xs font-mono tabular-nums font-bold text-[#B45309] whitespace-nowrap">
+                      -{formatINR(billFinancials.invoiceDiscountPaise, false)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1">
+                  <div className="relative flex items-center">
+                    <input
+                      id="billing-summary-discount"
+                      ref={!isMobileViewport ? refAdditionalDiscount : undefined}
+                      data-bill-summary="discount"
+                      type="number"
+                      step="any"
+                      min="0"
+                      max="100"
+                      value={discountPercentText}
+                      onChange={(e) => handleDiscountPercentChange(e.target.value)}
+                      onFocus={(e) => e.target.select()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (e.shiftKey) {
+                            refSearch.current?.focus();
+                            refSearch.current?.select();
+                          } else if (refFreight.current) {
+                            refFreight.current.focus();
+                            refFreight.current.select();
+                          } else {
+                            focusPackedByOrNext();
+                          }
+                        } else if (e.key === 'Backspace' && !discountPercentText) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          refSearch.current?.focus();
+                          refSearch.current?.select();
+                        }
+                      }}
+                      placeholder="%"
+                      aria-label="Discount Percent"
+                      className="w-16 h-9 bg-white border border-[#CBD5E1] rounded-[6px] pl-1.5 pr-4 text-right font-mono tabular-nums font-bold text-[15px] text-[#B45309] mas-focus-ring"
+                    />
+                    <span className="absolute right-1.5 text-[11px] font-bold text-[#B45309] pointer-events-none">%</span>
+                  </div>
+                  <div className="relative flex items-center">
+                    <span className="absolute left-1.5 text-[11px] font-bold text-[#B45309] pointer-events-none">₹</span>
+                    <input
+                      id="billing-summary-discount-rs"
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={discountRupeesText}
+                      onChange={(e) => handleDiscountRupeesChange(e.target.value)}
+                      onFocus={(e) => e.target.select()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (e.shiftKey) {
+                            refAdditionalDiscount.current?.focus();
+                            refAdditionalDiscount.current?.select();
+                          } else if (refFreight.current) {
+                            refFreight.current.focus();
+                            refFreight.current.select();
+                          } else {
+                            focusPackedByOrNext();
+                          }
+                        }
+                      }}
+                      placeholder="₹"
+                      aria-label="Discount Rupees"
+                      className="w-20 h-9 bg-white border border-[#CBD5E1] rounded-[6px] pl-4 pr-1.5 text-right font-mono tabular-nums font-bold text-[15px] text-[#B45309] mas-focus-ring"
+                    />
+                  </div>
+                </div>
               </div>
-              <div className="text-xl xl:text-2xl font-bold font-mono tabular-nums text-[#0F172A] leading-none mt-1 whitespace-nowrap">
-                {formatINR(roundedTotalPaise)}
-              </div>
-            </div>
-          </div>
 
-          {/* Horizontal Bar 2 — Flat Logistics & Actions Strip (Inline) */}
-          <div className="px-3 lg:px-4 py-2 bg-white flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 min-w-0">
-            {/* Left Side: Flat Transporter Name + Packed By side-by-side */}
-            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 min-w-0 flex-1">
-              <div className="flex items-center gap-2 min-w-0">
+              {/* Tax (GST) — strictly ONLY in Tax Invoice (PAKKA_GST) mode */}
+              {invoiceType === 'PAKKA_GST' && (
+                <div className="shrink-0">
+                  <label className="flex items-center gap-1 mb-0.5 text-[11px] font-bold uppercase tracking-wide text-[#475569] cursor-pointer hover:text-[#0F172A]">
+                    <input
+                      type="checkbox"
+                      tabIndex={-1}
+                      data-enter-skip="true"
+                      checked={applyFreightTransportGst}
+                      onChange={(e) => setApplyFreightTransportGst(e.target.checked)}
+                      className="w-3.5 h-3.5 text-[#2563EB] rounded cursor-pointer"
+                      title="Include GST on Freight"
+                    />
+                    <span>Tax (GST)</span>
+                  </label>
+                  <div
+                    className="h-9 flex items-center gap-1 text-base font-mono font-bold tabular-nums text-[#0F172A] whitespace-nowrap"
+                    title={
+                      igstPaise > 0
+                        ? `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • IGST ${formatINR(igstPaise)}`
+                        : `Taxable ${formatINR(billFinancials.effectiveTaxablePaise)} • CGST ${formatINR(cgstPaise)} + SGST ${formatINR(sgstPaise)}`
+                    }
+                  >
+                    <span>{formatINR(billFinancials.totalTaxPaise)}</span>
+                    <span className="text-[11px] font-semibold text-[#64748B]">
+                      {igstPaise > 0 ? '(I)' : '(C+S)'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Other Charges / Freight */}
+              <div className="shrink-0">
                 <label
-                  htmlFor="billing-transporter-name"
-                  className="text-sm font-medium text-[#475569] inline-flex items-center gap-1.5 shrink-0"
+                  htmlFor="billing-summary-freight"
+                  className="block mb-0.5 text-[11px] font-bold uppercase tracking-wide text-[#475569] whitespace-nowrap"
                 >
-                  <Truck className="w-4 h-4 text-[#64748B] shrink-0" />
-                  <span>Transporter Name</span>
+                  Other Charges / Freight
                 </label>
                 <input
-                  id="billing-transporter-name"
-                  ref={!isMobileViewport ? refTransporterName : undefined}
-                  type="text"
-                  data-enter-skip="true"
-                  data-enter-ignore="true"
-                  value={transporterName}
-                  onChange={(e) => setTransporterName(e.target.value)}
+                  id="billing-summary-freight"
+                  ref={!isMobileViewport ? refFreight : undefined}
+                  data-bill-summary="freight"
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={freightChargesRupees}
+                  onChange={(e) => setFreightChargesRupees(e.target.value)}
+                  onFocus={(e) => e.target.select()}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (!focusPackedBy()) {
-                        refCheckoutBtn.current?.focus();
+                      if (e.shiftKey) {
+                        refAdditionalDiscount.current?.focus();
+                        refAdditionalDiscount.current?.select();
+                      } else {
+                        focusPackedByOrNext();
                       }
-                    }
-                  }}
-                  placeholder="Transporter name (Optional)"
-                  className="w-44 xl:w-56 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2.5 text-sm font-medium text-[#0F172A] mas-focus-ring"
-                />
-              </div>
-
-              <div className="flex items-center gap-2 min-w-0">
-                <label className="text-sm font-medium text-[#475569] shrink-0">Packed By</label>
-                <AutoCompleteInput
-                  inputRef={!isMobileViewport ? refPackedByInput : undefined}
-                  data-bill-summary="packed-by"
-                  ariaLabel="Packed By Staff"
-                  value={packedBy}
-                  options={packedByOptions}
-                  allowCustom={true}
-                  maxVisible={40}
-                  minDropdownWidth={220}
-                  placeholder="Select or type name (Optional)"
-                  containerClassName="w-44 xl:w-52 shrink-0"
-                  className="w-full min-w-0 h-9 bg-white border border-[#E2E8F0] rounded-[6px] px-2.5 text-sm font-medium text-[#0F172A] mas-focus-ring truncate"
-                  onChange={(val) => setPackedBy(val)}
-                  onSelectAndAdvance={() => {
-                    requestAnimationFrame(() => {
-                      refCheckoutBtn.current?.focus();
-                    });
-                  }}
-                  onShiftEnter={() => {
-                    if (refCashTendered.current) {
-                      refCashTendered.current.focus();
-                      refCashTendered.current.select();
-                    } else if (refFreight.current) {
-                      refFreight.current.focus();
-                      refFreight.current.select();
-                    } else {
+                    } else if (e.key === 'Backspace' && (!freightChargesRupees || freightChargesRupees === '')) {
+                      e.preventDefault();
+                      e.stopPropagation();
                       refAdditionalDiscount.current?.focus();
                       refAdditionalDiscount.current?.select();
                     }
                   }}
+                  placeholder="0"
+                  className="w-24 h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2 text-right font-mono tabular-nums font-bold text-[15px] text-[#0F172A] mas-focus-ring"
                 />
               </div>
-            </div>
 
-            {/* Right Side: Primary Action Buttons in One Horizontal Row */}
-            <div className="flex items-center gap-2 shrink-0">
+              {/* Highlighted Net Total Box */}
+              <div className="shrink-0 text-right px-3.5 py-1.5 rounded-[6px] bg-[#EFF6FF] border-2 border-[#0F172A] min-w-[165px]">
+                <div className="flex items-center justify-end gap-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#0F172A]">
+                    Net Total
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                      invoiceType === 'PAKKA_GST'
+                        ? 'bg-[#2563EB] text-white'
+                        : 'bg-[#0F172A] text-white'
+                    }`}
+                  >
+                    {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
+                  </span>
+                </div>
+                <div className="text-xl xl:text-2xl font-extrabold font-mono tabular-nums text-[#0F172A] leading-tight mt-0.5 whitespace-nowrap">
+                  {formatINR(roundedTotalPaise)}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Classic Single-Row Bottom Action Strip (All Visible at Once) */}
+          <div className="px-3 lg:px-4 py-1.5 bg-white flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 py-0.5">
+              <button
+                ref={!isMobileViewport ? refCheckoutBtn : undefined}
+                type="button"
+                onClick={handleSaveOnly}
+                disabled={isSavedOnScreen || items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher || editingInvoiceIsConverted}
+                onKeyDown={(e) => {
+                  if (e.shiftKey && e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!focusPackedBy()) {
+                      if (refFreight.current) {
+                        refFreight.current.focus();
+                        refFreight.current.select();
+                      }
+                    }
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!isSavedOnScreen && items.length > 0 && !isReadOnlyLicense && canCreateCurrentVoucher && !editingInvoiceIsConverted) {
+                      handleSaveOnly();
+                    }
+                  }
+                }}
+                className="h-9 px-3 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] disabled:cursor-not-allowed text-white font-bold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                title={
+                  isReadOnlyLicense
+                    ? 'Operating in Read-Only Mode'
+                    : editingInvoiceIsConverted
+                      ? 'Converted Estimate Memos are read-only'
+                      : isSavedOnScreen
+                        ? 'Already saved — edit any field to update or click New for a fresh bill'
+                        : editingInvoiceId
+                          ? 'Update Saved Document (F4)'
+                          : 'Save Document (F4)'
+                }
+              >
+                <Save className="w-4 h-4" />
+                <span>{isSavedOnScreen ? 'Saved' : editingInvoiceId ? 'Update (F4)' : 'Save (F4)'}</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={() => void handleResetBill()}
+                className="h-9 px-2.5 bg-white hover:bg-[#EFF6FF] border border-[#CBD5E1] text-[#1D4ED8] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Reset Screen for a New Bill"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                <span>New</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                disabled={Boolean(editingInvoiceId && editingInvoiceIsConverted)}
+                onClick={handleModifyAction}
+                className="h-9 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title={editingInvoiceId ? 'Edit Loaded Document' : 'Pick Saved Document to Modify'}
+              >
+                <Pencil className="w-3.5 h-3.5 text-[#475569]" />
+                <span>Modify</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={() => setShowBillSearchModal(true)}
+                className="h-9 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Search & Load Saved Bills / Memos"
+              >
+                <Search className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>Search</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={handlePrintCurrentAction}
+                disabled={items.length === 0 && !lastSavedBillData}
+                className="h-9 px-2.5 bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Print Document"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print</span>
+              </button>
+
               <button
                 type="button"
                 tabIndex={-1}
                 data-enter-skip="true"
                 onClick={handleOpenPreview}
                 disabled={items.length === 0}
-                className="h-10 px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-45 disabled:cursor-not-allowed text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
-                title={
-                  invoiceType === 'PAKKA_GST'
-                    ? 'Preview Tax Invoice (F10)'
-                    : 'Preview Estimate Memo (F10)'
-                }
+                className="h-9 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Preview Document (F10)"
               >
-                <Eye className="w-4 h-4 text-[#475569]" />
+                <Eye className="w-3.5 h-3.5 text-[#475569]" />
                 <span>Preview</span>
               </button>
 
@@ -5224,46 +5834,12 @@ export default function BillingScreen() {
                 type="button"
                 tabIndex={-1}
                 data-enter-skip="true"
-                onClick={handleSaveOnly}
-                disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
-                className="h-10 px-3.5 bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] disabled:cursor-not-allowed text-white font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
-                title="Save Bill Without Printing"
+                onClick={handleOpenSelectedPartyLedger}
+                className="h-9 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Open Selected Customer Ledger"
               >
-                <Save className="w-4 h-4" />
-                <span>Save</span>
-              </button>
-
-              <button
-                ref={!isMobileViewport ? refCheckoutBtn : undefined}
-                type="button"
-                onClick={handleOpenCheckout}
-                disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
-                onKeyDown={(e) => {
-                  if (e.shiftKey && e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (!focusPackedBy()) {
-                      focusPaidAmountOrNext();
-                    }
-                  } else if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (items.length > 0 && !isReadOnlyLicense && canCreateCurrentVoucher) {
-                      handleOpenCheckout();
-                    }
-                  }
-                }}
-                className="h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] disabled:cursor-not-allowed text-white font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
-                title={
-                  isReadOnlyLicense
-                    ? 'Operating in Read-Only Mode'
-                    : !canCreateCurrentVoucher
-                    ? 'Blocked by staff RBAC permissions'
-                    : 'Final Preview, Save & Print (Ctrl+A / Ctrl+S)'
-                }
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>Save &amp; Print</span>
+                <BookOpen className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>Ledger</span>
               </button>
 
               <button
@@ -5272,50 +5848,165 @@ export default function BillingScreen() {
                 data-enter-skip="true"
                 onClick={() => handleDispatchBillWhatsApp()}
                 disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
-                className="h-10 px-3 bg-white hover:bg-[#ECFDF5] border border-[#E2E8F0] disabled:opacity-45 disabled:cursor-not-allowed text-[#047857] font-semibold rounded-[6px] inline-flex items-center gap-1.5 text-sm cursor-pointer transition-colors whitespace-nowrap"
-                title={
-                  canDispatchWhatsApp
-                    ? 'Send PDF & Message via WhatsApp (Alt+W)'
-                    : 'WhatsApp dispatch disabled by plan/entitlements'
-                }
+                className="h-9 px-2.5 bg-white hover:bg-[#ECFDF5] border border-[#CBD5E1] disabled:opacity-45 text-[#047857] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Send PDF & Message via WhatsApp (Alt+W)"
               >
-                <MessageCircle className="w-4 h-4" />
+                <MessageCircle className="w-3.5 h-3.5" />
                 <span>WhatsApp</span>
               </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={handleDownloadDirectPdf}
+                disabled={items.length === 0 && !lastSavedBillData}
+                className="h-9 px-2.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
+                title="Download PDF"
+              >
+                <Download className="w-3.5 h-3.5 text-[#2563EB]" />
+                <span>PDF</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                disabled={navLoading}
+                onClick={() => void handleNavigateSavedBill('PREV')}
+                className="h-9 px-2 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-[6px] text-sm font-semibold text-[#0F172A] inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Load Previous Saved Bill"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                disabled={navLoading}
+                onClick={() => void handleNavigateSavedBill('NEXT')}
+                className="h-9 px-2 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-[6px] text-sm font-semibold text-[#0F172A] inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                title="Load Next Saved Bill"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                disabled={!editingInvoiceId || editingInvoiceIsConverted || editingInvoiceStatus !== 'ACTIVE' || isReadOnlyLicense}
+                onClick={() => setShowPinDeleteModal(true)}
+                className="h-9 px-2.5 bg-white hover:bg-[#FEF2F2] border border-red-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-[6px] text-sm font-semibold text-[#B91C1C] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="Delete Saved Document (Requires Owner Approval PIN)"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete (PIN)</span>
+              </button>
+            </div>
+
+            <span className="hidden xl:inline-block text-[11px] font-mono font-semibold text-[#64748B] whitespace-nowrap shrink-0">
+              F4 Save &bull; Esc &rarr; Totals
+            </span>
+          </div>
+        </div>
+
+        {/* MOBILE (<768px) COMPACT BOTTOM SUMMARY & ACTION STRIP (Inside zero-scroll flex shell) */}
+        <div className="md:hidden shrink-0 bg-white border-t border-[#CBD5E1] px-3 py-2 flex flex-col gap-1.5 no-print">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex items-center gap-1.5">
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  invoiceType === 'PAKKA_GST'
+                    ? 'bg-[#EFF6FF] text-[#2563EB]'
+                    : 'bg-[#F1F5F9] text-[#0F172A]'
+                }`}
+              >
+                {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
+              </span>
+              <span className="text-xs text-[#475569] font-semibold">
+                {items.length} items &bull; Qty {items.reduce((acc, it) => acc + it.quantity, 0)}
+              </span>
+            </div>
+            <div className="text-lg font-extrabold font-mono tabular-nums text-[#0F172A]">
+              Net: {formatINR(roundedTotalPaise)}
             </div>
           </div>
-        </div>
-      </div>
-
-      {/* MOBILE (<768px) PINNED STICKY CHECKOUT BAR directly above 60px Bottom Nav */}
-      <div className="md:hidden fixed inset-x-0 bottom-[calc(60px+env(safe-area-inset-bottom))] z-40 bg-white border-t border-[#E2E8F0] px-4 py-2 flex items-center justify-between gap-3 no-print">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                invoiceType === 'PAKKA_GST'
-                  ? 'bg-[#EFF6FF] text-[#2563EB]'
-                  : 'bg-[#F1F5F9] text-[#475569]'
-              }`}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <button
+              type="button"
+              onClick={handleSaveOnly}
+              disabled={isSavedOnScreen || items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher || editingInvoiceIsConverted}
+              className="min-h-[38px] px-3 rounded-[6px] bg-[#2563EB] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-bold text-xs inline-flex items-center gap-1 shrink-0"
             >
-              {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
-            </span>
-            <span className="text-[11px] text-[#475569] font-medium">({items.length} items)</span>
-          </div>
-          <div className="text-[20px] font-bold font-mono tabular-nums text-[#0F172A] leading-tight mt-0.5">
-            {formatINR(roundedTotalPaise)}
+              <Save className="w-3.5 h-3.5" />
+              <span>{isSavedOnScreen ? 'Saved' : editingInvoiceId ? 'Update (F4)' : 'Save (F4)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleResetBill()}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#1D4ED8] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <PlusCircle className="w-3.5 h-3.5" />
+              <span>New</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBillSearchModal(true)}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Search</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintCurrentAction}
+              disabled={items.length === 0 && !lastSavedBillData}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-[#0F172A] disabled:opacity-45 text-white font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenPreview}
+              disabled={items.length === 0}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Preview</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadDirectPdf}
+              disabled={items.length === 0 && !lastSavedBillData}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDispatchBillWhatsApp()}
+              disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#047857] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenSelectedPartyLedger}
+              className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Ledger</span>
+            </button>
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={handleOpenCheckout}
-          disabled={items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher}
-          className="min-h-[44px] px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-semibold text-sm inline-flex items-center justify-center gap-2 shrink-0 transition-colors duration-150 ease-out cursor-pointer"
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          <span>Save &amp; Print</span>
-        </button>
       </div>
 
       {/* Quick Create Customer Modal */}
@@ -5360,7 +6051,7 @@ export default function BillingScreen() {
             handleSwitchInvoiceType(type);
           }}
           initialPaymentMode={paymentMode}
-          initialCashTendered={cashTenderedRupees}
+          isEditing={Boolean(editingInvoiceId)}
           onConfirmAndPrint={handleConfirmAndPrint}
           onClose={() => {
             setShowCheckoutModal(false);
@@ -5372,17 +6063,23 @@ export default function BillingScreen() {
       {/* Tax Invoice / Estimate Memo Final Preview & Print Modal (Preview / F10 / Reprint) */}
       {showPakkaModal && (
         <PakkaGSTInvoiceModal
-          data={activePrintData || buildPrintData()}
+          data={activePrintData || (isSavedOnScreen && lastSavedBillData ? lastSavedBillData : buildPrintData())}
           storeId={activeStoreId}
-          partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
-          invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
+          partyId={
+            activePrintData || (isSavedOnScreen && lastSavedBillData)
+              ? lastSavedBillMeta?.partyId || selectedParty.id
+              : selectedParty.id
+          }
+          invoiceId={
+            activePrintData || (isSavedOnScreen && lastSavedBillData)
+              ? lastSavedBillMeta?.invoiceId || editingInvoiceId || undefined
+              : editingInvoiceId || undefined
+          }
+          remarks={billRemarks}
           onClose={() => {
-            const wasReprint = Boolean(activePrintData);
             setShowPakkaModal(false);
             setActivePrintData(null);
-            if (wasReprint) {
-              refCustomer.current?.focus();
-            } else {
+            if (!isSavedOnScreen && !editingInvoiceId) {
               refSearch.current?.focus();
             }
           }}
@@ -5772,6 +6469,40 @@ export default function BillingScreen() {
           setShowOwnerPinModal(false);
         }}
       />
+
+      <BillSearchModal
+        isOpen={showBillSearchModal}
+        storeId={activeStoreId}
+        onSelectBill={(bill) => {
+          loadSavedInvoiceIntoBilling(
+            bill,
+            `Loaded ${bill.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${bill.invoice_number}`
+          );
+        }}
+        onClose={() => setShowBillSearchModal(false)}
+      />
+
+      {editingInvoiceId && (
+        <PinDeleteBillModal
+          isOpen={showPinDeleteModal}
+          storeId={activeStoreId}
+          invoiceId={editingInvoiceId}
+          invoiceNumber={invoiceNumber}
+          invoiceType={invoiceType}
+          customerName={selectedParty?.name || 'Counter Cash Customer'}
+          onDeleted={(deletedNo) => {
+            setShowPinDeleteModal(false);
+            void syncAccountingState(queryClient, activeStoreId, {
+              partyId: selectedParty?.id,
+              scope: 'INVOICE_SAVED',
+            });
+            void handleResetBill();
+            setAlertMessage(`✓ Deleted ${invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${deletedNo}`);
+            setTimeout(() => setAlertMessage(null), 4500);
+          }}
+          onClose={() => setShowPinDeleteModal(false)}
+        />
+      )}
 
       {waMultiModalData && (
         <WhatsAppMultiNumberModal

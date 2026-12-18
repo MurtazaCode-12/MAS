@@ -31,7 +31,10 @@ interface AuditLogEntry {
 
 export default function SecurityPinManager() {
   const { activeStore } = useTenantConfig();
-  const { getApprovalPinStatus, setApprovalPin } = useStaffRole();
+  const { getApprovalPinStatus, setApprovalPin, isCompanyAdmin, membershipRole } = useStaffRole();
+  const canConfigureOwnerPin =
+    isCompanyAdmin ||
+    ['OWNER', 'COMPANY_ADMIN', 'ADMIN'].includes(String(membershipRole || '').toUpperCase());
 
   const [pinStatus, setPinStatus] = useState<{
     is_pin_configured: boolean;
@@ -75,7 +78,19 @@ export default function SecurityPinManager() {
         .from('audit_logs')
         .select('*')
         .eq('store_id', activeStore.id)
-        .in('action', ['PIN_CONFIGURED', 'PIN_OVERRIDE', 'PIN_FAILED', 'PIN_LOCKED', 'CREDIT_LIMIT_OVERRIDE', 'CREDIT_LOCK_OVERRIDE', 'RATE_OVERRIDE', 'VOID_ESTIMATE_MEMO', 'STOCK_ADJUSTMENT'])
+        .in('action', [
+          'PIN_CONFIGURED',
+          'OWNER_PIN_UPDATED',
+          'INVOICE_DELETED_WITH_PIN',
+          'PIN_OVERRIDE',
+          'PIN_FAILED',
+          'PIN_LOCKED',
+          'CREDIT_LIMIT_OVERRIDE',
+          'CREDIT_LOCK_OVERRIDE',
+          'RATE_OVERRIDE',
+          'VOID_ESTIMATE_MEMO',
+          'STOCK_ADJUSTMENT',
+        ])
         .order('timestamp', { ascending: false })
         .limit(20);
 
@@ -98,9 +113,17 @@ export default function SecurityPinManager() {
     e.preventDefault();
     setFormMsg(null);
 
+    if (!canConfigureOwnerPin) {
+      setFormMsg({
+        text: 'Only Store Owner or Company Admin may set or change the Owner Approval PIN.',
+        isError: true,
+      });
+      return;
+    }
+
     const cleanPin = newPin.trim();
-    if (cleanPin.length < 4 || cleanPin.length > 6 || !/^\d+$/.test(cleanPin)) {
-      setFormMsg({ text: 'PIN must be strictly 4 to 6 numeric digits.', isError: true });
+    if (cleanPin.length < 4 || cleanPin.length > 8 || !/^\d+$/.test(cleanPin)) {
+      setFormMsg({ text: 'Owner Approval PIN must be strictly 4 to 8 numeric digits.', isError: true });
       return;
     }
 
@@ -114,7 +137,7 @@ export default function SecurityPinManager() {
       const res = await setApprovalPin(cleanPin);
       if (res.success) {
         setFormMsg({
-          text: '✓ Approval PIN successfully hashed with Bcrypt (Blowfish-10) and enforced.',
+          text: res.message || 'Owner Approval PIN successfully saved and enforced.',
           isError: false,
         });
         setNewPin('');
@@ -122,10 +145,10 @@ export default function SecurityPinManager() {
         await fetchStatus();
         await fetchAuditLogs();
       } else {
-        setFormMsg({ text: res.message || 'Failed to set PIN.', isError: true });
+        setFormMsg({ text: res.message || 'Failed to set Owner Approval PIN.', isError: true });
       }
     } catch (err: any) {
-      setFormMsg({ text: err.message || 'Failed to update PIN.', isError: true });
+      setFormMsg({ text: err.message || 'Failed to update Owner Approval PIN.', isError: true });
     } finally {
       setIsSubmitting(false);
     }
@@ -184,13 +207,13 @@ export default function SecurityPinManager() {
             </div>
             <h3 className="text-sm font-bold text-slate-900 mt-1">
               {pinStatus.is_pin_configured 
-                ? 'Manager PIN Configured' 
+                ? 'Owner Approval PIN Configured' 
                 : 'Setup-Before-Use Enforced'}
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
               {pinStatus.is_pin_configured
-                ? 'Manager overrides are protected. Zero-trust Bcrypt cryptographic verification is active.'
-                : 'Sensitive overrides are strictly blocked until an Administrator configures the 4–6 digit PIN below.'}
+                ? 'Bill deletion, credit overrides, and manager actions are protected by Bcrypt verification.'
+                : 'Deleting saved bills or sensitive overrides is blocked until the Owner configures a 4–8 digit PIN below.'}
             </p>
           </div>
         </div>
@@ -229,12 +252,13 @@ export default function SecurityPinManager() {
         </div>
       </div>
 
-      {/* Set / Change PIN Form */}
+      {/* Set / Change PIN Form (OWNER / COMPANY_ADMIN Only) */}
+      {canConfigureOwnerPin && (
       <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm space-y-4">
         <div className="flex items-center space-x-2 pb-2.5 border-b border-slate-200">
           <KeyRound className="w-4 h-4 text-blue-600" />
           <h3 className="text-sm font-bold text-slate-900">
-            {pinStatus.is_pin_configured ? 'Update Manager Approval PIN' : 'Configure Initial Approval PIN'}
+            {pinStatus.is_pin_configured ? 'Update Owner Approval PIN' : 'Set Owner Approval PIN'}
           </h3>
         </div>
 
@@ -259,16 +283,16 @@ export default function SecurityPinManager() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-slate-700 font-bold mb-1 text-xs">
-                New Approval PIN <span className="text-red-500">*</span>
+                New Owner Approval PIN <span className="text-red-500">*</span>
               </label>
               <div className="relative">
                 <input
                   type={showPin ? 'text' : 'password'}
-                  maxLength={6}
+                  maxLength={8}
                   required
                   value={newPin}
                   onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="4–6 numeric digits"
+                  placeholder="4–8 numeric digits"
                   className="w-full bg-slate-50 border border-slate-300 rounded p-2.5 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
                 />
                 <button
@@ -279,7 +303,7 @@ export default function SecurityPinManager() {
                   {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
-              <p className="text-[10px] text-slate-400 mt-1">Between 4 and 6 numeric digits only.</p>
+              <p className="text-[10px] text-slate-400 mt-1">Between 4 and 8 numeric digits only.</p>
             </div>
 
             <div>
@@ -288,7 +312,7 @@ export default function SecurityPinManager() {
               </label>
               <input
                 type={showPin ? 'text' : 'password'}
-                maxLength={6}
+                maxLength={8}
                 required
                 value={confirmPin}
                 onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
@@ -308,11 +332,12 @@ export default function SecurityPinManager() {
               className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all"
             >
               <ShieldCheck className="w-4 h-4" />
-              <span>{isSubmitting ? 'Hashing & Enforcing...' : 'Enforce Approval PIN'}</span>
+              <span>{isSubmitting ? 'Saving PIN...' : 'Save Owner Approval PIN'}</span>
             </button>
           </div>
         </form>
       </div>
+      )}
 
       {/* Security Audit Trail */}
       <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm space-y-3">

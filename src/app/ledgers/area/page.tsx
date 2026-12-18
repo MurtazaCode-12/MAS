@@ -5,8 +5,10 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
   Calendar,
+  Download,
   ExternalLink,
   MapPin,
+  Printer,
   RefreshCw,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -31,6 +33,12 @@ import {
 } from '@/lib/ledger-utils';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
+import MultiSelectFilter, { type MultiSelectOption } from '@/components/filters/MultiSelectFilter';
+import {
+  exportLedgerOrReportPdf,
+  printLedgerOrReportTable,
+  type LedgerReportExportConfig,
+} from '@/lib/ledger-report-export';
 
 interface AreaRow {
   id: string;
@@ -54,7 +62,11 @@ function AreaLedgerContent() {
   const { activeStore } = useTenantConfig();
   const storeId = activeStore?.id || INITIAL_MOCK_STORE.id;
 
-  const [selectedAreaKey, setSelectedAreaKey] = useState<string>(() => searchParams.get('area') || '');
+  const [selectedAreaKeys, setSelectedAreaKeys] = useState<string[]>(() => {
+    const areaParam = searchParams.get('area');
+    return areaParam ? [areaParam] : [];
+  });
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
 
@@ -201,35 +213,123 @@ function AreaLedgerContent() {
     );
   }, [areaDataset?.areas, areaDataset?.parties, areaNameById]);
 
-  useEffect(() => {
-    if (!selectedAreaKey && areaOptions.length > 0) {
-      const withParties = areaOptions.find((a) => a.count > 0 && a.name !== 'Unassigned Area');
-      setSelectedAreaKey((withParties || areaOptions[0]).key);
-    }
-  }, [areaOptions, selectedAreaKey]);
-
-  const activeAreaOption = useMemo(
-    () => areaOptions.find((o) => o.key === selectedAreaKey) || null,
-    [areaOptions, selectedAreaKey]
+  const areaMultiOptions: MultiSelectOption[] = useMemo(
+    () =>
+      areaOptions.map((o) => ({
+        value: o.key,
+        label: o.name,
+        sublabel: `${o.count} ${o.count === 1 ? 'party' : 'parties'}`,
+      })),
+    [areaOptions]
   );
 
+  const selectedAreaOptions = useMemo(() => {
+    if (selectedAreaKeys.length === 0) return areaOptions;
+    const set = new Set(selectedAreaKeys);
+    return areaOptions.filter((o) => set.has(o.key));
+  }, [areaOptions, selectedAreaKeys]);
+
   const areaSummary = useMemo(() => {
-    if (!activeAreaOption) {
-      return computeAreaLedgerSummary({ parties: [], invoices: [], areaName: '' });
+    const nonCounterParties = (areaDataset?.parties || []).filter(
+      (p) => !p.name.toLowerCase().includes('counter cash')
+    );
+    const seenPartyIds = new Set<string>();
+    const combinedRows: Array<{
+      partyId: string;
+      partyName: string;
+      areaName: string;
+      phone: string;
+      salespersonName: string;
+      openingBalancePaise: number;
+      totalBilledPaise: number;
+      totalPaidPaise: number;
+      netBalanceDuePaise: number;
+    }> = [];
+
+    for (const opt of selectedAreaOptions) {
+      const s = computeAreaLedgerSummary({
+        parties: nonCounterParties,
+        invoices: areaDataset?.invoices || [],
+        payments: areaDataset?.payments || [],
+        areaId: opt.areaId,
+        areaName: opt.name,
+        areaNameById,
+        fromDate: fromDate || undefined,
+        toDate: toDate || undefined,
+      });
+      for (const r of s.rows) {
+        if (seenPartyIds.has(r.partyId)) continue;
+        seenPartyIds.add(r.partyId);
+        combinedRows.push({
+          ...r,
+          areaName: opt.name,
+        });
+      }
     }
-    return computeAreaLedgerSummary({
-      parties: (areaDataset?.parties || []).filter(
-        (p) => !p.name.toLowerCase().includes('counter cash')
-      ),
-      invoices: areaDataset?.invoices || [],
-      payments: areaDataset?.payments || [],
-      areaId: activeAreaOption.areaId,
-      areaName: activeAreaOption.name,
-      areaNameById,
-      fromDate: fromDate || undefined,
-      toDate: toDate || undefined,
-    });
-  }, [activeAreaOption, areaDataset, areaNameById, fromDate, toDate]);
+
+    combinedRows.sort((a, b) => a.partyName.localeCompare(b.partyName, undefined, { sensitivity: 'base' }));
+
+    return {
+      totalParties: combinedRows.length,
+      totalOpeningPaise: combinedRows.reduce((s, r) => s + r.openingBalancePaise, 0),
+      totalBilledPaise: combinedRows.reduce((s, r) => s + r.totalBilledPaise, 0),
+      totalPaidPaise: combinedRows.reduce((s, r) => s + r.totalPaidPaise, 0),
+      totalNetBalanceDuePaise: combinedRows.reduce((s, r) => s + r.netBalanceDuePaise, 0),
+      rows: combinedRows,
+    };
+  }, [selectedAreaOptions, areaDataset, areaNameById, fromDate, toDate]);
+
+  const buildAreaExportConfig = (): LedgerReportExportConfig => {
+    const areaFilterDesc =
+      selectedAreaKeys.length === 0
+        ? `All Areas (${areaOptions.length})`
+        : selectedAreaOptions.map((a) => a.name).join(', ');
+    return {
+      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+      title: 'Area-Based Ledger Report',
+      subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()}`,
+      filterSummary: `Areas: ${areaFilterDesc}`,
+      filename: `Area_Ledger_${getTodayISO()}`,
+      columns: [
+        { label: 'Customer Name', widthPct: 26, align: 'LEFT' },
+        { label: 'Area', widthPct: 14, align: 'LEFT' },
+        { label: 'Salesperson', widthPct: 14, align: 'LEFT' },
+        { label: 'Opening', widthPct: 11, align: 'RIGHT' },
+        { label: 'Total Billed', widthPct: 11, align: 'RIGHT' },
+        { label: 'Total Paid', widthPct: 11, align: 'RIGHT' },
+        { label: 'Net Due', widthPct: 13, align: 'RIGHT' },
+      ],
+      rows: areaSummary.rows.map((r) => [
+        r.partyName,
+        r.areaName,
+        r.salespersonName,
+        `${formatINR(Math.abs(r.openingBalancePaise))} ${r.openingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+        formatINR(r.totalBilledPaise),
+        formatINR(r.totalPaidPaise),
+        `${formatINR(Math.abs(r.netBalanceDuePaise))} ${r.netBalanceDuePaise < 0 ? 'Cr' : 'Dr'}`,
+      ]),
+      totalsRow: [
+        `GRAND TOTAL (${areaSummary.totalParties} Parties)`,
+        '',
+        '',
+        `${formatINR(Math.abs(areaSummary.totalOpeningPaise))} ${areaSummary.totalOpeningPaise < 0 ? 'Cr' : 'Dr'}`,
+        formatINR(areaSummary.totalBilledPaise),
+        formatINR(areaSummary.totalPaidPaise),
+        `${formatINR(Math.abs(areaSummary.totalNetBalanceDuePaise))} ${areaSummary.totalNetBalanceDuePaise < 0 ? 'Cr' : 'Dr'}`,
+      ],
+    };
+  };
+
+  const handlePrintAreaLedger = async () => {
+    const res = await printLedgerOrReportTable(buildAreaExportConfig());
+    if (!res.ok) setExportMsg(res.error || 'Could not print area ledger.');
+  };
+
+  const handleExportAreaPdf = () => {
+    exportLedgerOrReportPdf(buildAreaExportConfig());
+    setExportMsg(`Downloaded Area Ledger PDF (${areaSummary.totalParties} parties).`);
+    setTimeout(() => setExportMsg(null), 3000);
+  };
 
   return (
     <div className="w-full min-h-[calc(100vh-56px)] bg-[#F8FAFC] text-[#0F172A] px-4 lg:px-6 py-4 space-y-4">
@@ -249,15 +349,41 @@ function AreaLedgerContent() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            disabled={areaSummary.rows.length === 0}
+            onClick={() => void handlePrintAreaLedger()}
+            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
+            <span>Print</span>
+          </button>
+          <button
+            type="button"
+            disabled={areaSummary.rows.length === 0}
+            onClick={handleExportAreaPdf}
+            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export PDF</span>
+          </button>
+        </div>
       </div>
+
+      {exportMsg && (
+        <div className="px-4 py-2 rounded-[6px] border bg-[#EFF6FF] border-blue-200 text-[#1D4ED8] text-xs font-medium">
+          {exportMsg}
+        </div>
+      )}
 
       {fetchError && (
         <div className="px-4 py-2.5 rounded-[6px] border bg-[#FEF2F2] border-red-200 text-[#B91C1C] text-xs font-medium">
@@ -269,20 +395,16 @@ function AreaLedgerContent() {
       <div className="bg-white border border-[#E2E8F0] rounded-[8px] p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
         <div className="md:col-span-5 space-y-1">
           <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Select Area ({areaOptions.length})
+            Select Areas ({areaOptions.length} Total)
           </label>
-          <select
-            value={selectedAreaKey}
-            onChange={(e) => setSelectedAreaKey(e.target.value)}
-            className="w-full h-[42px] px-3 bg-white border border-[#E2E8F0] rounded-[6px] text-sm font-semibold text-[#0F172A] mas-focus-ring cursor-pointer"
-          >
-            <option value="">Select Area...</option>
-            {areaOptions.map((opt) => (
-              <option key={opt.key} value={opt.key}>
-                {opt.name} ({opt.count} {opt.count === 1 ? 'party' : 'parties'})
-              </option>
-            ))}
-          </select>
+          <MultiSelectFilter
+            label="Areas"
+            allLabel="All Areas"
+            options={areaMultiOptions}
+            selectedValues={selectedAreaKeys}
+            onChange={setSelectedAreaKeys}
+            placeholder="Search area name..."
+          />
         </div>
 
         <div className="md:col-span-2 space-y-1">
@@ -390,8 +512,9 @@ function AreaLedgerContent() {
                 <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
                   <th className="py-2.5 px-3 w-12 text-center">#</th>
                   <th className="py-2.5 px-3">Customer / Company Name</th>
-                  <th className="py-2.5 px-3 w-36">Mobile</th>
-                  <th className="py-2.5 px-3 w-36">Salesperson</th>
+                  <th className="py-2.5 px-3 w-36">Area</th>
+                  <th className="py-2.5 px-3 w-32">Mobile</th>
+                  <th className="py-2.5 px-3 w-32">Salesperson</th>
                   <th className="py-2.5 px-3 text-right w-32">Opening</th>
                   <th className="py-2.5 px-3 text-right w-32">Total Billed</th>
                   <th className="py-2.5 px-3 text-right w-32">Total Paid</th>
@@ -402,8 +525,8 @@ function AreaLedgerContent() {
               <tbody className="divide-y divide-[#E2E8F0] text-sm">
                 {areaSummary.rows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-8 text-center text-sm text-[#64748B]">
-                      No parties assigned to {activeAreaOption?.name || 'this area'}.
+                    <td colSpan={10} className="py-8 text-center text-sm text-[#64748B]">
+                      No parties matched the selected area(s).
                     </td>
                   </tr>
                 ) : (
@@ -418,6 +541,9 @@ function AreaLedgerContent() {
                       </td>
                       <td className="py-2 px-3 font-semibold text-[#0F172A]">
                         {row.partyName}
+                      </td>
+                      <td className="py-2 px-3 text-xs font-medium text-[#2563EB]">
+                        {row.areaName}
                       </td>
                       <td className="py-2 px-3 font-mono text-xs text-[#475569]">
                         {row.phone || '—'}
@@ -461,7 +587,7 @@ function AreaLedgerContent() {
 
                 {areaSummary.rows.length > 0 && (
                   <tr className="bg-[#F8FAFC] border-t-2 border-[#E2E8F0] font-bold">
-                    <td colSpan={4} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
+                    <td colSpan={5} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
                       Area Grand Totals ({areaSummary.totalParties} Parties)
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-xs text-[#475569]">

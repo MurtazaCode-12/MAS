@@ -18,7 +18,7 @@ import { amountInIndianWords, buildA4InvoiceHtml } from './invoice-templates';
 
 export { amountInIndianWords };
 
-export type PdfPageFormat = 'A4' | 'A5';
+export type PdfPageFormat = 'MEMO_100x148' | 'A4' | 'A5';
 
 export interface LedgerStatementRow {
   transaction_date: string;
@@ -75,7 +75,7 @@ export function sanitizePdfText(input?: string | null): string {
     .trim();
 }
 
-function escapePdfLiteral(text: string): string {
+export function escapePdfLiteral(text: string): string {
   return sanitizePdfText(text)
     .replace(/\\/g, '\\\\')
     .replace(/\(/g, '\\(')
@@ -148,7 +148,7 @@ function wrapTextToWidth(text: string, maxWidthPt: number, fontSize: number, bol
 // MINIMAL VECTOR + TEXT PDF BUILDER (PDF 1.4)
 // ============================================================================
 
-class SimplePdfBuilder {
+export class SimplePdfBuilder {
   readonly width: number;
   readonly height: number;
   readonly margin: number;
@@ -159,7 +159,12 @@ class SimplePdfBuilder {
 
   constructor(format: PdfPageFormat) {
     // 1 mm = 2.83464567 pt
-    if (format === 'A5') {
+    if (format === 'MEMO_100x148') {
+      // 100.6mm x 148mm (285.17pt x 419.53pt) with ~3mm (8.5pt) margins
+      this.width = 285.17;
+      this.height = 419.53;
+      this.margin = 8.5;
+    } else if (format === 'A5') {
       this.width = 419.53;
       this.height = 595.28;
       this.margin = 18;
@@ -344,6 +349,9 @@ export function generateVoucherPdfBytes(
   format: PdfPageFormat = 'A4',
   storeMeta: EscPosStoreInfo = {}
 ): Uint8Array {
+  if (format === 'MEMO_100x148') {
+    return generateCustomMemoPdfBytes(data, storeMeta);
+  }
   const doc = new SimplePdfBuilder(format);
   const isA5 = format === 'A5';
   const isTax = data.invoiceType === 'PAKKA_GST';
@@ -1411,4 +1419,371 @@ export function printPdfBlob(blob: Blob): Promise<{ ok: boolean; error?: string 
     iframe.src = blobUrl;
     document.body.appendChild(iframe);
   });
+}
+
+// ============================================================================
+// CUSTOM 10.06 x 14.8 cm ESTIMATE MEMO PDF (MEMO_100x148) & REPORT TABLE PDF
+// ============================================================================
+
+function formatShortDatePdf(raw?: string | null): string {
+  const str = String(raw || '').trim();
+  if (!str) return '-';
+  const ddmmyyMatch = str.match(/^(\d{2})[-/](\d{2})[-/](\d{2})$/);
+  if (ddmmyyMatch) return `${ddmmyyMatch[1]}/${ddmmyyMatch[2]}/${ddmmyyMatch[3]}`;
+  const ddmmyyyyMatch = str.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (ddmmyyyyMatch) return `${ddmmyyyyMatch[1]}/${ddmmyyyyMatch[2]}/${ddmmyyyyMatch[3].slice(-2)}`;
+  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1].slice(-2)}`;
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    const dd = String(parsed.getDate()).padStart(2, '0');
+    const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+    const yy = String(parsed.getFullYear()).slice(-2);
+    return `${dd}/${mm}/${yy}`;
+  }
+  return str;
+}
+
+function format12HourTimePdf(raw?: string | null): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (/\b(?:AM|PM)\b/i.test(str)) return str.toUpperCase();
+  const timeMatch = str.match(/(\d{1,2}):(\d{2})/);
+  if (!timeMatch) return str;
+  const h24 = Number(timeMatch[1]);
+  const mins = timeMatch[2];
+  if (!Number.isFinite(h24) || h24 < 0 || h24 > 23) return str;
+  const period = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${mins} ${period}`;
+}
+
+export function generateCustomMemoPdfBytes(
+  data: BillPrintData,
+  storeMeta: EscPosStoreInfo = {}
+): Uint8Array {
+  const doc = new SimplePdfBuilder('MEMO_100x148');
+  const m = doc.margin;
+  const cw = doc.contentWidth;
+  const storeName = sanitizePdfText(storeMeta.name || 'MCODES ENTERPRISE').toUpperCase();
+  const custName = sanitizePdfText(data.customerName || 'Walk-In Customer');
+  const custAddress = sanitizePdfText(data.customerAddress || '');
+  const custArea = sanitizePdfText(data.customerArea || '');
+  const packedBy = sanitizePdfText(data.packedBy || '');
+  const transportName = sanitizePdfText(data.transportName || data.transporterName || '');
+  const billDateStr = formatShortDatePdf(data.invoiceDate);
+  const billTimeStr = format12HourTimePdf(data.invoiceTime);
+
+  const lineDiscTotal = Math.round(
+    (data.items || []).reduce((acc, it) => acc + Math.max(0, Number(it.discountPaise || 0)), 0)
+  );
+  const extraDisc = Math.max(0, Number(data.additionalDiscountPaise || 0));
+  const totalDiscPaise = extraDisc > 0 ? extraDisc : Number(data.discountPaise || 0);
+  const combinedDiscPaise =
+    extraDisc > 0 && lineDiscTotal > 0 ? extraDisc + lineDiscTotal : Math.max(0, totalDiscPaise);
+  const freightPaise = Math.max(
+    0,
+    Number(data.freightChargesPaise || 0) + Number(data.transportChargesPaise || 0) + Number(data.packingChargesPaise || 0)
+  );
+
+  let discPctStr = '';
+  if (data.additionalDiscountType === 'PERCENT' && Number(data.additionalDiscountValue || 0) > 0) {
+    discPctStr = `${Number(data.additionalDiscountValue)}%`;
+  } else if (Number(data.subtotalPaise || 0) > 0 && combinedDiscPaise > 0) {
+    const pct = Math.round((combinedDiscPaise / Number(data.subtotalPaise)) * 1000) / 10;
+    if (pct > 0) discPctStr = `${pct}%`;
+  }
+
+  const drawHeader = () => {
+    doc.y = m + 2;
+    if (data.isDuplicate) {
+      doc.drawRect(m, doc.y, cw, 11, { stroke: [0, 0, 0], lineWidth: 0.7 });
+      doc.drawText('DUPLICATE COPY', m + 2, doc.y + 8, {
+        fontSize: 6.5,
+        bold: true,
+        align: 'CENTER',
+        boxWidth: cw - 4,
+      });
+      doc.y += 13;
+    }
+
+    // Top Header: ONLY Store Name (Bold Left) + Memo No & Date/Time (Right)
+    doc.drawText(storeName.slice(0, 32), m, doc.y + 11, { fontSize: 10.5, bold: true });
+    doc.drawText(`Memo No: ${sanitizePdfText(data.invoiceNumber)}`, m + cw * 0.56, doc.y + 8, {
+      fontSize: 7.5,
+      bold: true,
+      align: 'RIGHT',
+      boxWidth: cw * 0.44,
+    });
+    const dateLine = billTimeStr ? `${billDateStr}  ${billTimeStr}` : billDateStr;
+    doc.drawText(dateLine, m + cw * 0.56, doc.y + 16.5, {
+      fontSize: 6.5,
+      align: 'RIGHT',
+      boxWidth: cw * 0.44,
+    });
+    doc.y += 20;
+    doc.drawLine(m, doc.y, m + cw, doc.y, 1.0);
+    doc.y += 4;
+
+    // Party Box (#F5F5F5): Customer Name + Address left, Area right
+    const partyBoxTop = doc.y;
+    const addrLines = custAddress ? wrapTextToWidth(custAddress, cw * 0.64, 6.8).slice(0, 2) : [];
+    const metaRight: string[] = [];
+    if (custArea) metaRight.push(`Area: ${custArea}`);
+    if (transportName) metaRight.push(`Tr: ${transportName}`);
+    if (packedBy) metaRight.push(`By: ${packedBy}`);
+    const boxLines = Math.max(1 + addrLines.length, metaRight.length, 2);
+    const boxH = 8 + boxLines * 8.5;
+
+    doc.drawRect(m, partyBoxTop, cw, boxH, {
+      fill: [0.96, 0.96, 0.96],
+      stroke: [0, 0, 0],
+      lineWidth: 0.7,
+    });
+    doc.drawText(custName.slice(0, 36), m + 4, partyBoxTop + 10, { fontSize: 8.2, bold: true });
+    let ly = partyBoxTop + 18.5;
+    for (const ln of addrLines) {
+      doc.drawText(ln, m + 4, ly, { fontSize: 6.6 });
+      ly += 8;
+    }
+    let ry = partyBoxTop + 10;
+    for (const r of metaRight) {
+      doc.drawText(r.slice(0, 24), m + cw * 0.62, ry, {
+        fontSize: 6.8,
+        bold: r.startsWith('Area:'),
+        align: 'RIGHT',
+        boxWidth: cw * 0.38 - 4,
+      });
+      ry += 8.5;
+    }
+    doc.y = partyBoxTop + boxH + 4;
+  };
+
+  drawHeader();
+
+  // Items Table
+  const cols = [
+    { label: '#', w: 14, a: 'CENTER' as const },
+    { label: 'Particulars', w: cw - 118, a: 'LEFT' as const },
+    { label: 'Qty', w: 28, a: 'RIGHT' as const },
+    { label: 'Rate', w: 34, a: 'RIGHT' as const },
+    { label: 'Amount', w: 42, a: 'RIGHT' as const },
+  ];
+
+  const drawColsHeader = () => {
+    doc.drawRect(m, doc.y, cw, 14, { fill: [0.94, 0.94, 0.94], stroke: [0, 0, 0], lineWidth: 0.6 });
+    let cx = m;
+    for (const c of cols) {
+      doc.drawText(c.label, cx + 2, doc.y + 10, {
+        fontSize: 6.8,
+        bold: true,
+        align: c.a,
+        boxWidth: c.w - 4,
+      });
+      cx += c.w;
+    }
+    doc.y += 14;
+  };
+
+  drawColsHeader();
+
+  const items = data.items || [];
+  const footerReserve = 52;
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
+    const itemDisplay = [it.name, it.variantType, it.variantSize].filter(Boolean).join(' ') || 'Item';
+    const nameLines = wrapTextToWidth(sanitizePdfText(itemDisplay), cols[1].w - 4, 7.0).slice(0, 2);
+    const rowH = Math.max(13, nameLines.length * 8.5 + 4);
+    if (doc.remainingHeight(footerReserve) < rowH) {
+      doc.startPage();
+      drawHeader();
+      drawColsHeader();
+    }
+    doc.drawRect(m, doc.y, cw, rowH, { stroke: [0.75, 0.75, 0.75], lineWidth: 0.35 });
+    const qtyNum = Number(it.qty || 0);
+    const qtyTxt = qtyNum % 1 === 0 ? String(Math.round(qtyNum)) : qtyNum.toFixed(2);
+    doc.drawText(String(idx + 1), m + 1, doc.y + 9.5, { fontSize: 6.8, align: 'CENTER', boxWidth: cols[0].w - 2 });
+    let ny = doc.y + 9.5;
+    for (const nl of nameLines) {
+      doc.drawText(nl, m + cols[0].w + 2, ny, { fontSize: 7.0 });
+      ny += 8.2;
+    }
+    let rx = m + cols[0].w + cols[1].w;
+    doc.drawText(qtyTxt, rx + 2, doc.y + 9.5, { fontSize: 6.9, align: 'RIGHT', boxWidth: cols[2].w - 4 });
+    rx += cols[2].w;
+    doc.drawText(formatRsPdf(it.unitRatePaise, false), rx + 2, doc.y + 9.5, { fontSize: 6.9, align: 'RIGHT', boxWidth: cols[3].w - 4 });
+    rx += cols[3].w;
+    doc.drawText(formatRsPdf(it.totalPaise, false), rx + 2, doc.y + 9.5, { fontSize: 7.0, bold: true, align: 'RIGHT', boxWidth: cols[4].w - 4 });
+    doc.y += rowH;
+  }
+
+  // Highlighted Grand Total Pinned at Bottom
+  const footerTop = doc.height - m - 42;
+  if (doc.y > footerTop - 6) {
+    doc.startPage();
+    drawHeader();
+  }
+
+  let chargeY = footerTop - 22;
+  doc.drawLine(m, chargeY - 2, m + cw, chargeY - 2, 0.6);
+  const chargeParts: string[] = [];
+  if (combinedDiscPaise > 0) {
+    chargeParts.push(
+      discPctStr
+        ? `Discount (${discPctStr}): -${formatRsPdf(combinedDiscPaise, true)}`
+        : `Discount: -${formatRsPdf(combinedDiscPaise, true)}`
+    );
+  }
+  if (freightPaise > 0) {
+    chargeParts.push(`Freight: +${formatRsPdf(freightPaise, true)}`);
+  }
+  if (chargeParts.length > 0) {
+    doc.drawText(chargeParts.join('  |  '), m + 4, chargeY + 8, {
+      fontSize: 7.0,
+      bold: true,
+      align: 'RIGHT',
+      boxWidth: cw - 8,
+    });
+  }
+  chargeY += 13;
+
+  doc.drawRect(m, chargeY, cw, 24, {
+    fill: [0.95, 0.95, 0.95],
+    stroke: [0, 0, 0],
+    lineWidth: 1.2,
+  });
+  doc.drawText('GRAND TOTAL', m + 6, chargeY + 15.5, { fontSize: 9.0, bold: true });
+  doc.drawText(formatRsPdf(data.totalPaise, true), m + cw * 0.4, chargeY + 16, {
+    fontSize: 10.5,
+    bold: true,
+    align: 'RIGHT',
+    boxWidth: cw * 0.6 - 6,
+  });
+
+  const paid = Math.max(0, Number(data.paidPaise ?? data.cashTenderedPaise ?? 0));
+  if (paid > 0) {
+    const due = Math.max(0, Number(data.totalPaise || 0) - paid);
+    doc.drawText(
+      `Paid: ${formatRsPdf(paid, true)}   Balance: ${formatRsPdf(due, true)}`,
+      m + 4,
+      chargeY + 33,
+      { fontSize: 6.8, align: 'RIGHT', boxWidth: cw - 8 }
+    );
+  }
+
+  return doc.buildBytes();
+}
+
+export interface ReportPdfColumn {
+  label: string;
+  widthPct: number;
+  align: 'LEFT' | 'CENTER' | 'RIGHT';
+}
+
+export function generateReportTablePdfBlob(params: {
+  storeName: string;
+  title: string;
+  subtitle?: string;
+  filterSummary?: string;
+  columns: ReportPdfColumn[];
+  rows: string[][];
+  totalsRow?: string[];
+}): Blob {
+  const doc = new SimplePdfBuilder('A4');
+  const m = doc.margin;
+  const cw = doc.contentWidth;
+
+  const drawHeader = (cont = false) => {
+    doc.y = m;
+    doc.drawRect(m, doc.y, cw, cont ? 28 : 44, { fill: [0.973, 0.98, 0.988], stroke: [0, 0, 0], lineWidth: 0.7 });
+    doc.drawText(sanitizePdfText(params.storeName).toUpperCase(), m + 6, doc.y + 13, {
+      fontSize: 11,
+      bold: true,
+    });
+    doc.drawText(sanitizePdfText(params.title) + (cont ? ' (Cont.)' : ''), m + cw * 0.45, doc.y + 13, {
+      fontSize: 9.5,
+      bold: true,
+      align: 'RIGHT',
+      boxWidth: cw * 0.55 - 6,
+    });
+    if (!cont) {
+      if (params.subtitle) {
+        doc.drawText(sanitizePdfText(params.subtitle), m + 6, doc.y + 25, { fontSize: 7.5 });
+      }
+      if (params.filterSummary) {
+        doc.drawText(sanitizePdfText(params.filterSummary).slice(0, 110), m + 6, doc.y + 36, {
+          fontSize: 7.0,
+        });
+      }
+    }
+    doc.y += cont ? 32 : 48;
+  };
+
+  const colWidths = params.columns.map((c) => (cw * c.widthPct) / 100);
+  const drawCols = () => {
+    doc.drawRect(m, doc.y, cw, 16, { fill: [0.94, 0.95, 0.97], stroke: [0, 0, 0], lineWidth: 0.6 });
+    let cx = m;
+    for (let i = 0; i < params.columns.length; i++) {
+      const col = params.columns[i];
+      doc.drawText(sanitizePdfText(col.label), cx + 3, doc.y + 11, {
+        fontSize: 7.2,
+        bold: true,
+        align: col.align,
+        boxWidth: colWidths[i] - 6,
+      });
+      cx += colWidths[i];
+    }
+    doc.y += 16;
+  };
+
+  drawHeader(false);
+  drawCols();
+
+  for (const row of params.rows) {
+    if (doc.remainingHeight(30) < 16) {
+      doc.startPage();
+      drawHeader(true);
+      drawCols();
+    }
+    doc.drawRect(m, doc.y, cw, 15, { stroke: [0.82, 0.85, 0.9], lineWidth: 0.35 });
+    let cx = m;
+    for (let i = 0; i < params.columns.length; i++) {
+      doc.drawText(sanitizePdfText(row[i] ?? '').slice(0, 42), cx + 3, doc.y + 10.5, {
+        fontSize: 7.0,
+        align: params.columns[i].align,
+        boxWidth: colWidths[i] - 6,
+      });
+      cx += colWidths[i];
+    }
+    doc.y += 15;
+  }
+
+  if (params.totalsRow && params.totalsRow.length > 0) {
+    if (doc.remainingHeight(24) < 18) {
+      doc.startPage();
+      drawHeader(true);
+      drawCols();
+    }
+    doc.drawRect(m, doc.y, cw, 17, { fill: [0.94, 0.95, 0.97], stroke: [0, 0, 0], lineWidth: 0.7 });
+    let cx = m;
+    for (let i = 0; i < params.columns.length; i++) {
+      doc.drawText(sanitizePdfText(params.totalsRow[i] ?? '').slice(0, 42), cx + 3, doc.y + 12, {
+        fontSize: 7.4,
+        bold: true,
+        align: params.columns[i].align,
+        boxWidth: colWidths[i] - 6,
+      });
+      cx += colWidths[i];
+    }
+    doc.y += 18;
+  }
+
+  const bytes = doc.buildBytes((pageNum, totalPages) => [
+    `0.400 0.450 0.540 rg BT /F1 7.0 Tf 1 0 0 1 ${(doc.width - m - 55).toFixed(2)} ${(12).toFixed(2)} Tm (${escapePdfLiteral(
+      `Page ${pageNum} of ${totalPages}`
+    )}) Tj ET`,
+  ]);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy.buffer], { type: 'application/pdf' });
 }
