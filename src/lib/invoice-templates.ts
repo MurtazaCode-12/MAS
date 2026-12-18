@@ -564,7 +564,7 @@ export function buildEstimateMemoHtml(
   }
   body {
     margin: 0;
-    padding: 4mm;
+    padding: 0;
     width: 100.6mm;
     height: auto;
     box-sizing: border-box;
@@ -577,16 +577,19 @@ export function buildEstimateMemoHtml(
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
-  .doc {
-    width: 100%;
-    max-width: 100%;
-    height: auto;
+  .memo-page {
     display: flex;
     flex-direction: column;
-    overflow-x: hidden;
+    width: 100.6mm;
+    min-height: 146.5mm;
+    padding: 4mm;
     box-sizing: border-box;
-    background: #FFFFFF;
+    overflow-x: hidden;
+    background: #ffffff;
     color: #000000;
+  }
+  .memo-body {
+    flex: 1 0 auto;
   }
   .num { font-variant-numeric: tabular-nums; text-align: right; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
@@ -693,9 +696,9 @@ export function buildEstimateMemoHtml(
   .idx-col { font-weight: 700; }
   .item-name { font-weight: 700; color: #000000; }
   .var-sub { font-size: 9.5px; color: #1E293B; margin-top: 1px; }
-  .bottom-summary {
+  .memo-footer-total {
     margin-top: auto;
-    padding-top: 4px;
+    padding-top: 3mm;
     break-inside: avoid;
     page-break-inside: avoid;
   }
@@ -726,48 +729,50 @@ export function buildEstimateMemoHtml(
 </style>
 </head>
 <body>
-  <div class="doc">
-    ${data.isDuplicate ? '<div style="border:1px solid #000;text-align:center;font-weight:800;font-size:10px;padding:2px;margin-bottom:4px;">DUPLICATE COPY</div>' : ''}
-    <div class="top-head">
-      <div class="store-name">${storeName}</div>
-      <div class="doc-meta mono">
-        <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
-        <div>Date: ${memoDateDisplay}</div>
-        ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
-      </div>
-    </div>
-
-    <div class="party-box">
-      <div class="party-row">
-        <div class="party-left">
-          <div class="party-name">${customerName}</div>
-          ${customerAddress ? `<div class="party-addr">${customerAddress}</div>` : ''}
-          ${phonesDisplay ? `<div class="meta-line mono">Ph: ${phonesDisplay}</div>` : ''}
-        </div>
-        <div class="party-right">
-          ${customerArea ? `<div class="party-area">Area: ${customerArea}</div>` : ''}
-          ${transportDisplay ? `<div class="meta-line">Transport: ${transportDisplay}</div>` : ''}
-          ${packedByDisplay ? `<div class="meta-line">Packed By: ${packedByDisplay}</div>` : ''}
+  <div class="memo-page">
+    <div class="memo-body">
+      ${data.isDuplicate ? '<div style="border:1px solid #000;text-align:center;font-weight:800;font-size:10px;padding:2px;margin-bottom:4px;">DUPLICATE COPY</div>' : ''}
+      <div class="top-head">
+        <div class="store-name">${storeName}</div>
+        <div class="doc-meta mono">
+          <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
+          <div>Date: ${memoDateDisplay}</div>
+          ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
         </div>
       </div>
+
+      <div class="party-box">
+        <div class="party-row">
+          <div class="party-left">
+            <div class="party-name">${customerName}</div>
+            ${customerAddress ? `<div class="party-addr">${customerAddress}</div>` : ''}
+            ${phonesDisplay ? `<div class="meta-line mono">Ph: ${phonesDisplay}</div>` : ''}
+          </div>
+          <div class="party-right">
+            ${customerArea ? `<div class="party-area">Area: ${customerArea}</div>` : ''}
+            ${transportDisplay ? `<div class="meta-line">Transport: ${transportDisplay}</div>` : ''}
+            ${packedByDisplay ? `<div class="meta-line">Packed By: ${packedByDisplay}</div>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th class="c" style="width:20px;">#</th>
+            <th style="text-align:left;">Item</th>
+            <th class="r" style="width:36px;">Qty</th>
+            <th class="r" style="width:52px;">Rate</th>
+            <th class="r" style="width:60px;">Amt</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${itemRowsHtml}
+        </tbody>
+      </table>
     </div>
 
-    <table>
-      <thead>
-        <tr>
-          <th class="c" style="width:20px;">#</th>
-          <th style="text-align:left;">Item</th>
-          <th class="r" style="width:36px;">Qty</th>
-          <th class="r" style="width:52px;">Rate</th>
-          <th class="r" style="width:60px;">Amt</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${itemRowsHtml}
-      </tbody>
-    </table>
-
-    <div class="bottom-summary">
+    <div class="memo-footer-total">
       ${
         combinedDiscountLine || freightPaise > 0 || transportPaise > 0 || packingPaise > 0
           ? `<div class="charges-lines">

@@ -82,6 +82,8 @@ import {
   getDuplicateBillingDraft,
   clearDuplicateBillingDraft,
   getCachedServerInvoicesForOffline,
+  sanitizeInvoiceSyncPayload,
+  logMasSyncError,
 } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { handleFormEnterNavigation, hasActiveNavigationOverlay } from '@/lib/enter-navigation';
@@ -772,10 +774,12 @@ export default function BillingScreen() {
   const refRate = useRef<HTMLInputElement>(null);
   const refDisc = useRef<HTMLInputElement>(null);
   const refAdditionalDiscount = useRef<HTMLInputElement>(null);
+  const refDiscountRupees = useRef<HTMLInputElement>(null);
   const refFreight = useRef<HTMLInputElement>(null);
   const refPackedByInput = useRef<HTMLInputElement>(null);
   const refTransporterName = useRef<HTMLInputElement>(null);
   const refCheckoutBtn = useRef<HTMLButtonElement>(null);
+  const refPrintBtn = useRef<HTMLButtonElement>(null);
 
   // Synchronous Ref-Map for Desktop-Speed Row & Cell Focus (keyed by `${rowIndex}-${field}`)
   const inputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
@@ -811,6 +815,36 @@ export default function BillingScreen() {
   const exitArmedRef = useRef<boolean>(false);
   const invoicePreviewSeqRef = useRef<number>(0);
 
+  const focusDiscountPercent = useCallback(() => {
+    if (refAdditionalDiscount.current) {
+      refAdditionalDiscount.current.scrollIntoView({ block: 'nearest' });
+      refAdditionalDiscount.current.focus();
+      refAdditionalDiscount.current.select();
+      return true;
+    }
+    return false;
+  }, []);
+
+  const focusDiscountRupees = useCallback(() => {
+    if (refDiscountRupees.current) {
+      refDiscountRupees.current.scrollIntoView({ block: 'nearest' });
+      refDiscountRupees.current.focus();
+      refDiscountRupees.current.select();
+      return true;
+    }
+    return false;
+  }, []);
+
+  const focusFreight = useCallback(() => {
+    if (refFreight.current) {
+      refFreight.current.scrollIntoView({ block: 'nearest' });
+      refFreight.current.focus();
+      refFreight.current.select();
+      return true;
+    }
+    return false;
+  }, []);
+
   const focusPackedBy = useCallback(() => {
     if (refPackedByInput.current) {
       refPackedByInput.current.scrollIntoView({ block: 'nearest' });
@@ -821,26 +855,40 @@ export default function BillingScreen() {
     return false;
   }, []);
 
+  const focusTransporterName = useCallback(() => {
+    if (refTransporterName.current) {
+      refTransporterName.current.scrollIntoView({ block: 'nearest' });
+      refTransporterName.current.focus();
+      refTransporterName.current.select();
+      return true;
+    }
+    return false;
+  }, []);
+
+  const focusPrimarySaveOrPrint = useCallback(() => {
+    if (!isSavedOnScreen && refCheckoutBtn.current && !refCheckoutBtn.current.disabled) {
+      refCheckoutBtn.current.focus();
+      return;
+    }
+    if (refPrintBtn.current && !refPrintBtn.current.disabled) {
+      refPrintBtn.current.focus();
+      return;
+    }
+    refCheckoutBtn.current?.focus();
+  }, [isSavedOnScreen]);
+
   const focusPackedByOrNext = useCallback(() => {
     if (focusPackedBy()) return;
-    refCheckoutBtn.current?.focus();
-  }, [focusPackedBy]);
+    if (focusTransporterName()) return;
+    focusPrimarySaveOrPrint();
+  }, [focusPackedBy, focusTransporterName, focusPrimarySaveOrPrint]);
 
   const focusFooterStart = useCallback(() => {
-    if (refAdditionalDiscount.current) {
-      refAdditionalDiscount.current.scrollIntoView({ block: 'nearest' });
-      refAdditionalDiscount.current.focus();
-      refAdditionalDiscount.current.select();
-      return;
-    }
-    if (refFreight.current) {
-      refFreight.current.scrollIntoView({ block: 'nearest' });
-      refFreight.current.focus();
-      refFreight.current.select();
-      return;
-    }
+    if (focusDiscountPercent()) return;
+    if (focusDiscountRupees()) return;
+    if (focusFreight()) return;
     focusPackedByOrNext();
-  }, [focusPackedByOrNext]);
+  }, [focusDiscountPercent, focusDiscountRupees, focusFreight, focusPackedByOrNext]);
 
   const handleDoubleEnterExit = useCallback(() => {
     // Minimum One Item Guard: If bill has 0 items, disable Double-Enter exit to footer completely
@@ -3545,7 +3593,7 @@ export default function BillingScreen() {
 
     // Create atomic invoice payload with stable idempotency keys & client preview reference
     const idempotencyKey = generateUUID();
-    const payload = {
+    const rawPayload = {
       idempotency_key: idempotencyKey,
       client_bill_id: idempotencyKey,
       client_ref: invoiceNumber,
@@ -3687,6 +3735,11 @@ export default function BillingScreen() {
       }),
     };
 
+    const payload = sanitizeInvoiceSyncPayload(
+      rawPayload,
+      activeStore.id || INITIAL_MOCK_STORE.id
+    );
+
     // Pre-flight Zod validation before queuing / calling create_invoice_atomic RPC
     const parsedInvoice = invoicePayloadSchema.safeParse(payload);
     if (!parsedInvoice.success) {
@@ -3728,15 +3781,19 @@ export default function BillingScreen() {
         return;
       }
 
-      const updatePayload = {
-        ...payload,
-        invoice_id: editingInvoiceId,
-        id: editingInvoiceId,
-      };
+      const updatePayload = sanitizeInvoiceSyncPayload(
+        {
+          ...payload,
+          invoice_id: editingInvoiceId,
+          id: editingInvoiceId,
+        },
+        payload.store_id
+      );
       const { data: updData, error: updErr } = await supabase.rpc('update_invoice_atomic', {
         p_payload: updatePayload,
       });
       if (updErr) {
+        logMasSyncError('invoice_update', invoiceNumber, updErr);
         setShowCheckoutModal(false);
         setAlertMessage(`⛔ ${formatUserError(updErr).message}`);
         setTimeout(() => setAlertMessage(null), 7000);
@@ -3875,6 +3932,7 @@ export default function BillingScreen() {
           setTimeout(() => setAlertMessage(null), 4000);
         }
       } catch (syncErr: any) {
+        logMasSyncError('invoice', payload.invoice_number || queuedLocalId, syncErr);
         const errMsg = syncErr?.message || String(syncErr);
         const cleanErrMsg = formatUserError(syncErr).message;
         if (isPermanentSyncRejection(errMsg)) {
@@ -4324,7 +4382,8 @@ export default function BillingScreen() {
     <div
       ref={billingRootRef}
       data-enter-container="true"
-      onKeyDown={(e) =>
+      onKeyDown={(e) => {
+        if ((e.target as HTMLElement)?.closest?.('[data-billing-footer="true"]')) return;
         handleFormEnterNavigation(e, billingRootRef.current, {
           hasOpenOverlay: Boolean(
             showCustomerOverlay ||
@@ -4346,8 +4405,8 @@ export default function BillingScreen() {
               showCustomerDropdown ||
               showProductDropdown
           ),
-        })
-      }
+        });
+      }}
       className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#F8FAFC] text-[#0F172A] w-full max-w-full text-xs"
     >
       {/* Executive Daily Pulse Bar */}
@@ -4362,12 +4421,18 @@ export default function BillingScreen() {
           </div>
           <div className="flex items-center space-x-2">
             <button
+              type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => setShowRestoredDraftBanner(false)}
               className="bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer"
             >
               Keep Draft
             </button>
             <button
+              type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleDiscardDraft}
               className="bg-slate-900 hover:bg-slate-800 text-white px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer"
             >
@@ -4405,6 +4470,8 @@ export default function BillingScreen() {
           </div>
           <button
             type="button"
+            tabIndex={-1}
+            data-enter-skip="true"
             onClick={() => router.push('/invoices')}
             className="bg-white text-rose-700 hover:bg-rose-50 px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer"
           >
@@ -4417,7 +4484,7 @@ export default function BillingScreen() {
       {alertMessage && (
         <div className="bg-amber-100 border-b border-amber-300 text-amber-900 px-4 py-1.5 flex items-center justify-between text-xs font-medium">
           <span>{alertMessage}</span>
-          <button onClick={() => setAlertMessage(null)} className="text-amber-700 hover:text-amber-900">
+          <button type="button" tabIndex={-1} data-enter-skip="true" onClick={() => setAlertMessage(null)} className="text-amber-700 hover:text-amber-900">
             &times;
           </button>
         </div>
@@ -4433,6 +4500,8 @@ export default function BillingScreen() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => void dispatchBillPrint(failedPrintFallback.data, failedPrintFallback.format, true)}
               className="px-2.5 py-1 bg-white border border-amber-300 hover:bg-amber-100 text-amber-900 font-semibold rounded cursor-pointer"
             >
@@ -4440,6 +4509,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => {
                 downloadVoucherPdf(
                   failedPrintFallback.data,
@@ -4453,6 +4524,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => setFailedPrintFallback(null)}
               className="px-1.5 py-0.5 text-amber-700 hover:text-amber-950 font-bold cursor-pointer"
               aria-label="Dismiss print fallback"
@@ -5418,6 +5491,7 @@ export default function BillingScreen() {
         {/* DESKTOP & TABLET (>=768px): COMPACT HORIZONTAL BOTTOM SUMMARY + CLASSIC SINGLE-ROW ACTION STRIP */}
         <div
           data-final-billing-panel="true"
+          data-billing-footer="true"
           aria-label="Billing Summary and Action Strip"
           className="hidden md:flex flex-col shrink-0 bg-white border-t border-[#CBD5E1] select-none w-full min-w-0"
         >
@@ -5443,6 +5517,7 @@ export default function BillingScreen() {
                 <span className="text-[11px] font-bold uppercase text-[#475569] shrink-0 hidden 2xl:inline">Pay</span>
                 <AutoCompleteInput
                   ariaLabel="Payment Mode"
+                  data-enter-skip="true"
                   value={paymentMode}
                   options={paymentModeOptions}
                   allowCustom={false}
@@ -5453,35 +5528,18 @@ export default function BillingScreen() {
                   onChange={(val) => {
                     if (val) setPaymentMode(val as any);
                   }}
+                  onSelectAndAdvance={() => {
+                    requestAnimationFrame(() => {
+                      focusDiscountPercent();
+                    });
+                  }}
                 />
               </div>
-
-              <input
-                id="billing-transporter-name"
-                ref={!isMobileViewport ? refTransporterName : undefined}
-                type="text"
-                aria-label="Transport Name"
-                data-enter-skip="true"
-                data-enter-ignore="true"
-                value={transporterName}
-                onChange={(e) => setTransporterName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (!focusPackedBy()) {
-                      refCheckoutBtn.current?.focus();
-                    }
-                  }
-                }}
-                placeholder="Transport..."
-                title="Transporter Name"
-                className="w-full h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 text-sm font-semibold text-[#0F172A] mas-focus-ring"
-              />
 
               <AutoCompleteInput
                 inputRef={!isMobileViewport ? refPackedByInput : undefined}
                 data-bill-summary="packed-by"
+                data-enter-skip="true"
                 ariaLabel="Packed By Staff"
                 value={packedBy}
                 options={packedByOptions}
@@ -5495,18 +5553,49 @@ export default function BillingScreen() {
                 onChange={(val) => setPackedBy(val)}
                 onSelectAndAdvance={() => {
                   requestAnimationFrame(() => {
-                    refCheckoutBtn.current?.focus();
+                    if (!focusTransporterName()) {
+                      focusPrimarySaveOrPrint();
+                    }
                   });
                 }}
                 onShiftEnter={() => {
-                  if (refFreight.current) {
-                    refFreight.current.focus();
-                    refFreight.current.select();
-                  } else {
-                    refAdditionalDiscount.current?.focus();
-                    refAdditionalDiscount.current?.select();
+                  if (!focusFreight()) {
+                    if (!focusDiscountRupees()) {
+                      focusDiscountPercent();
+                    }
                   }
                 }}
+              />
+
+              <input
+                id="billing-transporter-name"
+                ref={!isMobileViewport ? refTransporterName : undefined}
+                data-bill-summary="transporter"
+                type="text"
+                aria-label="Transport Name"
+                data-enter-skip="true"
+                data-enter-ignore="true"
+                value={transporterName}
+                onChange={(e) => setTransporterName(e.target.value)}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (e.shiftKey) {
+                      focusPackedBy();
+                    } else {
+                      focusPrimarySaveOrPrint();
+                    }
+                  } else if (e.key === 'Backspace' && !transporterName) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    focusPackedBy();
+                  }
+                }}
+                placeholder="Transport..."
+                title="Transporter Name"
+                className="w-full h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 text-sm font-semibold text-[#0F172A] mas-focus-ring"
               />
 
               <input
@@ -5517,11 +5606,18 @@ export default function BillingScreen() {
                 data-enter-ignore="true"
                 value={billRemarks}
                 onChange={(e) => setBillRemarks(e.target.value)}
+                onFocus={(e) => e.target.select()}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    refCheckoutBtn.current?.focus();
+                    if (e.shiftKey) {
+                      if (!focusTransporterName()) {
+                        focusPackedBy();
+                      }
+                    } else {
+                      focusPrimarySaveOrPrint();
+                    }
                   }
                 }}
                 placeholder="Remarks..."
@@ -5564,6 +5660,7 @@ export default function BillingScreen() {
                       id="billing-summary-discount"
                       ref={!isMobileViewport ? refAdditionalDiscount : undefined}
                       data-bill-summary="discount"
+                      data-enter-ignore="true"
                       type="number"
                       step="any"
                       min="0"
@@ -5578,11 +5675,10 @@ export default function BillingScreen() {
                           if (e.shiftKey) {
                             refSearch.current?.focus();
                             refSearch.current?.select();
-                          } else if (refFreight.current) {
-                            refFreight.current.focus();
-                            refFreight.current.select();
-                          } else {
-                            focusPackedByOrNext();
+                          } else if (!focusDiscountRupees()) {
+                            if (!focusFreight()) {
+                              focusPackedByOrNext();
+                            }
                           }
                         } else if (e.key === 'Backspace' && !discountPercentText) {
                           e.preventDefault();
@@ -5601,6 +5697,9 @@ export default function BillingScreen() {
                     <span className="absolute left-1.5 text-[11px] font-bold text-[#B45309] pointer-events-none">₹</span>
                     <input
                       id="billing-summary-discount-rs"
+                      ref={!isMobileViewport ? refDiscountRupees : undefined}
+                      data-bill-summary="discount-rs"
+                      data-enter-ignore="true"
                       type="number"
                       step="any"
                       min="0"
@@ -5612,14 +5711,14 @@ export default function BillingScreen() {
                           e.preventDefault();
                           e.stopPropagation();
                           if (e.shiftKey) {
-                            refAdditionalDiscount.current?.focus();
-                            refAdditionalDiscount.current?.select();
-                          } else if (refFreight.current) {
-                            refFreight.current.focus();
-                            refFreight.current.select();
-                          } else {
+                            focusDiscountPercent();
+                          } else if (!focusFreight()) {
                             focusPackedByOrNext();
                           }
+                        } else if (e.key === 'Backspace' && !discountRupeesText) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          focusDiscountPercent();
                         }
                       }}
                       placeholder="₹"
@@ -5673,6 +5772,7 @@ export default function BillingScreen() {
                   id="billing-summary-freight"
                   ref={!isMobileViewport ? refFreight : undefined}
                   data-bill-summary="freight"
+                  data-enter-ignore="true"
                   type="number"
                   step="any"
                   min="0"
@@ -5684,16 +5784,18 @@ export default function BillingScreen() {
                       e.preventDefault();
                       e.stopPropagation();
                       if (e.shiftKey) {
-                        refAdditionalDiscount.current?.focus();
-                        refAdditionalDiscount.current?.select();
+                        if (!focusDiscountRupees()) {
+                          focusDiscountPercent();
+                        }
                       } else {
                         focusPackedByOrNext();
                       }
                     } else if (e.key === 'Backspace' && (!freightChargesRupees || freightChargesRupees === '')) {
                       e.preventDefault();
                       e.stopPropagation();
-                      refAdditionalDiscount.current?.focus();
-                      refAdditionalDiscount.current?.select();
+                      if (!focusDiscountRupees()) {
+                        focusDiscountPercent();
+                      }
                     }
                   }}
                   placeholder="0"
@@ -5730,16 +5832,16 @@ export default function BillingScreen() {
               <button
                 ref={!isMobileViewport ? refCheckoutBtn : undefined}
                 type="button"
+                data-enter-ignore="true"
                 onClick={handleSaveOnly}
                 disabled={isSavedOnScreen || items.length === 0 || isReadOnlyLicense || !canCreateCurrentVoucher || editingInvoiceIsConverted}
                 onKeyDown={(e) => {
                   if (e.shiftKey && e.key === 'Enter') {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (!focusPackedBy()) {
-                      if (refFreight.current) {
-                        refFreight.current.focus();
-                        refFreight.current.select();
+                    if (!focusTransporterName()) {
+                      if (!focusPackedBy()) {
+                        focusFreight();
                       }
                     }
                   } else if (e.key === 'Enter') {
@@ -5747,6 +5849,8 @@ export default function BillingScreen() {
                     e.stopPropagation();
                     if (!isSavedOnScreen && items.length > 0 && !isReadOnlyLicense && canCreateCurrentVoucher && !editingInvoiceIsConverted) {
                       handleSaveOnly();
+                    } else if (isSavedOnScreen) {
+                      refPrintBtn.current?.focus();
                     }
                   }
                 }}
@@ -5805,10 +5909,25 @@ export default function BillingScreen() {
               </button>
 
               <button
+                ref={!isMobileViewport ? refPrintBtn : undefined}
                 type="button"
                 tabIndex={-1}
                 data-enter-skip="true"
+                data-enter-ignore="true"
                 onClick={handlePrintCurrentAction}
+                onKeyDown={(e) => {
+                  if (e.shiftKey && e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!focusTransporterName()) {
+                      focusPackedBy();
+                    }
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handlePrintCurrentAction();
+                  }
+                }}
                 disabled={items.length === 0 && !lastSavedBillData}
                 className="h-9 px-2.5 bg-[#0F172A] hover:bg-slate-800 disabled:bg-[#E2E8F0] disabled:text-[#94A3B8] text-white font-semibold rounded-[6px] inline-flex items-center gap-1 text-sm cursor-pointer whitespace-nowrap shrink-0"
                 title="Print Document"
@@ -5915,7 +6034,10 @@ export default function BillingScreen() {
         </div>
 
         {/* MOBILE (<768px) COMPACT BOTTOM SUMMARY & ACTION STRIP (Inside zero-scroll flex shell) */}
-        <div className="md:hidden shrink-0 bg-white border-t border-[#CBD5E1] px-3 py-2 flex flex-col gap-1.5 no-print">
+        <div
+          data-billing-footer="true"
+          className="md:hidden shrink-0 bg-white border-t border-[#CBD5E1] px-3 py-2 flex flex-col gap-1.5 no-print"
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0 flex items-center gap-1.5">
               <span
@@ -5947,6 +6069,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => void handleResetBill()}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#1D4ED8] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
             >
@@ -5955,6 +6079,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => setShowBillSearchModal(true)}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
             >
@@ -5963,6 +6089,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handlePrintCurrentAction}
               disabled={items.length === 0 && !lastSavedBillData}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-[#0F172A] disabled:opacity-45 text-white font-semibold text-xs inline-flex items-center gap-1 shrink-0"
@@ -5972,6 +6100,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleOpenPreview}
               disabled={items.length === 0}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
@@ -5981,6 +6111,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleDownloadDirectPdf}
               disabled={items.length === 0 && !lastSavedBillData}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
@@ -5990,6 +6122,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={() => handleDispatchBillWhatsApp()}
               disabled={!canDispatchWhatsApp || (items.length === 0 && !lastSavedBillData)}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] disabled:opacity-45 text-[#047857] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
@@ -5999,6 +6133,8 @@ export default function BillingScreen() {
             </button>
             <button
               type="button"
+              tabIndex={-1}
+              data-enter-skip="true"
               onClick={handleOpenSelectedPartyLedger}
               className="min-h-[38px] px-2.5 rounded-[6px] bg-white border border-[#CBD5E1] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1 shrink-0"
             >

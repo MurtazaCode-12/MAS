@@ -5318,4 +5318,122 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       assert.equal(billingSrc.includes(token), true, `BillingScreen must include ${token}`);
     }
   });
+
+  test('71. Billing Footer Ref Chain, Bottom-Pinned 146.5mm Memo Layout & 23502 Invoice Sync Sanitizer', () => {
+    const syncSanMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const tplMod = loadTsModule('src/lib/invoice-templates.ts');
+    const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/billing/BillingScreen.tsx'), 'utf8');
+    const offlineSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/offline-store.ts'), 'utf8');
+    const mig1028Src = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1028_fix_invoice_sync_23502_and_22p02_guards.sql'),
+      'utf8'
+    );
+
+    // 1. sanitizeInvoiceSyncPayload heals undefined/null/NaN/empty fields without mutating real values
+    const healed = syncSanMod.sanitizeInvoiceSyncPayload(
+      {
+        store_id: '1e8f3227-964e-45bf-abb6-43d65117e10e',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_number: 'EST/26-27/6002',
+        payment_mode: '',
+        paid_paise: undefined,
+        paid_amount_paise: null,
+        balance_due_paise: NaN,
+        round_off_paise: undefined,
+        subtotal_paise: '',
+        freight_charges_paise: undefined,
+        freight_gst_rate: '18',
+        total_paise: 45000,
+        grand_total_paise: 45000,
+        items: [
+          {
+            product_id: 'a92f5c83-def5-4071-beb7-86d708d5d8ca',
+            uom_id: 'uom-pcs',
+            unit: null,
+            unit_rate_paise: NaN,
+            total_item_paise: 45000,
+            qty: 3,
+          },
+        ],
+      },
+      '1e8f3227-964e-45bf-abb6-43d65117e10e'
+    );
+
+    assert.equal(healed.payment_mode, 'CREDIT');
+    assert.equal(healed.paid_paise, 0);
+    assert.equal(healed.paid_amount_paise, 0);
+    assert.equal(healed.balance_due_paise, 45000);
+    assert.equal(healed.balance_amount_paise, 45000);
+    assert.equal(healed.round_off_paise, 0);
+    assert.equal(healed.subtotal_paise, 45000);
+    assert.equal(healed.freight_charges_paise, 0);
+    assert.equal(healed.freight_gst_rate, 0);
+    assert.equal(healed.total_paise, 45000);
+    assert.equal(healed.grand_total_paise, 45000);
+    assert.equal(healed.items[0].uom_id, 'e0000000-0000-0000-0000-000000000001');
+    assert.equal(healed.items[0].unit, 'PCS');
+    assert.equal(healed.items[0].unit_rate_paise, 0);
+    assert.equal(healed.items[0].total_item_paise, 45000);
+
+    // Real paid values preserved and clamped for CASH/UPI
+    const cashPartial = syncSanMod.sanitizeInvoiceSyncPayload({
+      store_id: '1e8f3227-964e-45bf-abb6-43d65117e10e',
+      invoice_type: 'PAKKA_GST',
+      payment_mode: 'CASH',
+      paid_amount_paise: 15000,
+      grand_total_paise: 25000,
+      items: [{ product_id: 'a92f5c83-def5-4071-beb7-86d708d5d8ca', quantity_billed: 1, unit_rate_paise: 25000, total_item_paise: 25000 }],
+    });
+    assert.equal(cashPartial.paid_paise, 15000);
+    assert.equal(cashPartial.paid_amount_paise, 15000);
+    assert.equal(cashPartial.balance_due_paise, 10000);
+    assert.equal(cashPartial.payment_status, 'PARTIAL');
+
+    // offline-store wires sanitizer & structured logging; migration 1028 fixes products.base_uom_id
+    assert.equal(offlineSrc.includes('sanitizeInvoiceSyncPayload'), true);
+    assert.equal(offlineSrc.includes('logMasSyncError'), true);
+    assert.equal(mig1028Src.includes('base_uom_id'), true);
+    assert.equal(mig1028Src.includes('safe_json_bigint'), true);
+
+    // 2. buildEstimateMemoHtml pins Discount + Grand Total inside .memo-footer-total with 146.5mm min-height
+    const memoHtml = tplMod.buildEstimateMemoHtml(
+      {
+        invoiceNumber: '99',
+        invoiceType: 'KACCHA_ESTIMATE',
+        invoiceDate: '2026-12-18',
+        customerName: 'PINNED FOOTER TEST',
+        items: [{ name: 'BOLT', qty: 2, uom: 'PCS', unitRatePaise: 5000, totalPaise: 10000 }],
+        subtotalPaise: 10000,
+        additionalDiscountType: 'PERCENT',
+        additionalDiscountValue: 10,
+        additionalDiscountPaise: 1000,
+        freightChargesPaise: 500,
+        totalPaise: 9500,
+      },
+      { name: 'APEX HARDWARE' }
+    );
+    assert.equal(memoHtml.includes('.memo-page'), true);
+    assert.equal(memoHtml.includes('min-height: 146.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 148mm'), false);
+    assert.equal(memoHtml.includes('display: flex;\n    flex-direction: column;') || (memoHtml.includes('display: flex;') && memoHtml.includes('flex-direction: column;')), true);
+    assert.equal(memoHtml.includes('.memo-footer-total'), true);
+    const footerSlice = memoHtml.slice(memoHtml.indexOf('<div class="memo-footer-total">'));
+    assert.equal(footerSlice.includes('Discount (10%)'), true);
+    assert.equal(footerSlice.includes('Freight'), true);
+    assert.equal(footerSlice.includes('Grand Total'), true);
+
+    // 3. Billing footer explicit ref chain + secondary exclusions
+    for (const token of [
+      'refDiscountRupees',
+      'refPrintBtn',
+      'focusDiscountRupees',
+      'focusFreight',
+      'focusTransporterName',
+      'focusPrimarySaveOrPrint',
+      'data-billing-footer="true"',
+      'data-bill-summary="transporter"',
+    ]) {
+      assert.equal(billingSrc.includes(token), true, `BillingScreen must include ${token}`);
+    }
+  });
 });

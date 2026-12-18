@@ -7,7 +7,8 @@ import {
   isAuthExpiredError,
   isNetworkOfflineError,
 } from './format-user-error';
-export { isNetworkOfflineError };
+import { sanitizeInvoiceSyncPayload, logMasSyncError } from './invoice-sync-sanitizer';
+export { isNetworkOfflineError, sanitizeInvoiceSyncPayload, logMasSyncError };
 
 export const UOM_MAP: Record<string, string> = {
   PCS: 'e0000000-0000-0000-0000-000000000001',
@@ -464,6 +465,7 @@ export interface PendingSyncQueueRecord {
   local_variant?: CachedProductVariant;
   local_opening_bill?: PartyOpeningBill;
   local_invoice?: OfflineInvoiceRecord;
+  sanitized_healed?: boolean;
 }
 
 export interface FlushQueueResult {
@@ -1365,10 +1367,9 @@ export function sanitizeProductPayload(
   const cleanHsn =
     String(product?.hsn_code || firstVisibleVariant?.hsn_code || '85390000').trim() ||
     '85390000';
-  const baseUomId =
-    product?.base_uom_id && String(product.base_uom_id).length === 36
-      ? product.base_uom_id
-      : getUomIdByCode(product?.base_uom_code);
+  const baseUomId = isValidUUID(product?.base_uom_id)
+    ? product.base_uom_id
+    : getUomIdByCode(product?.base_uom_code);
 
   return sanitizeSupabaseUpsertPayload({
     id: isValidUUID(product?.id) ? product.id : generateUUID(),
@@ -2287,20 +2288,22 @@ async function syncOfflineInvoicePayload(
   if (!supabase) throw new Error('Supabase client is unavailable.');
 
   const db = await getDB();
-  const payload = { ...(rawPayload || {}) };
-  payload.store_id = payload.store_id || targetStoreId;
+  const basePayload = { ...(rawPayload || {}) };
+  basePayload.store_id = basePayload.store_id || targetStoreId;
 
-  const idempotencyKey = isValidUUID(payload.idempotency_key)
-    ? payload.idempotency_key
+  const idempotencyKey = isValidUUID(basePayload.idempotency_key)
+    ? basePayload.idempotency_key
     : isValidUUID(localId)
     ? localId
     : generateUUID();
-  const clientBillId = payload.client_bill_id || localId;
-  const clientRef = payload.client_ref || payload.invoice_number || localId;
+  const clientBillId = basePayload.client_bill_id || localId;
+  const clientRef = basePayload.client_ref || basePayload.invoice_number || localId;
 
-  payload.idempotency_key = idempotencyKey;
-  payload.client_bill_id = clientBillId;
-  payload.client_ref = clientRef;
+  basePayload.idempotency_key = idempotencyKey;
+  basePayload.client_bill_id = clientBillId;
+  basePayload.client_ref = clientRef;
+
+  const payload = sanitizeInvoiceSyncPayload(basePayload, targetStoreId);
 
   // 1. Ensure billed products belong to targetStoreId (skip redundant cross-store upsert)
   if (Array.isArray(payload.items)) {
@@ -2393,6 +2396,7 @@ async function syncOfflineInvoicePayload(
   });
 
   if (error) {
+    logMasSyncError('invoice', payload.invoice_number || localId, error);
     throw error;
   }
 
@@ -2533,11 +2537,11 @@ async function upsertQueueItemToSupabase(
         item.local_invoice?.local_id ||
         item.payload?.client_bill_id ||
         item.entity_id;
-      return await syncOfflineInvoicePayload(
-        item.store_id,
+      const healedPayload = sanitizeInvoiceSyncPayload(
         item.payload || item.local_invoice?.payload || {},
-        localId
+        item.store_id
       );
+      return await syncOfflineInvoicePayload(item.store_id, healedPayload, localId);
     }
 
     if (item.entity_type === 'receipt_voucher') {
@@ -2641,9 +2645,20 @@ async function runFlushPendingSyncQueueInternal(
     }
   }
 
-  const candidates = initialAll.filter((item) =>
-    opts?.retryFailed ? true : item.status === 'pending'
-  );
+  const candidates = initialAll.filter((item) => {
+    if (opts?.retryFailed) return true;
+    if (item.status === 'pending') return true;
+    if (
+      item.status === 'failed' &&
+      !item.sanitized_healed &&
+      !isPermanentSyncRejection(item.last_error) &&
+      (item.entity_type === 'invoice' ||
+        /required details are missing|23502|22P02/i.test(String(item.last_error || '')))
+    ) {
+      return true;
+    }
+    return false;
+  });
 
   let synced = 0;
   let syncedParties = 0;
@@ -2772,9 +2787,21 @@ async function runFlushPendingSyncQueueInternal(
 
         // Permanent validation / security / constraint failure
         const formatted = formatUserError(err);
+        const refNo =
+          item.payload?.invoice_number ||
+          item.entity_label ||
+          item.entity_id ||
+          item.queue_id;
+        logMasSyncError(item.entity_type, refNo, err);
+        const nextPayload =
+          item.entity_type === 'invoice'
+            ? sanitizeInvoiceSyncPayload(item.payload, item.store_id)
+            : item.payload;
         await db.put('pending_sync_queue', {
           ...item,
+          payload: nextPayload,
           status: 'failed',
+          sanitized_healed: true,
           retry_count: (item.retry_count || 0) + 1,
           last_error: formatted.message,
           updated_at: new Date().toISOString(),
@@ -3788,7 +3815,7 @@ export async function queueOfflineInvoice(payload: any, autoSync: boolean = true
     : await generateNextOfflineInvoiceNumber(targetStoreId, payload?.invoice_type || 'KACCHA_ESTIMATE');
 
   const nowIso = new Date().toISOString();
-  const enrichedPayload = {
+  const basePayload = {
     ...payload,
     store_id: targetStoreId,
     invoice_number: invoiceNumber,
@@ -3796,6 +3823,7 @@ export async function queueOfflineInvoice(payload: any, autoSync: boolean = true
     client_bill_id: payload?.client_bill_id || local_id,
     client_ref: payload?.client_ref || invoiceNumber || local_id,
   };
+  const enrichedPayload = sanitizeInvoiceSyncPayload(basePayload, targetStoreId);
   const record: OfflineInvoiceRecord = {
     local_id,
     created_at: nowIso,
@@ -3963,6 +3991,7 @@ async function runSyncPendingInvoicesInternal(
     } catch (err: any) {
       const formatted = formatUserError(err);
       const errMsg = formatted.message || err?.message || String(err);
+      logMasSyncError('invoice', item.payload?.invoice_number || item.local_id, err);
       console.error(`Failed to sync invoice ${item.local_id}:`, errMsg);
       item.sync_status = 'FAILED';
       item.error_message = errMsg;
@@ -4019,15 +4048,15 @@ export async function retrySyncOfflineInvoice(local_id: string): Promise<{ succe
 
     // Auto-repair payment math and attach idempotency metadata if missing
     if (item.payload) {
-      const grandTotal = Number(item.payload.grand_total_paise || item.payload.total_paise || 0);
-      const paid = Number(item.payload.paid_amount_paise || 0);
-      const clampedPaid = Math.min(Math.max(0, paid), grandTotal);
-      item.payload.paid_amount_paise = clampedPaid;
-      item.payload.balance_amount_paise = Math.max(0, grandTotal - clampedPaid);
-      item.payload.payment_status = clampedPaid >= grandTotal ? 'PAID' : (clampedPaid > 0 ? 'PARTIAL' : 'UNPAID');
-      item.payload.idempotency_key = item.payload.idempotency_key || item.local_id;
-      item.payload.client_bill_id = item.payload.client_bill_id || item.local_id;
-      item.payload.client_ref = item.payload.client_ref || item.payload.invoice_number || item.local_id;
+      item.payload = sanitizeInvoiceSyncPayload(
+        {
+          ...item.payload,
+          idempotency_key: item.payload.idempotency_key || item.local_id,
+          client_bill_id: item.payload.client_bill_id || item.local_id,
+          client_ref: item.payload.client_ref || item.payload.invoice_number || item.local_id,
+        },
+        item.payload.store_id || undefined
+      );
     }
 
     item.sync_status = 'PENDING';
@@ -4077,15 +4106,15 @@ export async function repairAndRetryAllOfflineInvoices(storeId?: string | null):
       if (storeId && !matchesOfflineInvoiceStore(item, storeId)) continue;
       if (item.sync_status === 'FAILED' || item.sync_status === 'PENDING') {
         if (item.payload) {
-          const grandTotal = Number(item.payload.grand_total_paise || item.payload.total_paise || 0);
-          const paid = Number(item.payload.paid_amount_paise || 0);
-          const clampedPaid = Math.min(Math.max(0, paid), grandTotal);
-          item.payload.paid_amount_paise = clampedPaid;
-          item.payload.balance_amount_paise = Math.max(0, grandTotal - clampedPaid);
-          item.payload.payment_status = clampedPaid >= grandTotal ? 'PAID' : (clampedPaid > 0 ? 'PARTIAL' : 'UNPAID');
-          item.payload.idempotency_key = item.payload.idempotency_key || item.local_id;
-          item.payload.client_bill_id = item.payload.client_bill_id || item.local_id;
-          item.payload.client_ref = item.payload.client_ref || item.payload.invoice_number || item.local_id;
+          item.payload = sanitizeInvoiceSyncPayload(
+            {
+              ...item.payload,
+              idempotency_key: item.payload.idempotency_key || item.local_id,
+              client_bill_id: item.payload.client_bill_id || item.local_id,
+              client_ref: item.payload.client_ref || item.payload.invoice_number || item.local_id,
+            },
+            item.payload.store_id || storeId || undefined
+          );
         }
         item.sync_status = 'PENDING';
         item.error_message = undefined;

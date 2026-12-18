@@ -100,7 +100,7 @@ export function buildStandaloneResetCss(pageSize: PrintPageSize): string {
     '  visibility: visible !important;',
     '  margin: 0;',
     ...(isCustomMemo
-      ? ['  padding: 4mm;', '  width: 100.6mm;', '  height: auto;', '  overflow-x: hidden;']
+      ? ['  padding: 0 !important;', '  width: 100.6mm;', '  overflow-x: hidden;']
       : ['  padding: 0;']),
     '  -webkit-print-color-adjust: exact !important;',
     '  print-color-adjust: exact !important;',
