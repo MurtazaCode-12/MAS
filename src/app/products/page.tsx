@@ -10,6 +10,7 @@ import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { formatUserError, isNetworkOfflineError } from '@/lib/format-user-error';
 import { runLocalStoreBackup } from '@/lib/local-backup';
 import { itemSchema, bulkImportRowSchema, formatZodError } from '@/lib/validators';
+import { formatFullItemName } from '@/lib/item-display';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import OwnerPinModal from '@/components/modals/OwnerPinModal';
@@ -1985,7 +1986,15 @@ function StockPageContent() {
                             className="font-semibold text-slate-900 hover:text-blue-700 cursor-pointer"
                             title="Click to edit item & variants"
                           >
-                            {prod.name}
+                            {(() => {
+                              const activeList = (prod.variants && prod.variants.length > 0 ? prod.variants : prod.sizes) || [];
+                              const visibleVars = activeList.filter((v) => !v.is_hidden);
+                              if (visibleVars.length === 1) {
+                                const v = visibleVars[0] as any;
+                                return formatFullItemName(prod.name, v.variant_type, v.size);
+                              }
+                              return prod.name;
+                            })()}
                           </span>
                           {(() => {
                             const activeList = (prod.variants && prod.variants.length > 0 ? prod.variants : prod.sizes) || [];

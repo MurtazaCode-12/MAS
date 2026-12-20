@@ -14,6 +14,7 @@ import type { BillPrintData } from './printer';
 import { computePercentagePaise, splitIntraStateGstPaise, toRupees } from './money';
 import { escapeHtml, normalizePrintPageSize, type PrintPageSize } from './print-engine';
 import type { PrintPaperFormat } from './printer-config';
+import { formatBillingItemLabel, formatFullItemName } from './item-display';
 
 export interface PrintStoreMetaInput {
   name?: string | null;
@@ -31,6 +32,18 @@ export interface PrintStoreMetaInput {
   stateName?: string | null;
   stateCode?: string | null;
   state_code?: string | null;
+  bank_name?: string | null;
+  bank_account_no?: string | null;
+  bank_ifsc?: string | null;
+  bank_branch?: string | null;
+  upi_id?: string | null;
+  default_terms_conditions?: string | null;
+  stamp_signature_data_url?: string | null;
+  profile_config?: {
+    enable_b2b_documents?: boolean;
+    enable_advanced_tax_invoice?: boolean;
+    enable_extended_pricing?: boolean;
+  } | null;
 }
 
 export interface LedgerStatementRowLike {
@@ -512,13 +525,12 @@ export function buildEstimateMemoHtml(
 
   const itemRowsHtml = data.items
     .map((it, idx) => {
-      const varParts = [
-        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
-        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
-      ].filter(Boolean);
-      const itemLabel = cleanHtmlText(it.name);
+      const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name, it.variantType, it.variantSize));
+      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const returnBadge = isReturn
+        ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
+        : '';
       const subParts: string[] = [];
-      if (varParts.length > 0) subParts.push(cleanHtmlText(varParts.join(' - ')));
       if (it.discountPaise && it.discountPaise > 0) {
         const lineDisc =
           it.discountType === 'FLAT'
@@ -533,7 +545,7 @@ export function buildEstimateMemoHtml(
       <tr>
         <td class="c idx-col">${idx + 1}</td>
         <td>
-          <div class="item-name">${itemLabel}</div>
+          <div class="item-name">${itemLabel}${returnBadge}</div>
           ${subHtml}
         </td>
         <td class="r num">${qtyStr}</td>
@@ -550,12 +562,12 @@ export function buildEstimateMemoHtml(
 <title>${escapeHtml(docTitle)}</title>
 <style>
   :root { color-scheme: light only; }
-  @page { size: 100.6mm 148mm; margin: 0 !important; }
+  @page { size: 104.9mm 188mm; margin: 0 !important; }
   * { box-sizing: border-box; }
   html {
     margin: 0;
     padding: 0;
-    width: 100.6mm;
+    width: 104.9mm;
     height: auto;
     background: #FFFFFF !important;
     color: #000000 !important;
@@ -565,7 +577,7 @@ export function buildEstimateMemoHtml(
   body {
     margin: 0;
     padding: 0;
-    width: 100.6mm;
+    width: 104.9mm;
     height: auto;
     box-sizing: border-box;
     overflow-x: hidden;
@@ -580,9 +592,9 @@ export function buildEstimateMemoHtml(
   .memo-page {
     display: flex;
     flex-direction: column;
-    width: 100.6mm;
-    min-height: 146.5mm;
-    padding: 4mm;
+    width: 104.9mm;
+    min-height: 186.5mm;
+    padding: 4.5mm 4mm;
     box-sizing: border-box;
     overflow-x: hidden;
     background: #ffffff;
@@ -793,6 +805,7 @@ export function buildEstimateMemoHtml(
 </html>`;
 }
 
+
 /**
  * High-readability A5 (148x210mm) Estimate Memo HTML renderer:
  * - Strict #000000 on #FFFFFF high-contrast layout (6mm page margins)
@@ -846,7 +859,11 @@ export function buildA5MemoHtml(
         it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
         it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
       ].filter(Boolean);
-      const itemLabel = cleanHtmlText(it.name);
+      const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name));
+      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const returnBadge = isReturn
+        ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
+        : '';
       const varSub =
         varParts.length > 0
           ? `<div class="var-sub">${cleanHtmlText(varParts.join(' - '))}</div>`
@@ -862,7 +879,7 @@ export function buildA5MemoHtml(
       <tr>
         <td class="c">${idx + 1}</td>
         <td>
-          <div class="item-name">${itemLabel}</div>
+          <div class="item-name">${itemLabel}${returnBadge}</div>
           ${varSub}
         </td>
         <td class="r num">${it.qty}</td>
@@ -1111,6 +1128,7 @@ export function buildA5MemoHtml(
 </html>`;
 }
 
+
 /**
  * Self-contained A4 (210x297mm) & A5 (148x210mm) HTML Invoice/Estimate print renderer
  * for isolated iframe printing (strict light-mode, zero dark bleed, English fields only).
@@ -1130,6 +1148,9 @@ export function buildA4InvoiceHtml(
   const storeInfo = normalizeStoreMeta(store, data);
   const isA5 = format === 'A5';
   const isTax = data.invoiceType === 'PAKKA_GST';
+  const profCfg = ((invoice as any)?.profileConfig || store?.profile_config || {}) as Record<string, unknown>;
+  const advTax = isTax && profCfg.enable_advanced_tax_invoice === true;
+  const extPricing = profCfg.enable_extended_pricing === true;
 
   const storeName = escapeHtml(storeInfo.name);
   const storeAddress = escapeHtml(storeInfo.address);
@@ -1176,25 +1197,26 @@ export function buildA4InvoiceHtml(
 
   const itemRowsHtml = data.items
     .map((it, idx) => {
-      const varParts = [
-        it.variantType && it.variantType !== 'Standard' ? it.variantType : '',
-        it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
-      ].filter(Boolean);
-      const itemLabel = cleanHtmlText(it.name);
-      const varSub =
-        varParts.length > 0 ? `<div class="var-sub">${cleanHtmlText(varParts.join(' • '))}</div>` : '';
+      const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name, it.variantType, it.variantSize));
+      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const returnBadge = isReturn
+        ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
+        : '';
+      const varSub = '';
       const discText =
         it.discountPaise && it.discountPaise > 0
-          ? it.discountType === 'FLAT'
-            ? formatInrHtml(it.discountPaise, false)
-            : `${it.discountValue || 0}%`
+          ? extPricing
+            ? `${Number(it.discountValue || 0)}% (${formatInrHtml(it.discountPaise, true)})`
+            : it.discountType === 'FLAT'
+              ? formatInrHtml(it.discountPaise, false)
+              : `${it.discountValue || 0}%`
           : '&mdash;';
 
       return `
       <tr>
         <td class="c">${idx + 1}</td>
         <td>
-          <div class="item-name">${itemLabel}</div>
+          <div class="item-name">${itemLabel}${returnBadge}</div>
           ${varSub}
         </td>
         ${isTax ? `<td class="c mono">${cleanHtmlText(it.hsn || '8536')}</td>` : ''}
@@ -1474,16 +1496,44 @@ export function buildA4InvoiceHtml(
                  </div>`
               : ''
           }
+          ${
+            advTax && (invoice as any)?.ewayBillNo
+              ? `<div style="grid-column:span 2;margin-top:2px;">
+                   <span class="kv-lbl">E-Way Bill No</span>
+                   <span class="mono bold">${cleanHtmlText((invoice as any).ewayBillNo)}</span>
+                 </div>`
+              : ''
+          }
+          ${
+            advTax && (invoice as any)?.customerPoNo
+              ? `<div style="grid-column:span 2;margin-top:2px;">
+                   <span class="kv-lbl">Customer PO</span>
+                   <span class="mono">${cleanHtmlText((invoice as any).customerPoNo)}${(invoice as any)?.customerPoDate ? ` (${cleanHtmlText((invoice as any).customerPoDate)})` : ''}</span>
+                 </div>`
+              : ''
+          }
         </div>
       </div>
     </div>
 
     <div class="buyer-box">
       <div>
-        <span class="kv-lbl">${isTax ? 'Billed To (Buyer)' : 'Customer'}</span>
+        <span class="kv-lbl">${advTax ? 'Bill To (Buyer)' : isTax ? 'Billed To (Buyer)' : 'Customer'}</span>
         <div class="bold" style="font-size:${isA5 ? '10px' : '12px'};margin-top:1px;">${customerName}</div>
-        ${customerAddress ? `<div class="muted">${customerAddress}</div>` : ''}
-        ${customerShipping && customerShipping !== customerAddress ? `<div class="muted">Ship To: ${customerShipping}</div>` : ''}
+        ${
+          advTax && (invoice as any)?.billToAddress
+            ? `<div class="muted">${cleanHtmlText((invoice as any).billToAddress)}</div>`
+            : customerAddress
+              ? `<div class="muted">${customerAddress}</div>`
+              : ''
+        }
+        ${
+          advTax && (invoice as any)?.shipToAddress
+            ? `<div class="muted" style="margin-top:3px;"><strong style="color:#0F172A;">Ship To:</strong> ${cleanHtmlText((invoice as any).shipToAddress)}</div>`
+            : customerShipping && customerShipping !== customerAddress
+              ? `<div class="muted">Ship To: ${customerShipping}</div>`
+              : ''
+        }
         ${customerPhone ? `<div class="muted">Contact: ${customerPhone}</div>` : ''}
       </div>
       <div>
@@ -1517,15 +1567,38 @@ export function buildA4InvoiceHtml(
 
     <div class="totals-block">
       <div class="totals-left">
-        <div class="bold" style="color:#000000;margin-bottom:3px;">Terms &amp; Settlement Notes</div>
-        <div>1. Goods once sold will not be taken back without valid bill.</div>
-        <div>2. Subject to local jurisdiction.</div>
+        ${
+          advTax && (store?.bank_name || store?.bank_account_no || store?.bank_ifsc || store?.upi_id)
+            ? `<div style="margin-bottom:6px;padding-bottom:5px;border-bottom:1px dashed #CBD5E1;">
+                 <div class="bold" style="color:#000000;margin-bottom:2px;">Bank Account Details</div>
+                 ${store?.bank_name ? `<div>Bank: <strong>${cleanHtmlText(store.bank_name)}</strong>${store?.bank_branch ? ` (${cleanHtmlText(store.bank_branch)})` : ''}</div>` : ''}
+                 ${store?.bank_account_no ? `<div class="mono">A/c No: <strong>${cleanHtmlText(store.bank_account_no)}</strong>${store?.bank_ifsc ? ` | IFSC: <strong>${cleanHtmlText(store.bank_ifsc)}</strong>` : ''}</div>` : store?.bank_ifsc ? `<div class="mono">IFSC: <strong>${cleanHtmlText(store.bank_ifsc)}</strong></div>` : ''}
+                 ${store?.upi_id ? `<div class="mono">UPI ID: ${cleanHtmlText(store.upi_id)}</div>` : ''}
+               </div>`
+            : ''
+        }
+        <div class="bold" style="color:#000000;margin-bottom:3px;">Terms &amp; Conditions</div>
+        ${
+          advTax && ((invoice as any)?.termsConditions || store?.default_terms_conditions)
+            ? String((invoice as any)?.termsConditions || store?.default_terms_conditions)
+                .split(/\r?\n/)
+                .filter((line) => line.trim().length > 0)
+                .map((line) => `<div>${cleanHtmlText(line)}</div>`)
+                .join('')
+            : `<div>1. Goods once sold will not be taken back without valid bill.</div>
+               <div>2. Subject to local jurisdiction.</div>`
+        }
       </div>
       <div class="totals-right">
         <div class="tot-row"><span class="muted">Gross Subtotal</span><span class="num">${formatInrHtml(data.subtotalPaise)}</span></div>
         ${data.discountPaise > 0 ? `<div class="tot-row"><span class="muted">Line Discounts</span><span class="num">-${formatInrHtml(data.discountPaise)}</span></div>` : ''}
         ${addlDisc > 0 ? `<div class="tot-row"><span class="muted">Discount</span><span class="num">-${formatInrHtml(addlDisc)}</span></div>` : ''}
         ${data.freightChargesPaise && data.freightChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Freight Charges</span><span class="num">+${formatInrHtml(data.freightChargesPaise)}</span></div>` : ''}
+        ${
+          advTax && Number((invoice as any)?.freightGstPaise || 0) > 0
+            ? `<div class="tot-row"><span class="muted">Freight GST (${Number((invoice as any)?.freightGstPercent || 0)}%)</span><span class="num">+${formatInrHtml(Number((invoice as any)?.freightGstPaise || 0))}</span></div>`
+            : ''
+        }
         ${data.transportChargesPaise && data.transportChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Transport Charges</span><span class="num">+${formatInrHtml(data.transportChargesPaise)}</span></div>` : ''}
         ${data.packingChargesPaise && data.packingChargesPaise > 0 ? `<div class="tot-row"><span class="muted">Packing Charges</span><span class="num">+${formatInrHtml(data.packingChargesPaise)}</span></div>` : ''}
         ${
@@ -1592,14 +1665,65 @@ export function buildA4InvoiceHtml(
 
     <div class="signature-block">
       <div class="sig-box">Receiver Signature / Acceptance</div>
-      <div class="sig-box r">
+      <div class="sig-box r" style="height:auto;min-height:${isA5 ? '52px' : '64px'};">
         <div class="bold">For ${storeName}</div>
+        ${
+          advTax &&
+          (invoice as any)?.showStampSignature !== false &&
+          typeof store?.stamp_signature_data_url === 'string' &&
+          /^data:image\/(png|webp|jpeg);base64,/i.test(store.stamp_signature_data_url)
+            ? `<div style="margin:3px 0;display:flex;justify-content:flex-end;">
+                 <img src="${store.stamp_signature_data_url}" alt="Stamp & Signature" style="max-height:42px;max-width:130px;object-fit:contain;" />
+               </div>`
+            : ''
+        }
         <div class="muted">Authorized Signatory</div>
       </div>
     </div>
   </div>
 </body>
 </html>`;
+}
+
+export type B2BDocType = 'QUOTATION' | 'PROFORMA_INVOICE' | 'PURCHASE_ORDER' | 'CUSTOMER_PO';
+
+export function buildB2BDocumentHtml(
+  doc: FlexibleVoucher & { docType?: B2BDocType; doc_type?: B2BDocType },
+  store: PrintStoreMetaInput = {}
+): string {
+  const docType = (doc.docType || doc.doc_type || 'QUOTATION') as B2BDocType;
+  const titleMap: Record<B2BDocType, string> = {
+    QUOTATION: 'QUOTATION',
+    PROFORMA_INVOICE: 'PROFORMA INVOICE',
+    PURCHASE_ORDER: 'PURCHASE ORDER',
+    CUSTOMER_PO: 'CUSTOMER PURCHASE ORDER',
+  };
+  const subMap: Record<B2BDocType, string> = {
+    QUOTATION: 'Commercial Price Quotation — Non-Posting Document',
+    PROFORMA_INVOICE: 'Proforma Invoice — Non-Statutory Reference',
+    PURCHASE_ORDER: 'Supplier Purchase Order — Non-Posting Document',
+    CUSTOMER_PO: 'Received Customer Purchase Order — Non-Posting Document',
+  };
+
+  const docTitle = titleMap[docType] || 'QUOTATION';
+  const docSub = subMap[docType] || 'Commercial B2B Document';
+
+  const forcedTaxLike = {
+    ...doc,
+    invoiceType: 'PAKKA_GST' as const,
+    invoice_type: 'PAKKA_GST' as const,
+    profileConfig: {
+      ...(doc as any).profileConfig,
+      ...(store.profile_config || {}),
+      enable_advanced_tax_invoice: true,
+    },
+  };
+  const baseHtml = buildA4InvoiceHtml(forcedTaxLike, store, 'A4');
+  return baseHtml
+    .replace('<h1 class="doc-title">TAX INVOICE</h1>', `<h1 class="doc-title">${docTitle}</h1>`)
+    .replace('Issued under Section 31 of CGST Act, 2017', escapeHtml(docSub))
+    .replace('Original for Recipient', 'Commercial Copy')
+    .replace('<span>INVOICE TOTAL</span>', `<span>${docTitle} TOTAL</span>`);
 }
 
 /**
@@ -1838,6 +1962,7 @@ export function buildThermalReceiptHtml(
 </html>`;
 }
 
+
 /**
  * Generates an alignment test slip & printer calibration check for A4, A5, 80mm, or 58mm.
  */
@@ -1891,7 +2016,7 @@ export function buildTestPrintHtml(
     paymentMode: 'TEST',
   };
 
-  if (normalized === 'MEMO_100x148') {
+  if (normalized === 'MEMO_100x148' || normalized === 'MEMO_105x188') {
     return buildEstimateMemoHtml(sampleVoucher, store);
   }
   if (normalized === 'A4' || normalized === 'A5') {
@@ -2017,6 +2142,7 @@ export function buildLedgerStatementHtml(
 </body>
 </html>`;
 }
+
 
 /** Builds clean light-mode HTML for Warehouse Packing Slip (No Prices). */
 export function buildPackingSlipHtml(slip: {

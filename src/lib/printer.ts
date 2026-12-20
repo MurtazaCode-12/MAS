@@ -74,6 +74,20 @@ export interface BillPrintData {
   vehicleNumber?: string;
   dispatchMode?: string;
   packedBy?: string;
+  billToAddress?: string;
+  shipToAddress?: string;
+  ewayBillNo?: string;
+  freightGstPercent?: number;
+  freightGstPaise?: number;
+  termsConditions?: string;
+  showStampSignature?: boolean;
+  customerPoNo?: string;
+  customerPoDate?: string;
+  profileConfig?: {
+    enable_b2b_documents?: boolean;
+    enable_advanced_tax_invoice?: boolean;
+    enable_extended_pricing?: boolean;
+  };
 }
 
 export function isTauriEnvironment(): boolean {

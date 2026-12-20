@@ -15,6 +15,7 @@ import { computePercentagePaise, splitIntraStateGstPaise, toRupees } from './mon
 import type { EscPosStoreInfo } from './escpos-builder';
 import { printHtmlDocumentSafely, type PrintPageSize } from './print-engine';
 import { amountInIndianWords, buildA4InvoiceHtml } from './invoice-templates';
+import { formatBillingItemLabel } from './item-display';
 
 export { amountInIndianWords };
 
@@ -160,10 +161,10 @@ export class SimplePdfBuilder {
   constructor(format: PdfPageFormat) {
     // 1 mm = 2.83464567 pt
     if (format === 'MEMO_100x148') {
-      // 100.6mm x 148mm (285.17pt x 419.53pt) with ~3mm (8.5pt) margins
-      this.width = 285.17;
-      this.height = 419.53;
-      this.margin = 8.5;
+      // 104.9mm x 188mm (297.35pt x 532.91pt) with ~4mm (11.3pt) margins
+      this.width = 297.35;
+      this.height = 532.91;
+      this.margin = 11.3;
     } else if (format === 'A5') {
       this.width = 419.53;
       this.height = 595.28;
@@ -820,6 +821,18 @@ export function generateVoucherPdfBytes(
   if (data.freightChargesPaise && data.freightChargesPaise > 0) {
     summaryRows.push({ label: 'Freight Charges', value: `+${formatRsPdf(data.freightChargesPaise)}` });
   }
+  const advTaxPdf =
+    isTax &&
+    Boolean(
+      data.profileConfig?.enable_advanced_tax_invoice ||
+        (storeMeta as any)?.profile_config?.enable_advanced_tax_invoice
+    );
+  if (advTaxPdf && data.freightGstPaise && data.freightGstPaise > 0) {
+    summaryRows.push({
+      label: `Freight GST (${data.freightGstPercent || 0}%)`,
+      value: `+${formatRsPdf(data.freightGstPaise)}`,
+    });
+  }
   if (data.transportChargesPaise && data.transportChargesPaise > 0) {
     summaryRows.push({ label: 'Transport Charges', value: `+${formatRsPdf(data.transportChargesPaise)}` });
   }
@@ -925,17 +938,47 @@ export function generateVoucherPdfBytes(
 
   let ly = doc.y + 12;
   if (!isA5Memo) {
-    doc.drawText('Terms & Settlement Details:', m + 7, ly, { fontSize: fsSmall, bold: true });
+    const storeAny = (storeMeta || {}) as Record<string, any>;
+    if (advTaxPdf && (storeAny.bank_name || storeAny.bank_account_no || storeAny.bank_ifsc || storeAny.upi_id)) {
+      doc.drawText('Bank Account Details:', m + 7, ly, { fontSize: fsSmall, bold: true });
+      ly += fsSmall + 3;
+      const bankLine1 = [storeAny.bank_name, storeAny.bank_branch ? `(${storeAny.bank_branch})` : ''].filter(Boolean).join(' ');
+      if (bankLine1) {
+        doc.drawText(bankLine1, m + 7, ly, { fontSize: fsSmall - 0.5, color: [0.2, 0.25, 0.35] });
+        ly += fsSmall + 2;
+      }
+      const bankLine2 = [
+        storeAny.bank_account_no ? `A/c: ${storeAny.bank_account_no}` : '',
+        storeAny.bank_ifsc ? `IFSC: ${storeAny.bank_ifsc}` : '',
+        storeAny.upi_id ? `UPI: ${storeAny.upi_id}` : '',
+      ].filter(Boolean).join(' | ');
+      if (bankLine2) {
+        doc.drawText(bankLine2, m + 7, ly, { fontSize: fsSmall - 0.5, color: [0.2, 0.25, 0.35] });
+        ly += fsSmall + 4;
+      }
+    }
+    doc.drawText('Terms & Conditions:', m + 7, ly, { fontSize: fsSmall, bold: true });
     ly += fsSmall + 4;
-    doc.drawText('1. Goods once sold will not be taken back without valid bill.', m + 7, ly, {
-      fontSize: fsSmall - 0.5,
-      color: [0.33, 0.4, 0.5],
-    });
-    ly += fsSmall + 2.5;
-    doc.drawText('2. Subject to local jurisdiction.', m + 7, ly, {
-      fontSize: fsSmall - 0.5,
-      color: [0.33, 0.4, 0.5],
-    });
+    const customTerms = advTaxPdf ? (data.termsConditions || storeAny.default_terms_conditions || '') : '';
+    const termsLines = customTerms
+      ? String(customTerms).split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 3)
+      : ['1. Goods once sold will not be taken back without valid bill.', '2. Subject to local jurisdiction.'];
+    for (const tLine of termsLines) {
+      doc.drawText(tLine.trim().slice(0, 68), m + 7, ly, {
+        fontSize: fsSmall - 0.5,
+        color: [0.33, 0.4, 0.5],
+      });
+      ly += fsSmall + 2.5;
+    }
+    if (advTaxPdf && (data.ewayBillNo || data.customerPoNo)) {
+      const refLine = [
+        data.ewayBillNo ? `E-Way Bill: ${data.ewayBillNo}` : '',
+        data.customerPoNo ? `PO: ${data.customerPoNo}${data.customerPoDate ? ` (${data.customerPoDate})` : ''}` : '',
+      ].filter(Boolean).join(' | ');
+      if (refLine) {
+        doc.drawText(refLine, m + 7, ly, { fontSize: fsSmall - 0.5, bold: true, color: [0.1, 0.15, 0.25] });
+      }
+    }
   }
 
   let ty = doc.y + 12;
@@ -1591,7 +1634,8 @@ export function generateCustomMemoPdfBytes(
   const footerReserve = 52;
   for (let idx = 0; idx < items.length; idx++) {
     const it = items[idx];
-    const itemDisplay = [it.name, it.variantType, it.variantSize].filter(Boolean).join(' ') || 'Item';
+    const baseLabel = formatBillingItemLabel(it.name, it.variantType, it.variantSize) || 'Item';
+    const itemDisplay = Number(it.unitRatePaise || 0) < 0 ? `${baseLabel} [RETURNED]` : baseLabel;
     const nameLines = wrapTextToWidth(sanitizePdfText(itemDisplay), cols[1].w - 4, 7.0).slice(0, 2);
     const rowH = Math.max(13, nameLines.length * 8.5 + 4);
     if (doc.remainingHeight(footerReserve) < rowH) {

@@ -2539,7 +2539,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
 
     // Structural checks on Billing guard & Header Sync Pill
     const offlineSrc = fs.readFileSync(path.resolve(process.cwd(), 'src', 'lib', 'offline-store.ts'), 'utf8');
-    assert.equal(offlineSrc.includes('const DB_VERSION = 3;'), true);
+    assert.equal(offlineSrc.includes('const DB_VERSION = 4;'), true);
     assert.equal(offlineSrc.includes("pending_sync_queue"), true);
     assert.equal(offlineSrc.includes('.abortSignal('), true);
 
@@ -4949,7 +4949,7 @@ describe('Bill Modify + PIN Delete, 10.06x14.8cm Memo, Item Auto-Save, Cash Entr
       gstin: '27AABCU9603R1ZM',
     });
 
-    assert.equal(html.includes('100.6mm 148mm'), true, 'HTML @page must target 100.6mm x 148mm');
+    assert.equal(html.includes('104.9mm 188mm'), true, 'HTML @page must target 104.9mm x 188mm');
     assert.equal(html.includes('SHREE TRADERS'), true, 'Store name must appear at top');
     assert.equal(html.includes('SECRET BILLER STREET 99'), false, 'Biller address must be omitted on custom memo');
     assert.equal(html.includes('9999999999'), false, 'Biller phone must be omitted on custom memo');
@@ -4965,7 +4965,7 @@ describe('Bill Modify + PIN Delete, 10.06x14.8cm Memo, Item Auto-Save, Cash Entr
     const pdfBytes = pdfMod.generateCustomMemoPdfBytes(memoVoucher, { name: 'SHREE TRADERS' });
     const pdfStr = Buffer.from(pdfBytes).toString('latin1');
     assert.equal(pdfStr.startsWith('%PDF-'), true, 'Custom memo PDF must emit valid PDF header');
-    assert.equal(pdfStr.includes('285.17 419.53'), true, 'Custom memo PDF MediaBox must match 100.6mm x 148mm');
+    assert.equal(pdfStr.includes('297.35 532.91'), true, 'Custom memo PDF MediaBox must match 104.9mm x 188mm');
     assert.equal(pdfStr.includes('TAX INVOICE'), false);
   });
 
@@ -5101,9 +5101,9 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     const tplMod = loadTsModule('src/lib/invoice-templates.ts');
 
     assert.equal(
-      printEngineSrc.includes("pageCss: 'size: 100.6mm 148mm; margin: 0 !important;'"),
+      printEngineSrc.includes("pageCss: 'size: 104.9mm 188mm; margin: 0 !important;'"),
       true,
-      'print-engine MEMO_100x148 must strip browser headers/footers with margin: 0 !important'
+      'print-engine MEMO_105x188 / MEMO_100x148 must strip browser headers/footers with margin: 0 !important'
     );
 
     const html = tplMod.buildEstimateMemoHtml(
@@ -5130,12 +5130,12 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     );
 
     assert.equal(
-      html.includes('@page { size: 100.6mm 148mm; margin: 0 !important; }'),
+      html.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'),
       true,
-      'buildEstimateMemoHtml must declare @page { size: 100.6mm 148mm; margin: 0 !important; }'
+      'buildEstimateMemoHtml must declare @page { size: 104.9mm 188mm; margin: 0 !important; }'
     );
-    assert.equal(html.includes('padding: 4mm;'), true, 'Body must enforce clean 4mm internal safe padding');
-    assert.equal(html.includes('min-height: 148mm'), false, 'Must omit min-height: 148mm to prevent blank page 2');
+    assert.equal(html.includes('padding: 4.5mm 4mm;'), true, 'Body must enforce clean 4.5mm 4mm internal safe padding');
+    assert.equal(html.includes('min-height: 188mm'), false, 'Must omit min-height: 188mm to prevent blank page 2');
     assert.equal(html.includes('min-height: 141mm'), false, 'Must omit min-height: 141mm to prevent blank page 2');
   });
 
@@ -5413,8 +5413,8 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       { name: 'APEX HARDWARE' }
     );
     assert.equal(memoHtml.includes('.memo-page'), true);
-    assert.equal(memoHtml.includes('min-height: 146.5mm;'), true);
-    assert.equal(memoHtml.includes('min-height: 148mm'), false);
+    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 188mm'), false);
     assert.equal(memoHtml.includes('display: flex;\n    flex-direction: column;') || (memoHtml.includes('display: flex;') && memoHtml.includes('flex-direction: column;')), true);
     assert.equal(memoHtml.includes('.memo-footer-total'), true);
     const footerSlice = memoHtml.slice(memoHtml.indexOf('<div class="memo-footer-total">'));
@@ -5435,5 +5435,391 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     ]) {
       assert.equal(billingSrc.includes(token), true, `BillingScreen must include ${token}`);
     }
+  });
+
+  test('72. Separate Modify & Delete Memo PINs: domain-salted hashing, cross-PIN rejection, and zero-plaintext offline queue payloads', async () => {
+    const memoPinMod = loadTsModule('src/lib/memo-pin.ts');
+    const offlineStoreMod = loadTsModule('src/lib/offline-store.ts');
+
+    // Load verifyMemoPinInput from MemoPinModal.tsx
+    const modalSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/MemoPinModal.tsx'), 'utf8');
+    const modalTranspiled = ts.transpileModule(modalSrc, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2020,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+    const modalMod = { exports: {} };
+    const modalRequire = (spec) => {
+      if (spec === '@/lib/memo-pin') return memoPinMod;
+      if (spec === 'react') {
+        const stub = () => null;
+        return { default: { createElement: stub }, createElement: stub, useEffect: stub, useRef: () => ({ current: null }), useState: (v) => [v, stub] };
+      }
+      if (spec === 'lucide-react') {
+        return new Proxy({}, { get: () => () => null });
+      }
+      return require(spec);
+    };
+    const modalFn = new Function('exports', 'require', 'module', modalTranspiled.outputText);
+    modalFn(modalMod.exports, modalRequire, modalMod);
+    const { verifyMemoPinInput } = modalMod.exports;
+
+    const storeId = '11111111-1111-4111-8111-111111111111';
+    const invoiceId = '22222222-2222-4222-8222-222222222222';
+
+    // 1. Format validation
+    assert.equal(memoPinMod.validateMemoPinFormat('1234').valid, true);
+    assert.equal(memoPinMod.validateMemoPinFormat('123456').valid, true);
+    assert.equal(memoPinMod.validateMemoPinFormat('123').valid, false);
+    assert.equal(memoPinMod.validateMemoPinFormat('1234567').valid, false);
+    assert.equal(memoPinMod.validateMemoPinFormat('12a4').valid, false);
+
+    // 2. Domain-salted SHA-256 produces distinct hashes for modify vs delete even with same digits
+    const modifyHash = await memoPinMod.hashMemoPin(storeId, 'modify', '1234');
+    const deleteHash = await memoPinMod.hashMemoPin(storeId, 'delete', '1234');
+    assert.equal(modifyHash.length, 64);
+    assert.equal(deleteHash.length, 64);
+    assert.notEqual(modifyHash, deleteHash);
+
+    // 3. Cross-PIN rejection & unconfigured rejection
+    const rejectDeleteWithModifyPin = await verifyMemoPinInput({
+      storeId,
+      action: 'delete',
+      enteredPin: '1234',
+      storedHash: deleteHash,
+      isLegacyDeleteBcrypt: false,
+      isOnline: false,
+    });
+    assert.equal(rejectDeleteWithModifyPin.ok, true);
+
+    const actualModifyHash = await memoPinMod.hashMemoPin(storeId, 'modify', '4289');
+    const actualDeleteHash = await memoPinMod.hashMemoPin(storeId, 'delete', '7365');
+
+    const crossAttempt1 = await verifyMemoPinInput({
+      storeId,
+      action: 'delete',
+      enteredPin: '4289',
+      storedHash: actualDeleteHash,
+      isLegacyDeleteBcrypt: false,
+      isOnline: true,
+    });
+    assert.equal(crossAttempt1.ok, false);
+
+    const crossAttempt2 = await verifyMemoPinInput({
+      storeId,
+      action: 'modify',
+      enteredPin: '7365',
+      storedHash: actualModifyHash,
+      isLegacyDeleteBcrypt: false,
+      isOnline: true,
+    });
+    assert.equal(crossAttempt2.ok, false);
+
+    const unconfiguredAttempt = await verifyMemoPinInput({
+      storeId,
+      action: 'modify',
+      enteredPin: '4289',
+      storedHash: null,
+      isLegacyDeleteBcrypt: false,
+      isOnline: true,
+    });
+    assert.equal(unconfiguredAttempt.ok, false);
+    assert.equal(unconfiguredAttempt.error.includes('Settings -> Security'), true);
+
+    // 4. In-memory unlock token is single-use and never persisted
+    memoPinMod.setInMemoryMemoModifyUnlock(invoiceId, { rawPin: '4289', pinHash: actualModifyHash });
+    const consumed1 = memoPinMod.consumeInMemoryMemoModifyUnlock(invoiceId);
+    const consumed2 = memoPinMod.consumeInMemoryMemoModifyUnlock(invoiceId);
+    assert.equal(consumed1?.pinHash, actualModifyHash);
+    assert.equal(consumed2, null);
+
+    // 5. Offline queue payloads contain pin_hash ONLY and zero plaintext PINs
+    const updQueue = offlineStoreMod.buildOfflineMemoUpdateQueuePayload({
+      storeId,
+      invoiceId,
+      payload: {
+        store_id: storeId,
+        invoice_number: 'EST/04-26/0001',
+        modify_pin: '4289',
+        approval_pin: '7365',
+        total_paise: 50000,
+      },
+      modifyPinHash: actualModifyHash,
+    });
+    assert.equal(updQueue.modify_pin_hash, actualModifyHash);
+    assert.equal('modify_pin' in updQueue, false);
+    assert.equal('approval_pin' in updQueue, false);
+    assert.equal(JSON.stringify(updQueue).includes('4289'), false);
+
+    const delQueue = offlineStoreMod.buildOfflineMemoDeleteQueuePayload({
+      storeId,
+      invoiceId,
+      invoiceNumber: 'EST/04-26/0001',
+      reason: 'Duplicate entry',
+      deletePinHash: actualDeleteHash,
+    });
+    assert.equal(delQueue.delete_pin_hash, actualDeleteHash);
+    assert.equal('approval_pin' in delQueue, false);
+    assert.equal(JSON.stringify(delQueue).includes('7365'), false);
+  });
+
+  test('73. Per-Profile Feature Flags: defaults, Freight GST split, A4 vs 100.6x148mm Memo gating & safe sanitizers', () => {
+    const profileMod = loadTsModule('src/lib/profile-config.ts');
+    const templatesMod = loadTsModule('src/lib/invoice-templates.ts');
+    const sanitizerMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const offlineStoreMod = loadTsModule('src/lib/offline-store.ts');
+
+    // 1. normalizeProfileConfig defaults all 3 flags to false
+    assert.deepEqual(profileMod.normalizeProfileConfig(undefined), {
+      enable_b2b_documents: false,
+      enable_advanced_tax_invoice: false,
+      enable_extended_pricing: false,
+    });
+    assert.deepEqual(profileMod.normalizeProfileConfig({ enable_b2b_documents: true }), {
+      enable_b2b_documents: true,
+      enable_advanced_tax_invoice: false,
+      enable_extended_pricing: false,
+    });
+
+    // 2. Freight GST splits cleanly into CGST + SGST vs IGST via Decimal.ROUND_HALF_UP
+    const intra = profileMod.computeFreightGstBreakupPaise(10005, 18, false);
+    assert.equal(intra.cgstPaise, 900);
+    assert.equal(intra.sgstPaise, 900);
+    assert.equal(intra.igstPaise, 0);
+    assert.equal(intra.freightGstPaise, 1800);
+
+    const inter = profileMod.computeFreightGstBreakupPaise(10005, 18, true);
+    assert.equal(inter.cgstPaise, 0);
+    assert.equal(inter.sgstPaise, 0);
+    assert.equal(inter.igstPaise, 1801);
+    assert.equal(inter.freightGstPaise, 1801);
+
+    // 3. buildA4InvoiceHtml renders Advanced Tax Invoice + Extended Pricing ONLY when enabled
+    const sampleTaxInvoice = {
+      invoiceNumber: 'INV/26-27/0042',
+      invoiceType: 'PAKKA_GST',
+      invoiceDate: '2026-04-15',
+      customerName: 'Apex Hardware',
+      customerGstin: '27AAAAA0000A1Z5',
+      billToAddress: '12 Market Yard, Pune',
+      shipToAddress: '99 Warehouse Rd, Pimpri',
+      ewayBillNo: '141009887766',
+      customerPoNo: 'PO-908',
+      customerPoDate: '2026-04-10',
+      freightChargesPaise: 50000,
+      freightGstPercent: 18,
+      freightGstPaise: 9000,
+      termsConditions: 'Custom Pay in 15 Days',
+      showStampSignature: true,
+      subtotalPaise: 100000,
+      discountPaise: 10000,
+      taxablePaise: 90000,
+      cgstPaise: 12600,
+      sgstPaise: 12600,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 165200,
+      paymentMode: 'CREDIT',
+      items: [
+        {
+          name: 'BRACKET 15',
+          uom: 'PCS',
+          qty: 10,
+          unitRatePaise: 10000,
+          discountType: 'PERCENT',
+          discountValue: 10,
+          discountPaise: 10000,
+          taxablePaise: 90000,
+          gstRate: 18,
+          totalPaise: 106200,
+          hsn: '8302',
+        },
+      ],
+    };
+
+    const storeBase = {
+      name: 'MAS Hardware',
+      gstin: '27BBBBB1111B1Z2',
+      bank_name: 'HDFC Bank',
+      bank_account_no: '502000998877',
+      bank_ifsc: 'HDFC0000123',
+      stamp_signature_data_url: 'data:image/png;base64,AAAA',
+    };
+
+    const basicHtml = templatesMod.buildA4InvoiceHtml(sampleTaxInvoice, {
+      ...storeBase,
+      profile_config: { enable_b2b_documents: false, enable_advanced_tax_invoice: false, enable_extended_pricing: false },
+    });
+    assert.equal(basicHtml.includes('141009887766'), false);
+    assert.equal(basicHtml.includes('502000998877'), false);
+    assert.equal(basicHtml.includes('Custom Pay in 15 Days'), false);
+    assert.equal(basicHtml.includes('data:image/png;base64,AAAA'), false);
+
+    const advHtml = templatesMod.buildA4InvoiceHtml(sampleTaxInvoice, {
+      ...storeBase,
+      profile_config: { enable_b2b_documents: true, enable_advanced_tax_invoice: true, enable_extended_pricing: true },
+    });
+    assert.equal(advHtml.includes('141009887766'), true);
+    assert.equal(advHtml.includes('PO-908'), true);
+    assert.equal(advHtml.includes('99 Warehouse Rd, Pimpri'), true);
+    assert.equal(advHtml.includes('Freight GST (18%)'), true);
+    assert.equal(advHtml.includes('502000998877'), true);
+    assert.equal(advHtml.includes('Custom Pay in 15 Days'), true);
+    assert.equal(advHtml.includes('data:image/png;base64,AAAA'), true);
+    assert.equal(advHtml.includes('10% ('), true);
+
+    // Estimate Memo (100.6 x 148 mm) remains byte-for-byte unaffected by profile_config
+    const memoInput = {
+      invoiceNumber: '04/001',
+      invoiceType: 'KACCHA_ESTIMATE',
+      invoiceDate: '2026-04-15',
+      customerName: 'Apex Hardware',
+      subtotalPaise: 10000,
+      discountPaise: 0,
+      taxablePaise: 10000,
+      cgstPaise: 0,
+      sgstPaise: 0,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 10000,
+      paymentMode: 'CASH',
+      items: [
+        { name: 'BRACKET 15', uom: 'PCS', qty: 1, unitRatePaise: 10000, discountValue: 0, discountPaise: 0, taxablePaise: 10000, gstRate: 0, totalPaise: 10000 },
+      ],
+    };
+    const memoBasic = templatesMod.buildEstimateMemoHtml(memoInput, {
+      ...storeBase,
+      profile_config: { enable_b2b_documents: false, enable_advanced_tax_invoice: false, enable_extended_pricing: false },
+    });
+    const memoAdv = templatesMod.buildEstimateMemoHtml(memoInput, {
+      ...storeBase,
+      profile_config: { enable_b2b_documents: true, enable_advanced_tax_invoice: true, enable_extended_pricing: true },
+    });
+    assert.equal(memoBasic, memoAdv);
+
+    // 4. Sanitizers populate safe defaults for all new columns
+    const sanInv = sanitizerMod.sanitizeInvoiceSyncPayload({ store_id: '11111111-1111-4111-8111-111111111111', items: [] });
+    assert.equal(sanInv.freight_gst_percent, 0);
+    assert.equal(sanInv.freight_gst_paise, 0);
+    assert.equal(sanInv.show_stamp_signature, true);
+    assert.equal(sanInv.bill_to_address, null);
+    assert.equal(sanInv.source_b2b_document_id, null);
+
+    const sanProd = offlineStoreMod.sanitizeProductPayload({ name: 'Test Item', taxable_rate_paise: 1000 });
+    assert.equal(sanProd.list_price_paise, 0);
+  });
+
+  test('74. formatBillingItemLabel strips Standard, negative return items, 104.9x188mm RETURNED memo & receipt-date collections', () => {
+    const displayMod = loadTsModule('src/lib/item-display.ts');
+    const sanitizerMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const templatesMod = loadTsModule('src/lib/invoice-templates.ts');
+    const collectionsMod = loadTsModule('src/lib/collections-math.ts');
+    const ledgerMod = loadTsModule('src/lib/ledger-utils.ts');
+
+    // 1. Strip "Standard" everywhere
+    assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH', 'Standard', 'Standard'), 'HINGES 4 INCH');
+    assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH (Standard)', null, 'Standard'), 'HINGES 4 INCH');
+    assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH', 'Heavy', '4 Inch'), 'HINGES 4 INCH — Heavy');
+    assert.equal(displayMod.formatBillingItemLabel('HINGES', 'Heavy', '4 Inch'), 'HINGES — Heavy (4 Inch)');
+
+    // 2. Negative-price return rows preserved in sanitizer
+    const sanReturn = sanitizerMod.sanitizeInvoiceSyncPayload({
+      store_id: '11111111-1111-4111-8111-111111111111',
+      invoice_type: 'KACCHA_ESTIMATE',
+      subtotal_paise: 5000,
+      grand_total_paise: 5000,
+      items: [
+        {
+          product_id: '22222222-2222-4222-8222-222222222222',
+          product_name: 'HINGES 4 INCH',
+          quantity_billed: 1,
+          unit_rate_paise: 10000,
+          taxable_value_paise: 10000,
+          total_item_paise: 10000,
+        },
+        {
+          product_id: '33333333-3333-4333-8333-333333333333',
+          product_name: 'HINGES 3 INCH',
+          quantity_billed: 1,
+          unit_rate_paise: -5000,
+          taxable_value_paise: -5000,
+          total_item_paise: -5000,
+        },
+      ],
+    });
+    assert.equal(sanReturn.items[1].unit_rate_paise, -5000);
+    assert.equal(sanReturn.items[1].total_item_paise, -5000);
+    assert.equal(sanReturn.items[1].is_return, true);
+
+    // 3. 104.9x188mm Estimate Memo renders RETURNED badge and strips Standard
+    const memoHtml = templatesMod.buildEstimateMemoHtml(
+      {
+        invoiceNumber: '12/009',
+        invoiceType: 'KACCHA_ESTIMATE',
+        invoiceDate: '2026-12-20',
+        customerName: 'ABC Hardware',
+        subtotalPaise: 5000,
+        discountPaise: 0,
+        taxablePaise: 5000,
+        cgstPaise: 0,
+        sgstPaise: 0,
+        igstPaise: 0,
+        roundOffPaise: 0,
+        totalPaise: 5000,
+        paymentMode: 'CASH',
+        items: [
+          {
+            name: 'HINGES 4 INCH',
+            variantType: 'Standard',
+            variantSize: 'Standard',
+            qty: 1,
+            uom: 'PCS',
+            unitRatePaise: -5000,
+            discountValue: 0,
+            discountPaise: 0,
+            taxablePaise: -5000,
+            gstRate: 0,
+            totalPaise: -5000,
+          },
+        ],
+      },
+      { name: 'MCODES HARDWARE' }
+    );
+    assert.equal(memoHtml.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'), true);
+    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('RETURNED'), true);
+    assert.equal(memoHtml.includes('Standard'), false);
+    assert.equal(memoHtml.includes('.memo-footer-total'), true);
+
+    // 4. Monthly Collections strictly use receipt/payment date, not invoice date
+    const collected = collectionsMod.aggregateCollectionsByPeriod({
+      invoices: [
+        { id: 'inv-oct', invoice_type: 'PAKKA_GST', invoice_date: '2026-10-15', paid_amount_paise: 15000 },
+      ],
+      billPayments: [
+        { id: 'bp-1', invoice_id: 'inv-oct', payment_date: '2026-12-05', amount_paise: 15000, status: 'ACTIVE' },
+      ],
+      receiptVouchers: [
+        { id: 'rv-onacc', receipt_date: '2026-12-10', total_amount_paise: 5000, on_account_paise: 5000, status: 'ACTIVE' },
+      ],
+      granularity: 'MONTH',
+      voucherTypeFilter: 'ALL',
+    });
+    assert.equal(collected.get('2026-12'), 20000);
+    assert.equal(collected.get('2026-10') ?? 0, 0);
+
+    // 5. Separate Tax Invoice vs Estimate Memo Pending totals
+    const pendingSplit = ledgerMod.computeSeparateVoucherPendingTotals({
+      invoices: [
+        { id: 't1', invoice_number: 'T1', invoice_type: 'PAKKA_GST', invoice_date: '2026-12-01', party_id: 'p1', total_paise: 10000, paid_amount_paise: 2000, balance_amount_paise: 8000, status: 'ACTIVE' },
+        { id: 'm1', invoice_number: 'M1', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-02', party_id: 'p1', total_paise: 5000, paid_amount_paise: 1000, balance_amount_paise: 4000, status: 'ACTIVE', is_converted: false },
+        { id: 'm2', invoice_number: 'M2', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-03', party_id: 'p1', total_paise: 9000, paid_amount_paise: 0, balance_amount_paise: 9000, status: 'ACTIVE', is_converted: true },
+      ],
+    });
+    assert.equal(pendingSplit.taxInvoicePendingPaise, 8000);
+    assert.equal(pendingSplit.estimateMemoPendingPaise, 4000);
   });
 });

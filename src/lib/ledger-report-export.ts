@@ -72,9 +72,12 @@ export function buildReportTablePrintHtml(cfg: LedgerReportExportConfig): string
   `;
 }
 
-export async function printLedgerOrReportTable(cfg: LedgerReportExportConfig): Promise<{ ok: boolean; error?: string }> {
+export async function printLedgerOrReportTable(
+  cfg: LedgerReportExportConfig,
+  pageSize: 'A4' | 'A5' = 'A4'
+): Promise<{ ok: boolean; error?: string }> {
   const html = buildReportTablePrintHtml(cfg);
-  return printHtmlDocumentSafely(html, 'A4', cfg.filename);
+  return printHtmlDocumentSafely(html, pageSize, cfg.filename);
 }
 
 export function exportLedgerOrReportPdf(cfg: LedgerReportExportConfig): void {

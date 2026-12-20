@@ -26,6 +26,8 @@ import {
 } from '@/lib/offline-store';
 import {
   computeAreaLedgerSummary,
+  computeSeparateVoucherPendingTotals,
+  isMemoVoucherType,
   resolvePartyAreaName,
   type LedgerInvoiceInput,
   type LedgerPartyInput,
@@ -69,6 +71,7 @@ function AreaLedgerContent() {
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
+  const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
 
   const {
     data: areaDataset,
@@ -229,6 +232,15 @@ function AreaLedgerContent() {
     return areaOptions.filter((o) => set.has(o.key));
   }, [areaOptions, selectedAreaKeys]);
 
+  const scopedInvoices = useMemo(() => {
+    const all = areaDataset?.invoices || [];
+    if (voucherScope === 'ALL') return all;
+    return all.filter((i) => {
+      const normalizedType = isMemoVoucherType(i.invoice_type) ? 'KACCHA_ESTIMATE' : 'PAKKA_GST';
+      return normalizedType === voucherScope;
+    });
+  }, [areaDataset?.invoices, voucherScope]);
+
   const areaSummary = useMemo(() => {
     const nonCounterParties = (areaDataset?.parties || []).filter(
       (p) => !p.name.toLowerCase().includes('counter cash')
@@ -249,7 +261,7 @@ function AreaLedgerContent() {
     for (const opt of selectedAreaOptions) {
       const s = computeAreaLedgerSummary({
         parties: nonCounterParties,
-        invoices: areaDataset?.invoices || [],
+        invoices: scopedInvoices,
         payments: areaDataset?.payments || [],
         areaId: opt.areaId,
         areaName: opt.name,
@@ -277,7 +289,17 @@ function AreaLedgerContent() {
       totalNetBalanceDuePaise: combinedRows.reduce((s, r) => s + r.netBalanceDuePaise, 0),
       rows: combinedRows,
     };
-  }, [selectedAreaOptions, areaDataset, areaNameById, fromDate, toDate]);
+  }, [selectedAreaOptions, areaDataset, scopedInvoices, areaNameById, fromDate, toDate]);
+
+  const pendingSplit = useMemo(() => {
+    const allowedPartyIds = new Set(areaSummary.rows.map((r) => r.partyId));
+    return computeSeparateVoucherPendingTotals({
+      invoices: areaDataset?.invoices || [],
+      allowedPartyIds,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+    });
+  }, [areaDataset?.invoices, areaSummary.rows, fromDate, toDate]);
 
   const buildAreaExportConfig = (): LedgerReportExportConfig => {
     const areaFilterDesc =
@@ -321,7 +343,7 @@ function AreaLedgerContent() {
   };
 
   const handlePrintAreaLedger = async () => {
-    const res = await printLedgerOrReportTable(buildAreaExportConfig());
+    const res = await printLedgerOrReportTable(buildAreaExportConfig(), 'A4');
     if (!res.ok) setExportMsg(res.error || 'Could not print area ledger.');
   };
 
@@ -457,11 +479,35 @@ function AreaLedgerContent() {
           >
             This FY
           </button>
+          <div className="inline-flex rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 ml-auto">
+            {([
+              { id: 'ALL', label: 'All' },
+              { id: 'PAKKA_GST', label: 'Tax Invoices' },
+              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memos' },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setVoucherScope(opt.id)}
+                className={`h-[34px] px-2.5 rounded-[4px] text-xs font-semibold transition-colors cursor-pointer ${
+                  voucherScope === opt.id
+                    ? opt.id === 'PAKKA_GST'
+                      ? 'bg-[#2563EB] text-white'
+                      : opt.id === 'KACCHA_ESTIMATE'
+                      ? 'bg-[#334155] text-white'
+                      : 'bg-[#0F172A] text-white'
+                    : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* KPI Cards (incl. Separate Tax Invoice vs Estimate Memo Pending) */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
             Parties in Area
@@ -495,6 +541,22 @@ function AreaLedgerContent() {
             <span className="text-xs font-semibold">
               {areaSummary.totalNetBalanceDuePaise < 0 ? 'Cr' : 'Dr'}
             </span>
+          </div>
+        </div>
+        <div className="bg-[#EFF6FF]/60 border border-[#BFDBFE] rounded-[8px] px-4 py-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#1D4ED8]">
+            Tax Invoice Pending
+          </div>
+          <div className="text-[18px] font-bold font-mono tabular-nums text-[#1E3A8A] mt-1">
+            {formatINR(pendingSplit.taxInvoicePendingPaise)}
+          </div>
+        </div>
+        <div className="bg-[#F8FAFC] border border-[#CBD5E1] rounded-[8px] px-4 py-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+            Estimate Memo Pending
+          </div>
+          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
+            {formatINR(pendingSplit.estimateMemoPendingPaise)}
           </div>
         </div>
       </div>

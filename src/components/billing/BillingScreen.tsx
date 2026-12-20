@@ -82,6 +82,8 @@ import {
   getDuplicateBillingDraft,
   clearDuplicateBillingDraft,
   getCachedServerInvoicesForOffline,
+  getAllOfflineInvoices,
+  applyOfflineMemoUpdate,
   sanitizeInvoiceSyncPayload,
   logMasSyncError,
 } from '@/lib/offline-store';
@@ -118,9 +120,13 @@ import QuickCreateCustomerModal from '@/components/modals/QuickCreateCustomerMod
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
 import { useMasterData } from '@/context/MasterDataContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useProfileConfig } from '@/hooks/useProfileConfig';
+import { formatFullItemName } from '@/lib/item-display';
 import { useAuth } from '@/context/AuthContext';
 import BillSearchModal, { LoadedBillingInvoiceRecord } from '@/components/billing/BillSearchModal';
 import PinDeleteBillModal from '@/components/billing/PinDeleteBillModal';
+import MemoPinModal from '@/components/MemoPinModal';
+import { consumeInMemoryMemoModifyUnlock } from '@/lib/memo-pin';
 import CheckoutBillModal from '@/components/modals/CheckoutBillModal';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
 import KacchaReceiptModal from '@/components/modals/KacchaReceiptModal';
@@ -187,6 +193,7 @@ interface BillingLineRowProps {
   item: BilledLineItem;
   index: number;
   isTaxInvoice: boolean;
+  showExtendedDiscount?: boolean;
   onRemove: (index: number) => void;
   onUpdateRate?: (index: number, newRatePaise: number) => void;
   onUpdateQty?: (index: number, newQty: number) => void;
@@ -199,6 +206,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
   item,
   index,
   isTaxInvoice,
+  showExtendedDiscount = false,
   onRemove,
   onUpdateRate,
   onUpdateQty,
@@ -207,19 +215,30 @@ export const BillingLineRow = React.memo(function BillingLineRow({
   onFocusCell,
 }: BillingLineRowProps) {
   const itemTaxPaise = (item.cgstPaise || 0) + (item.sgstPaise || 0) + (item.igstPaise || 0);
-  const variantLabel = [item.variantType, item.variantSize || item.sizeName].filter(Boolean).join(' • ');
+  const isReturnRow = item.unitRatePaise < 0;
+  const fullItemName = formatFullItemName(
+    item.productName,
+    item.variantType,
+    item.variantSize || item.sizeName
+  );
 
   return (
-    <tr className="hover:bg-[#F1F5F9] min-h-[46px] h-[46px] border-b border-[#E2E8F0] text-[16px] transition-none">
+    <tr
+      className={`min-h-[46px] border-b border-[#E2E8F0] text-[16px] transition-none ${
+        isReturnRow ? 'bg-[#FEF2F2]/60 hover:bg-[#FEE2E2]/60' : 'hover:bg-[#F1F5F9]'
+      }`}
+    >
       <td className="py-1.5 px-2 text-center text-[#475569] font-mono tabular-nums text-[15px] font-bold border-r border-[#E2E8F0]">
         {index + 1}
       </td>
       <td className="py-1.5 px-3 font-semibold text-[#0F172A] text-left border-r border-[#E2E8F0]">
-        <div className="flex items-center flex-wrap gap-1.5 leading-snug">
-          <span className="font-bold text-[16.5px] text-[#0F172A]">{item.productName}</span>
-          {variantLabel && (
-            <span className="bg-[#EFF6FF] text-[#1D4ED8] border border-[#DBEAFE] text-xs font-bold px-2 py-0.5 rounded-full">
-              {variantLabel}
+        <div className="flex items-start flex-wrap gap-1.5 leading-snug">
+          <span className="font-bold text-[15.5px] text-[#0F172A] break-words leading-snug">
+            {fullItemName}
+          </span>
+          {isReturnRow && (
+            <span className="bg-[#FEF2F2] text-[#B91C1C] border border-red-200 text-[10px] font-extrabold px-1.5 py-0.5 rounded uppercase tracking-wider">
+              RETURN
             </span>
           )}
           {item.isRateManuallyEdited && (
@@ -296,32 +315,43 @@ export const BillingLineRow = React.memo(function BillingLineRow({
       </td>
       <td className="py-1 px-1.5 num-align font-mono text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
         {onUpdateDiscount ? (
-          <input
-            ref={(el) => registerCellRef?.(index, 'disc', el)}
-            type="number"
-            step="any"
-            min="0"
-            max={item.discountType === 'PERCENT' ? 100 : undefined}
-            value={item.discountValue}
-            onChange={(e) => onUpdateDiscount(index, parseFloat(e.target.value) || 0)}
-            onFocus={(e) => e.target.select()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.shiftKey) {
-                  onFocusCell?.(index, 'rate');
-                } else {
-                  onFocusCell?.(index + 1, 'qty');
+          <div className="flex flex-col items-end">
+            <input
+              ref={(el) => registerCellRef?.(index, 'disc', el)}
+              type="number"
+              step="any"
+              min="0"
+              max={item.discountType === 'PERCENT' ? 100 : undefined}
+              value={item.discountValue}
+              onChange={(e) => onUpdateDiscount(index, parseFloat(e.target.value) || 0)}
+              onFocus={(e) => e.target.select()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.shiftKey) {
+                    onFocusCell?.(index, 'rate');
+                  } else {
+                    onFocusCell?.(index + 1, 'qty');
+                  }
                 }
-              }
-            }}
-            aria-label={`Row ${index + 1} Discount`}
-            className="w-full max-w-[76px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#94A3B8] font-mono text-[16px] tabular-nums font-bold text-[#B45309] mas-focus-ring"
-          />
+              }}
+              aria-label={`Row ${index + 1} Discount`}
+              className="w-full max-w-[76px] h-9 text-right bg-transparent hover:bg-white focus:bg-white rounded-[6px] px-1.5 border border-transparent hover:border-[#94A3B8] font-mono text-[16px] tabular-nums font-bold text-[#B45309] mas-focus-ring"
+            />
+            {showExtendedDiscount && item.discountPaise > 0 && (
+              <span className="text-[10px] font-mono text-[#B45309] tabular-nums whitespace-nowrap">
+                {item.discountValue}% ({formatINR(item.discountPaise)})
+              </span>
+            )}
+          </div>
         ) : item.discountPaise > 0 ? (
           <span className="text-[#B45309] font-bold tabular-nums">
-            {item.discountType === 'FLAT' ? `₹${toRupees(item.discountPaise)}` : `${item.discountValue}%`}
+            {showExtendedDiscount
+              ? `${item.discountValue}% (${formatINR(item.discountPaise)})`
+              : item.discountType === 'FLAT'
+                ? `₹${toRupees(item.discountPaise)}`
+                : `${item.discountValue}%`}
           </span>
         ) : (
           <span className="text-[#94A3B8]">0%</span>
@@ -362,29 +392,47 @@ const MobileLineItemCard = React.memo(function MobileLineItemCard({
 }: BillingLineRowProps) {
   const [isEditing, setIsEditing] = useState(false);
   const itemTaxPaise = (item.cgstPaise || 0) + (item.sgstPaise || 0) + (item.igstPaise || 0);
-  const variantLabel = [item.variantType, item.variantSize || item.sizeName].filter(Boolean).join(' • ');
+  const fullItemName = formatFullItemName(
+    item.productName,
+    item.variantType,
+    item.variantSize || item.sizeName
+  );
+
+  const isReturn = Number(item.unitRatePaise || 0) < 0;
 
   return (
-    <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-3 space-y-2.5">
+    <div
+      className={`border rounded-[6px] p-3 space-y-2.5 ${
+        isReturn
+          ? 'bg-[#FEF2F2]/60 border-[#FECACA]'
+          : 'bg-white border-[#E2E8F0]'
+      }`}
+    >
       <div className="flex items-start justify-between gap-2.5">
         <div className="min-w-0 flex-1 text-left">
-          <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="flex items-start gap-1.5 flex-wrap">
             <span className="text-[11px] font-mono font-semibold text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] px-1.5 py-0.5 rounded-[4px]">
               #{index + 1}
             </span>
-            <span className="text-[15px] font-semibold text-[#0F172A] leading-snug">
-              {item.productName}
+            {isReturn && (
+              <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-[4px] bg-[#FEE2E2] text-[#B91C1C] border border-[#FCA5A5]">
+                RETURN
+              </span>
+            )}
+            <span className="text-[15px] font-semibold text-[#0F172A] leading-snug break-words">
+              {fullItemName}
             </span>
           </div>
-          {variantLabel && (
-            <div className="text-[12px] font-medium text-[#2563EB] mt-0.5">{variantLabel}</div>
-          )}
           {isTaxInvoice && item.hsnCode && (
             <div className="text-[11px] font-mono text-[#475569]">HSN: {item.hsnCode}</div>
           )}
         </div>
         <div className="text-right shrink-0">
-          <div className="text-[16px] font-bold font-mono tabular-nums text-[#0F172A]">
+          <div
+            className={`text-[16px] font-bold font-mono tabular-nums ${
+              isReturn ? 'text-[#B91C1C]' : 'text-[#0F172A]'
+            }`}
+          >
             {formatINR(item.totalPaise)}
           </div>
         </div>
@@ -514,7 +562,14 @@ export default function BillingScreen() {
   const canDispatchWhatsApp = hasFeature('whatsapp_dispatch');
   const [posMode, setPosMode] = useState<'RETAIL' | 'WHOLESALE'>('RETAIL');
   const [invoiceNumber, setInvoiceNumber] = useState<string>('');
-  const [invoiceDate, setInvoiceDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const getLocalTodayIso = useCallback(() => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }, []);
+  const [invoiceDate, setInvoiceDate] = useState<string>(() => getLocalTodayIso());
   const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER'>('CASH');
   const [selectedParty, setSelectedParty] = useState<CachedParty>(COUNTER_CASH_PARTY); // Default Cash party
 
@@ -567,6 +622,20 @@ export default function BillingScreen() {
   const [savedCycleTick, setSavedCycleTick] = useState<number>(0);
   const [showBillSearchModal, setShowBillSearchModal] = useState<boolean>(false);
   const [showPinDeleteModal, setShowPinDeleteModal] = useState<boolean>(false);
+  const [billSearchDeleteTarget, setBillSearchDeleteTarget] =
+    useState<LoadedBillingInvoiceRecord | null>(null);
+  const [modifyPinUnlock, setModifyPinUnlock] = useState<{
+    invoiceId: string;
+    rawPin: string;
+    pinHash: string;
+  } | null>(null);
+  const [pendingModifyPinOpen, setPendingModifyPinOpen] = useState<boolean>(false);
+  const [pendingUpdateAfterPin, setPendingUpdateAfterPin] = useState<{
+    mode: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER';
+    tenderedPaise: number;
+    target: PrintPaperFormat;
+    options?: { skipPrint?: boolean; openPreviewAfterSave?: boolean };
+  } | null>(null);
   const [navLoading, setNavLoading] = useState<boolean>(false);
   const justHydratedSavedRef = useRef<boolean>(false);
   const hydratedEditQueryRef = useRef<string | null>(null);
@@ -754,6 +823,18 @@ export default function BillingScreen() {
   const [dispatchMode, setDispatchMode] = useState<'ROAD' | 'COURIER' | 'TEMPO' | 'SELF_PICKUP'>('ROAD');
   const [packedBy, setPackedBy] = useState<string>('');
   const [billRemarks, setBillRemarks] = useState<string>('');
+  const profileConfig = useProfileConfig();
+  const [billToAddress, setBillToAddress] = useState<string>('');
+  const [shipToAddress, setShipToAddress] = useState<string>('');
+  const [shipSameAsBillTo, setShipSameAsBillTo] = useState<boolean>(true);
+  const [ewayBillNo, setEwayBillNo] = useState<string>('');
+  const [termsConditions, setTermsConditions] = useState<string>('');
+  const [showStampSignature, setShowStampSignature] = useState<boolean>(true);
+  const [customerPoNo, setCustomerPoNo] = useState<string>('');
+  const [customerPoDate, setCustomerPoDate] = useState<string>('');
+  const [sourceB2bDocumentId, setSourceB2bDocumentId] = useState<string | null>(null);
+  const [showBillToPopover, setShowBillToPopover] = useState<boolean>(false);
+  const hydratedB2bQueryRef = useRef<string | null>(null);
   const [showLoadOrderModal, setShowLoadOrderModal] = useState<boolean>(false);
   const [salesOrderId, setSalesOrderId] = useState<string | undefined>(undefined);
   const [salesOrderNumber, setSalesOrderNumber] = useState<string | undefined>(undefined);
@@ -1317,7 +1398,7 @@ export default function BillingScreen() {
   const generateNewInvoiceNumber = useCallback(
     async (type: 'KACCHA_ESTIMATE' | 'PAKKA_GST', targetDate?: string) => {
       const seq = ++invoicePreviewSeqRef.current;
-      const dateVal = (targetDate || invoiceDate || new Date().toISOString().split('T')[0]).trim();
+      const dateVal = (targetDate || invoiceDate || getLocalTodayIso()).trim();
       const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
 
       if (!isOnline || !isSupabaseConfigured() || !supabase || !isValidUUID(activeStoreId)) {
@@ -2351,7 +2432,7 @@ export default function BillingScreen() {
       return;
     }
     const ratePaise = entryRatePaise ?? 0;
-    if (isNaN(ratePaise) || ratePaise < 0) {
+    if (isNaN(ratePaise)) {
       refRate.current?.focus();
       refRate.current?.select();
       return;
@@ -2424,11 +2505,11 @@ export default function BillingScreen() {
           selectedVariant?.variant_code ||
           selectedVariant?.sku ||
           undefined,
-        productName: selectedSize
-          ? `${matchedProduct.name} — ${selectedSize.size}`
-          : selectedVariant
-          ? `${matchedProduct.name} — ${selectedVariant.variant_type} (${selectedVariant.size})`
-          : matchedProduct.name,
+        productName: formatFullItemName(
+          matchedProduct.name,
+          selectedVariant?.variant_type,
+          selectedSize?.size ?? selectedVariant?.size
+        ),
         sku:
           selectedSize?.variant_code ||
           selectedSize?.sku ||
@@ -2640,17 +2721,27 @@ export default function BillingScreen() {
 
       const repaired = repairCartLineItems(mappedItems, products, false);
 
+      const preUnlocked =
+        !isTax && !bill.is_converted ? consumeInMemoryMemoModifyUnlock(bill.id) : null;
+
       justHydratedSavedRef.current = true;
       setSavedCycleTick((t) => t + 1);
       setEditingInvoiceId(bill.id);
       setEditingInvoiceStatus(bill.status || 'ACTIVE');
       setEditingInvoiceIsConverted(Boolean(bill.is_converted));
-      setIsSavedOnScreen(true);
+      setModifyPinUnlock(
+        preUnlocked
+          ? { invoiceId: bill.id, rawPin: preUnlocked.rawPin, pinHash: preUnlocked.pinHash }
+          : null
+      );
+      setPendingModifyPinOpen(false);
+      setPendingUpdateAfterPin(null);
+      setIsSavedOnScreen(!preUnlocked);
       setLastSavedBillData(null);
 
       setInvoiceType(isTax ? 'PAKKA_GST' : 'KACCHA_ESTIMATE');
       setInvoiceNumber(bill.invoice_number);
-      setInvoiceDate(String(bill.invoice_date || '').slice(0, 10) || new Date().toISOString().split('T')[0]);
+      setInvoiceDate(String(bill.invoice_date || '').slice(0, 10) || getLocalTodayIso());
       setPaymentMode((bill.payment_mode as any) || (isWalkInParty(targetParty) ? 'CASH' : 'CREDIT'));
       setPosMode((bill.billing_mode as any) || 'RETAIL');
       setSelectedParty(targetParty);
@@ -2713,6 +2804,9 @@ export default function BillingScreen() {
       const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
       let targetBill: LoadedBillingInvoiceRecord | null = null;
 
+      // Merge online Supabase rows + local IndexedDB/pending offline bills, deduplicated by id
+      const mergedMap = new Map<string, { id: string; invoice_date: string; created_at: string; isLocalOnly?: boolean; localRecord?: any }>();
+
       if (isOnline && supabase) {
         const { data: listRows, error } = await supabase
           .from('invoices')
@@ -2723,80 +2817,108 @@ export default function BillingScreen() {
           .order('invoice_date', { ascending: true })
           .order('created_at', { ascending: true })
           .order('id', { ascending: true })
-          .limit(500);
+          .limit(2000);
 
-        if (!error && Array.isArray(listRows) && listRows.length > 0) {
-          let targetIdx = -1;
-          if (!editingInvoiceId) {
-            targetIdx = direction === 'PREV' ? listRows.length - 1 : -1;
-          } else {
-            const curIdx = listRows.findIndex((r: any) => r.id === editingInvoiceId);
-            if (curIdx === -1) {
-              targetIdx = direction === 'PREV' ? listRows.length - 1 : -1;
-            } else {
-              targetIdx = direction === 'PREV' ? curIdx - 1 : curIdx + 1;
+        if (!error && Array.isArray(listRows)) {
+          for (const row of listRows as any[]) {
+            if (row?.id) {
+              mergedMap.set(row.id, {
+                id: row.id,
+                invoice_date: String(row.invoice_date || ''),
+                created_at: String(row.created_at || ''),
+              });
             }
           }
-
-          if (targetIdx < 0 || targetIdx >= listRows.length) {
-            setAlertMessage(
-              direction === 'PREV' ? 'Reached the oldest saved bill.' : 'Already on the newest saved bill.'
-            );
-            setTimeout(() => setAlertMessage(null), 2500);
-            return;
-          }
-
-          const targetId = (listRows[targetIdx] as any).id;
-          const { data: fullBill, error: detailErr } = await supabase
-            .from('invoices')
-            .select(
-              '*, party:parties(id, name, area, district, phone, gstin), invoice_items(*)'
-            )
-            .eq('store_id', activeStoreId)
-            .eq('id', targetId)
-            .maybeSingle();
-
-          if (detailErr || !fullBill) {
-            setAlertMessage(detailErr ? formatUserError(detailErr).message : 'Could not load saved bill.');
-            setTimeout(() => setAlertMessage(null), 3500);
-            return;
-          }
-          targetBill = fullBill as unknown as LoadedBillingInvoiceRecord;
         }
       }
 
-      if (!targetBill) {
-        const cached = await getCachedServerInvoicesForOffline(activeStoreId);
-        const sorted = (cached || [])
-          .filter((inv: any) => inv?.status !== 'CANCELLED' && inv?.status !== 'VOIDED')
-          .sort((a: any, b: any) => {
-            const dCmp = String(a.invoice_date || '').localeCompare(String(b.invoice_date || ''));
-            if (dCmp !== 0) return dCmp;
-            return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      const [cachedServer, offlineList] = await Promise.all([
+        getCachedServerInvoicesForOffline(activeStoreId).catch(() => []),
+        getAllOfflineInvoices(activeStoreId).catch(() => []),
+      ]);
+      for (const inv of cachedServer || []) {
+        if (inv?.id && inv?.status !== 'CANCELLED' && inv?.status !== 'VOIDED' && !mergedMap.has(inv.id)) {
+          mergedMap.set(inv.id, {
+            id: inv.id,
+            invoice_date: String(inv.invoice_date || ''),
+            created_at: String(inv.created_at || ''),
+            isLocalOnly: true,
+            localRecord: inv,
           });
+        }
+      }
+      for (const off of offlineList || []) {
+        const offId = off?.server_response?.invoice_id || off?.local_id;
+        if (offId && !mergedMap.has(offId)) {
+          mergedMap.set(offId, {
+            id: offId,
+            invoice_date: String(off?.payload?.invoice_date || ''),
+            created_at: String(off?.created_at || ''),
+            isLocalOnly: true,
+            localRecord: {
+              ...(off?.payload || {}),
+              id: offId,
+              invoice_items: off?.payload?.items || [],
+              status: 'ACTIVE',
+            },
+          });
+        }
+      }
 
-        if (sorted.length === 0) {
-          setAlertMessage('No saved bills available yet.');
-          setTimeout(() => setAlertMessage(null), 2500);
+      const sortedList = Array.from(mergedMap.values()).sort((a, b) => {
+        const dCmp = a.invoice_date.localeCompare(b.invoice_date);
+        if (dCmp !== 0) return dCmp;
+        const cCmp = a.created_at.localeCompare(b.created_at);
+        if (cCmp !== 0) return cCmp;
+        return a.id.localeCompare(b.id);
+      });
+
+      if (sortedList.length === 0) {
+        setAlertMessage('No saved bills available yet.');
+        setTimeout(() => setAlertMessage(null), 2500);
+        return;
+      }
+
+      let targetIdx = -1;
+      if (!editingInvoiceId) {
+        targetIdx = direction === 'PREV' ? sortedList.length - 1 : -1;
+      } else {
+        const curIdx = sortedList.findIndex((r) => r.id === editingInvoiceId);
+        targetIdx =
+          curIdx === -1
+            ? direction === 'PREV'
+              ? sortedList.length - 1
+              : -1
+            : direction === 'PREV'
+              ? curIdx - 1
+              : curIdx + 1;
+      }
+
+      if (targetIdx < 0 || targetIdx >= sortedList.length) {
+        setAlertMessage(
+          direction === 'PREV' ? 'Reached the oldest saved bill.' : 'Already on the newest saved bill.'
+        );
+        setTimeout(() => setAlertMessage(null), 2500);
+        return;
+      }
+
+      const picked = sortedList[targetIdx];
+      if (!picked.isLocalOnly && isOnline && supabase) {
+        const { data: fullBill, error: detailErr } = await supabase
+          .from('invoices')
+          .select('*, party:parties(id, name, area_name, district_name, phone, gstin), invoice_items(*)')
+          .eq('store_id', activeStoreId)
+          .eq('id', picked.id)
+          .maybeSingle();
+
+        if (detailErr || !fullBill) {
+          setAlertMessage(detailErr ? formatUserError(detailErr).message : 'Could not load saved bill.');
+          setTimeout(() => setAlertMessage(null), 3500);
           return;
         }
-
-        let targetIdx = -1;
-        if (!editingInvoiceId) {
-          targetIdx = direction === 'PREV' ? sorted.length - 1 : -1;
-        } else {
-          const curIdx = sorted.findIndex((r: any) => r.id === editingInvoiceId);
-          targetIdx = curIdx === -1 ? (direction === 'PREV' ? sorted.length - 1 : -1) : direction === 'PREV' ? curIdx - 1 : curIdx + 1;
-        }
-
-        if (targetIdx < 0 || targetIdx >= sorted.length) {
-          setAlertMessage(
-            direction === 'PREV' ? 'Reached the oldest cached bill.' : 'Already on the newest bill.'
-          );
-          setTimeout(() => setAlertMessage(null), 2500);
-          return;
-        }
-        targetBill = sorted[targetIdx] as LoadedBillingInvoiceRecord;
+        targetBill = fullBill as unknown as LoadedBillingInvoiceRecord;
+      } else {
+        targetBill = picked.localRecord as LoadedBillingInvoiceRecord;
       }
 
       if (targetBill) {
@@ -2830,7 +2952,7 @@ export default function BillingScreen() {
           const { data: fullBill, error } = await supabase
             .from('invoices')
             .select(
-              '*, party:parties(id, name, area, district, phone, gstin), invoice_items(*)'
+              '*, party:parties(id, name, area_name, district_name, phone, gstin), invoice_items(*)'
             )
             .eq('store_id', activeStoreId)
             .eq('id', editId)
@@ -2863,10 +2985,139 @@ export default function BillingScreen() {
     };
   }, [searchParams, activeStoreId, loadSavedInvoiceIntoBilling]);
 
+  useEffect(() => {
+    return () => {
+      setModifyPinUnlock(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeStore?.default_terms_conditions && !termsConditions && !editingInvoiceId) {
+      setTermsConditions(activeStore.default_terms_conditions);
+    }
+  }, [activeStore?.default_terms_conditions, editingInvoiceId, termsConditions]);
+
+  useEffect(() => {
+    if (!selectedParty || editingInvoiceId || sourceB2bDocumentId) return;
+    const partyAddr =
+      selectedParty.office_address ||
+      selectedParty.billing_address ||
+      [selectedParty.address_line1, selectedParty.address_line2, selectedParty.city, selectedParty.state]
+        .filter(Boolean)
+        .join(', ');
+    if (partyAddr) {
+      setBillToAddress(partyAddr);
+      if (shipSameAsBillTo) {
+        setShipToAddress(selectedParty.shipping_address || partyAddr);
+      }
+    }
+  }, [selectedParty, editingInvoiceId, sourceB2bDocumentId, shipSameAsBillTo]);
+
+  useEffect(() => {
+    const b2bId =
+      searchParams?.get('convertB2b') ||
+      (typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('convertB2b') : null);
+    if (!b2bId || !activeStoreId || hydratedB2bQueryRef.current === b2bId) return;
+    hydratedB2bQueryRef.current = b2bId;
+
+    let cancelled = false;
+    const loadB2bForConversion = async () => {
+      try {
+        let doc: any = null;
+        if (typeof navigator !== 'undefined' && navigator.onLine && isSupabaseConfigured() && supabase) {
+          const { data } = await supabase
+            .from('b2b_documents')
+            .select('*, b2b_document_items(*)')
+            .eq('store_id', activeStoreId)
+            .eq('id', b2bId)
+            .maybeSingle();
+          if (data) doc = data;
+        }
+        if (!doc && !cancelled) return;
+        if (doc.is_converted) {
+          setAlertMessage('This B2B document has already been converted to a Tax Invoice.');
+          setTimeout(() => setAlertMessage(null), 4000);
+          return;
+        }
+
+        const targetParty =
+          parties.find((p) => p.id === doc.party_id) ||
+          ({
+            id: doc.party_id || generateUUID(),
+            name: doc.party_name || 'Customer',
+            gstin: doc.party_gstin || '',
+            state_code: doc.party_state_code || '27',
+          } as CachedParty);
+
+        const rawItems = Array.isArray(doc.b2b_document_items) ? doc.b2b_document_items : [];
+        const mapped: BilledLineItem[] = rawItems.map((it: any) => ({
+          productId: it.product_id || generateUUID(),
+          variantId: it.variant_id || null,
+          sizeId: it.variant_id || null,
+          productName: it.product_name || 'Item',
+          sku: it.sku || undefined,
+          hsnCode: it.hsn_code || '8536',
+          uomId: getUomIdByCode(it.uom_code || 'PCS'),
+          uomCode: it.uom_code || 'PCS',
+          tierLevel: 1,
+          conversionMultiplier: 1,
+          quantity: Number(it.quantity || 1),
+          unitRatePaise: Number(it.unit_rate_paise || 0),
+          discountType: 'PERCENT',
+          discountValue: Number(it.discount_percent || 0),
+          discountPercent: Number(it.discount_percent || 0),
+          discountPaise: Number(it.discount_paise || 0),
+          taxablePaise: Number(it.taxable_amount_paise || 0),
+          gstRate: Number(it.gst_rate ?? 18),
+          cgstPaise: Number(it.cgst_paise || 0),
+          sgstPaise: Number(it.sgst_paise || 0),
+          igstPaise: Number(it.igst_paise || 0),
+          totalPaise: Number(it.total_paise || 0),
+        }));
+
+        setInvoiceType('PAKKA_GST');
+        setSelectedParty(targetParty);
+        setCustomerSearchQuery(targetParty.name);
+        setItems(repairCartLineItems(mapped, products, false));
+        setBillToAddress(doc.bill_to_address || '');
+        setShipToAddress(doc.ship_to_address || '');
+        setShipSameAsBillTo(!doc.ship_to_address || doc.ship_to_address === doc.bill_to_address);
+        setCustomerPoNo(doc.customer_po_no || '');
+        setCustomerPoDate(doc.customer_po_date || '');
+        setEwayBillNo(doc.eway_bill_no || '');
+        setTermsConditions(doc.terms_conditions || activeStore?.default_terms_conditions || '');
+        setShowStampSignature(doc.show_stamp_signature !== false);
+        setTransporterName(doc.transport_name || '');
+        if (Number(doc.freight_paise || 0) > 0) {
+          setFreightChargesRupees(toRupees(Number(doc.freight_paise)));
+        }
+        const fGst = Number(doc.freight_gst_percent || 0);
+        setFreightGstRate(fGst);
+        setApplyFreightTransportGst(fGst > 0);
+        setSourceB2bDocumentId(doc.id);
+        void generateNewInvoiceNumber('PAKKA_GST');
+        setAlertMessage(`Loaded ${doc.doc_number} into Tax Invoice for 1-click conversion.`);
+        setTimeout(() => setAlertMessage(null), 5000);
+      } catch (err) {
+        if (!cancelled) {
+          setAlertMessage(formatUserError(err).message);
+          setTimeout(() => setAlertMessage(null), 4000);
+        }
+      }
+    };
+    void loadB2bForConversion();
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams, activeStoreId, parties, products, activeStore?.default_terms_conditions, generateNewInvoiceNumber]);
+
   const handleResetBill = async () => {
     setEditingInvoiceId(null);
     setEditingInvoiceStatus('ACTIVE');
     setEditingInvoiceIsConverted(false);
+    setModifyPinUnlock(null);
+    setPendingModifyPinOpen(false);
+    setPendingUpdateAfterPin(null);
     setIsSavedOnScreen(false);
     setSavedCycleTick(0);
     justHydratedSavedRef.current = false;
@@ -2920,6 +3171,16 @@ export default function BillingScreen() {
     setDispatchMode('ROAD');
     setPackedBy('');
     setBillRemarks('');
+    setBillToAddress('');
+    setShipToAddress('');
+    setShipSameAsBillTo(true);
+    setEwayBillNo('');
+    setTermsConditions(activeStore?.default_terms_conditions || '');
+    setShowStampSignature(true);
+    setCustomerPoNo('');
+    setCustomerPoDate('');
+    setSourceB2bDocumentId(null);
+    setShowBillToPopover(false);
     setSalesOrderId(undefined);
     setSalesOrderNumber(undefined);
     setLastSoldInfo(null);
@@ -3156,6 +3417,16 @@ export default function BillingScreen() {
       vehicleNumber: vehicleNumber || undefined,
       dispatchMode: dispatchMode || undefined,
       packedBy: packedBy || operatorDisplayName || undefined,
+      billToAddress: billToAddress.trim() || undefined,
+      shipToAddress: shipToAddress.trim() || undefined,
+      ewayBillNo: isTax ? ewayBillNo.trim() || undefined : undefined,
+      freightGstPercent: isTax && applyFreightTransportGst ? Number(freightGstRate || 0) : 0,
+      freightGstPaise: isTax ? billFinancials.freightGstPaise : 0,
+      termsConditions: isTax ? termsConditions.trim() || undefined : undefined,
+      showStampSignature: isTax ? showStampSignature : true,
+      customerPoNo: isTax ? customerPoNo.trim() || undefined : undefined,
+      customerPoDate: isTax ? customerPoDate.trim() || undefined : undefined,
+      profileConfig,
     };
   };
 
@@ -3435,7 +3706,20 @@ export default function BillingScreen() {
   };
 
   const handleModifyAction = () => {
-    if (editingInvoiceId && !editingInvoiceIsConverted) {
+    if (editingInvoiceId) {
+      if (editingInvoiceIsConverted) {
+        setAlertMessage('Converted Estimate Memos are read-only.');
+        setTimeout(() => setAlertMessage(null), 4000);
+        return;
+      }
+      if (
+        invoiceType === 'KACCHA_ESTIMATE' &&
+        (!modifyPinUnlock || modifyPinUnlock.invoiceId !== editingInvoiceId)
+      ) {
+        setPendingUpdateAfterPin(null);
+        setPendingModifyPinOpen(true);
+        return;
+      }
       setIsSavedOnScreen(false);
       if (items.length > 0) {
         focusGridCell(0, 'qty');
@@ -3480,7 +3764,11 @@ export default function BillingScreen() {
     mode: 'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER',
     tenderedPaise: number,
     target: PrintPaperFormat,
-    options?: { skipPrint?: boolean; openPreviewAfterSave?: boolean }
+    options?: {
+      skipPrint?: boolean;
+      openPreviewAfterSave?: boolean;
+      modifyUnlockOverride?: { invoiceId: string; rawPin: string; pinHash: string };
+    }
   ) => {
     if (isSubmittingCheckoutRef.current) return;
     isSubmittingCheckoutRef.current = true;
@@ -3630,6 +3918,15 @@ export default function BillingScreen() {
       additional_discount_paise: canonicalCommitted.overallDiscountPaise,
       invoice_discount_type: invoiceDiscountType,
       invoice_discount_value: Number(invoiceDiscountValue) || 0,
+      bill_to_address: isTax ? billToAddress.trim() || null : null,
+      ship_to_address: isTax ? shipToAddress.trim() || null : null,
+      eway_bill_no: isTax ? ewayBillNo.trim() || null : null,
+      freight_gst_percent: isTax && applyFreightTransportGst ? Number(freightGstRate || 0) : 0,
+      terms_conditions: isTax ? termsConditions.trim() || null : null,
+      show_stamp_signature: isTax ? showStampSignature : true,
+      customer_po_no: isTax ? customerPoNo.trim() || null : null,
+      customer_po_date: isTax ? customerPoDate.trim() || null : null,
+      source_b2b_document_id: isTax ? sourceB2bDocumentId : null,
       invoice_discount_paise: canonicalCommitted.overallDiscountPaise,
       packing_charges_paise: canonicalCommitted.packingChargesPaise,
       packing_gst_rate: 0,
@@ -3774,14 +4071,88 @@ export default function BillingScreen() {
         setTimeout(() => setAlertMessage(null), 5000);
         return;
       }
-      if (!isOnline || !supabase) {
+
+      const activeUnlock =
+        options?.modifyUnlockOverride && options.modifyUnlockOverride.invoiceId === editingInvoiceId
+          ? options.modifyUnlockOverride
+          : modifyPinUnlock && modifyPinUnlock.invoiceId === editingInvoiceId
+            ? modifyPinUnlock
+            : null;
+
+      if (!isTax && !activeUnlock) {
         setShowCheckoutModal(false);
-        setAlertMessage('Internet connection required to update an already-saved bill.');
-        setTimeout(() => setAlertMessage(null), 5000);
+        setPendingUpdateAfterPin({ mode, tenderedPaise, target, options });
+        setPendingModifyPinOpen(true);
         return;
       }
 
-      const updatePayload = sanitizeInvoiceSyncPayload(
+      if (!isOnline || !supabase) {
+        if (isTax) {
+          setShowCheckoutModal(false);
+          setAlertMessage('Internet connection required to update an already-saved Tax Invoice.');
+          setTimeout(() => setAlertMessage(null), 5000);
+          return;
+        }
+
+        const offlineUpdatePayload = sanitizeInvoiceSyncPayload(
+          {
+            ...payload,
+            invoice_id: editingInvoiceId,
+            id: editingInvoiceId,
+          },
+          payload.store_id
+        );
+        await applyOfflineMemoUpdate({
+          storeId: payload.store_id,
+          invoiceId: editingInvoiceId,
+          payload: offlineUpdatePayload,
+          modifyPinHash: activeUnlock!.pinHash,
+        });
+
+        await syncAccountingState(queryClient, payload.store_id, {
+          partyId: payload.party_id,
+          scope: 'INVOICE_SAVED',
+        });
+
+        const printData: BillPrintData = {
+          ...buildPrintData(),
+          invoiceNumber,
+          totalPaise: commitTotalPaise,
+          paidPaise: actualPaidPaise,
+          balanceDuePaise: Math.max(0, commitTotalPaise - actualPaidPaise),
+        };
+        await clearActiveBillingDraft();
+
+        justHydratedSavedRef.current = true;
+        setSavedCycleTick((t) => t + 1);
+        setModifyPinUnlock(null);
+        setPendingUpdateAfterPin(null);
+        setIsSavedOnScreen(true);
+        setActivePrintData(printData);
+        setLastSavedBillData(printData);
+        setLastSavedBillMeta({
+          partyId: effectiveParty.id,
+          invoiceId: editingInvoiceId,
+        });
+        setShowCheckoutModal(false);
+        setShowRestoredDraftBanner(false);
+        setAlertMessage(`✓ Updated Estimate Memo #${invoiceNumber} (queued for sync)`);
+        setTimeout(() => setAlertMessage(null), 4000);
+
+        if (options?.openPreviewAfterSave) {
+          setShowPakkaModal(true);
+        }
+
+        if (!options?.skipPrint) {
+          const printed = await dispatchBillPrint(printData, target);
+          if (!printed && (target === 'THERMAL_80MM' || target === 'THERMAL_58MM')) {
+            setShowKacchaModal(true);
+          }
+        }
+        return;
+      }
+
+      const updatePayload: Record<string, any> = sanitizeInvoiceSyncPayload(
         {
           ...payload,
           invoice_id: editingInvoiceId,
@@ -3789,6 +4160,10 @@ export default function BillingScreen() {
         },
         payload.store_id
       );
+      if (!isTax && activeUnlock) {
+        updatePayload.modify_pin = activeUnlock.rawPin;
+        updatePayload.modify_pin_hash = activeUnlock.pinHash;
+      }
       const { data: updData, error: updErr } = await supabase.rpc('update_invoice_atomic', {
         p_payload: updatePayload,
       });
@@ -3827,6 +4202,8 @@ export default function BillingScreen() {
 
       justHydratedSavedRef.current = true;
       setSavedCycleTick((t) => t + 1);
+      setModifyPinUnlock(null);
+      setPendingUpdateAfterPin(null);
       setInvoiceNumber(updNumber);
       setIsSavedOnScreen(true);
       setActivePrintData(printData);
@@ -3960,15 +4337,19 @@ export default function BillingScreen() {
       const updatedProds = products.map((prod) => {
         const billedItems = items.filter((it) => it.productId === prod.id);
         if (billedItems.length > 0) {
-          const totalDeducted = billedItems.reduce((acc, it) => acc + it.baseQuantityDeducted, 0);
+          const totalSignedDelta = billedItems.reduce(
+            (acc, it) => acc + (it.unitRatePaise < 0 ? it.baseQuantityDeducted : -it.baseQuantityDeducted),
+            0
+          );
           let updatedVariants = prod.variants;
           if (prod.variants && prod.variants.length > 0) {
             updatedVariants = prod.variants.map((v) => {
               const bVar = billedItems.find((it) => (it.variantId || it.sizeId) === v.id);
               if (bVar) {
+                const delta = bVar.unitRatePaise < 0 ? bVar.baseQuantityDeducted : -bVar.baseQuantityDeducted;
                 return {
                   ...v,
-                  current_stock_base_qty: Math.max(0, v.current_stock_base_qty - bVar.baseQuantityDeducted),
+                  current_stock_base_qty: Math.max(0, v.current_stock_base_qty + delta),
                 };
               }
               return v;
@@ -3976,7 +4357,7 @@ export default function BillingScreen() {
           }
           return {
             ...prod,
-            current_stock_base_qty: Math.max(0, prod.current_stock_base_qty - totalDeducted),
+            current_stock_base_qty: Math.max(0, prod.current_stock_base_qty + totalSignedDelta),
             sizes: [],
             variants: updatedVariants,
           };
@@ -4017,11 +4398,9 @@ export default function BillingScreen() {
     });
     setShowCheckoutModal(false);
     setInvoiceNumber(finalSyncedNumber);
-    if (finalSyncedInvoiceId) {
-      setEditingInvoiceId(finalSyncedInvoiceId);
-      setEditingInvoiceStatus('ACTIVE');
-      setEditingInvoiceIsConverted(false);
-    }
+    setEditingInvoiceId(finalSyncedInvoiceId || queuedLocalId);
+    setEditingInvoiceStatus('ACTIVE');
+    setEditingInvoiceIsConverted(false);
     setIsSavedOnScreen(true);
     setShowRestoredDraftBanner(false);
 
@@ -4374,7 +4753,6 @@ export default function BillingScreen() {
     matchedProduct &&
     parseFloat(entryQty) > 0 &&
     !isNaN(parseFloat(entryQty)) &&
-    entryRatePaise >= 0 &&
     !isNaN(entryRatePaise)
   );
 
@@ -4634,6 +5012,106 @@ export default function BillingScreen() {
                   List
                 </button>
               </div>
+              {profileConfig.enable_advanced_tax_invoice && invoiceType === 'PAKKA_GST' && (
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-enter-skip="true"
+                    onClick={() => setShowBillToPopover((v) => !v)}
+                    className="h-[44px] px-2.5 rounded-[6px] border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <span>Bill To / Ship To / T&amp;C</span>
+                    {(customerPoNo || (shipToAddress && shipToAddress !== billToAddress)) && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] text-[10px] font-bold">
+                        {customerPoNo ? `PO #${customerPoNo}` : 'Ship To'}
+                      </span>
+                    )}
+                  </button>
+                  {showBillToPopover && (
+                    <div className="absolute left-0 top-12 z-40 w-[340px] sm:w-[400px] bg-white border border-[#CBD5E1] rounded-[8px] shadow-xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-2">
+                        <span className="text-xs font-bold text-[#0F172A]">Bill To, Ship To &amp; Customer PO</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowBillToPopover(false)}
+                          className="text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-[#334155] mb-1">Bill To Address</label>
+                        <textarea
+                          rows={2}
+                          value={billToAddress}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBillToAddress(val);
+                            if (shipSameAsBillTo) setShipToAddress(val);
+                          }}
+                          className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-semibold text-[#334155]">Ship To Address</label>
+                          <label className="inline-flex items-center gap-1 text-[11px] text-[#475569] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={shipSameAsBillTo}
+                              onChange={(e) => {
+                                setShipSameAsBillTo(e.target.checked);
+                                if (e.target.checked) setShipToAddress(billToAddress);
+                              }}
+                              className="accent-[#2563EB]"
+                            />
+                            <span>Same as Bill To</span>
+                          </label>
+                        </div>
+                        <textarea
+                          rows={2}
+                          disabled={shipSameAsBillTo}
+                          value={shipToAddress}
+                          onChange={(e) => setShipToAddress(e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A] disabled:bg-[#F8FAFC]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#334155] mb-1">Customer PO No.</label>
+                          <input
+                            type="text"
+                            value={customerPoNo}
+                            onChange={(e) => setCustomerPoNo(e.target.value)}
+                            placeholder="Optional"
+                            className="w-full h-8 px-2 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-[#334155] mb-1">Customer PO Date</label>
+                          <input
+                            type="date"
+                            value={customerPoDate}
+                            onChange={(e) => setCustomerPoDate(e.target.value)}
+                            className="w-full h-8 px-2 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-[#334155] mb-1">Terms &amp; Conditions</label>
+                        <textarea
+                          rows={2}
+                          value={termsConditions}
+                          onChange={(e) => setTermsConditions(e.target.value)}
+                          placeholder="Default store terms..."
+                          className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Voucher Mode Segmented Toggle + Doc # + Date + Price Tier + Order */}
@@ -4852,6 +5330,7 @@ export default function BillingScreen() {
                     item={item}
                     index={idx}
                     isTaxInvoice={invoiceType === 'PAKKA_GST'}
+                    showExtendedDiscount={profileConfig.enable_extended_pricing}
                     onRemove={handleRemoveItem}
                     onUpdateRate={handleUpdateItemRate}
                     onUpdateQty={handleUpdateItemQty}
@@ -5803,6 +6282,62 @@ export default function BillingScreen() {
                 />
               </div>
 
+              {profileConfig.enable_advanced_tax_invoice && invoiceType === 'PAKKA_GST' && (
+                <>
+                  <div className="shrink-0">
+                    <label className="block mb-0.5 text-[11px] font-bold uppercase tracking-wide text-[#475569] whitespace-nowrap">
+                      Freight GST %
+                    </label>
+                    <div className="inline-flex h-9 rounded-[6px] border border-[#CBD5E1] bg-white overflow-hidden">
+                      {[0, 5, 12, 18, 28].map((slab) => {
+                        const active = (applyFreightTransportGst ? Number(freightGstRate) : 0) === slab;
+                        return (
+                          <button
+                            key={slab}
+                            type="button"
+                            data-enter-ignore="true"
+                            onClick={() => {
+                              setFreightGstRate(slab);
+                              savedTaxFreightGstRateRef.current = slab;
+                              setApplyFreightTransportGst(slab > 0);
+                            }}
+                            className={`px-2 font-mono text-xs font-bold cursor-pointer transition-colors ${
+                              active
+                                ? 'bg-[#2563EB] text-white'
+                                : 'bg-white text-[#0F172A] hover:bg-[#F8FAFC]'
+                            }`}
+                          >
+                            {slab}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="shrink-0">
+                    <label className="block mb-0.5 text-[11px] font-bold uppercase tracking-wide text-[#475569] whitespace-nowrap">
+                      E-Way Bill No.
+                    </label>
+                    <input
+                      data-enter-ignore="true"
+                      type="text"
+                      value={ewayBillNo}
+                      onChange={(e) => setEwayBillNo(e.target.value)}
+                      placeholder="12-digit EWB"
+                      className="w-28 h-9 bg-white border border-[#CBD5E1] rounded-[6px] px-2 font-mono text-xs font-semibold text-[#0F172A]"
+                    />
+                  </div>
+                  <label className="shrink-0 inline-flex items-center gap-1.5 h-9 px-2.5 mt-4 rounded-[6px] border border-[#CBD5E1] bg-white text-xs font-semibold text-[#0F172A] cursor-pointer whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={showStampSignature}
+                      onChange={(e) => setShowStampSignature(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>Stamp &amp; Sign</span>
+                  </label>
+                </>
+              )}
+
               {/* Highlighted Net Total Box */}
               <div className="shrink-0 text-right px-3.5 py-1.5 rounded-[6px] bg-[#EFF6FF] border-2 border-[#0F172A] min-w-[165px]">
                 <div className="flex items-center justify-end gap-1.5">
@@ -6615,28 +7150,104 @@ export default function BillingScreen() {
             `Loaded ${bill.invoice_type === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${bill.invoice_number}`
           );
         }}
+        onDeleteBill={(bill) => {
+          setShowBillSearchModal(false);
+          if (bill.is_converted) {
+            setAlertMessage('Converted Estimate Memos cannot be deleted.');
+            setTimeout(() => setAlertMessage(null), 4500);
+            return;
+          }
+          setBillSearchDeleteTarget(bill);
+          setShowPinDeleteModal(true);
+        }}
         onClose={() => setShowBillSearchModal(false)}
       />
 
-      {editingInvoiceId && (
+      {(billSearchDeleteTarget || editingInvoiceId) && (
         <PinDeleteBillModal
           isOpen={showPinDeleteModal}
           storeId={activeStoreId}
-          invoiceId={editingInvoiceId}
-          invoiceNumber={invoiceNumber}
-          invoiceType={invoiceType}
-          customerName={selectedParty?.name || 'Counter Cash Customer'}
+          invoiceId={billSearchDeleteTarget ? billSearchDeleteTarget.id : editingInvoiceId!}
+          invoiceNumber={
+            billSearchDeleteTarget ? billSearchDeleteTarget.invoice_number : invoiceNumber
+          }
+          invoiceType={
+            billSearchDeleteTarget ? billSearchDeleteTarget.invoice_type : invoiceType
+          }
+          customerName={
+            billSearchDeleteTarget
+              ? billSearchDeleteTarget.party?.name ||
+                billSearchDeleteTarget.party_name ||
+                'Counter Cash Customer'
+              : selectedParty?.name || 'Counter Cash Customer'
+          }
           onDeleted={(deletedNo) => {
+            const deletedType = billSearchDeleteTarget
+              ? billSearchDeleteTarget.invoice_type
+              : invoiceType;
+            const deletedPartyId = billSearchDeleteTarget
+              ? billSearchDeleteTarget.party_id || undefined
+              : selectedParty?.id;
+            const wasLoadedOnScreen = Boolean(
+              editingInvoiceId &&
+                (!billSearchDeleteTarget || billSearchDeleteTarget.id === editingInvoiceId)
+            );
             setShowPinDeleteModal(false);
+            setBillSearchDeleteTarget(null);
             void syncAccountingState(queryClient, activeStoreId, {
-              partyId: selectedParty?.id,
+              partyId: deletedPartyId,
               scope: 'INVOICE_SAVED',
             });
-            void handleResetBill();
-            setAlertMessage(`✓ Deleted ${invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${deletedNo}`);
+            if (wasLoadedOnScreen) {
+              void handleResetBill();
+            }
+            setAlertMessage(
+              `✓ Deleted ${deletedType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'} #${deletedNo}`
+            );
             setTimeout(() => setAlertMessage(null), 4500);
           }}
-          onClose={() => setShowPinDeleteModal(false)}
+          onClose={() => {
+            setShowPinDeleteModal(false);
+            setBillSearchDeleteTarget(null);
+          }}
+        />
+      )}
+
+      {editingInvoiceId && (
+        <MemoPinModal
+          open={pendingModifyPinOpen}
+          action="modify"
+          memoLabel={`Estimate Memo #${invoiceNumber}`}
+          storeId={activeStoreId}
+          storedHash={
+            activeStore?.id === activeStoreId ? activeStore.memo_modify_pin_hash ?? null : null
+          }
+          onVerified={({ rawPin, pinHash }) => {
+            const unlocked = { invoiceId: editingInvoiceId, rawPin, pinHash };
+            setModifyPinUnlock(unlocked);
+            setPendingModifyPinOpen(false);
+            setIsSavedOnScreen(false);
+            if (pendingUpdateAfterPin) {
+              const queued = pendingUpdateAfterPin;
+              setPendingUpdateAfterPin(null);
+              void handleConfirmAndPrint(queued.mode, queued.tenderedPaise, queued.target, {
+                ...queued.options,
+                modifyUnlockOverride: unlocked,
+              });
+              return;
+            }
+            if (items.length > 0) {
+              focusGridCell(0, 'qty');
+            } else {
+              refSearch.current?.focus();
+            }
+            setAlertMessage(`Editing Estimate Memo #${invoiceNumber}`);
+            setTimeout(() => setAlertMessage(null), 3000);
+          }}
+          onClose={() => {
+            setPendingModifyPinOpen(false);
+            setPendingUpdateAfterPin(null);
+          }}
         />
       )}
 

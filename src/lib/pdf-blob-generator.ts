@@ -32,6 +32,17 @@ export interface StorePdfProfile {
   pincode?: string | null;
   phone?: string | null;
   gstin?: string | null;
+  bank_name?: string | null;
+  bank_account_no?: string | null;
+  bank_ifsc?: string | null;
+  bank_branch?: string | null;
+  upi_id?: string | null;
+  default_terms_conditions?: string | null;
+  profile_config?: {
+    enable_b2b_documents?: boolean;
+    enable_advanced_tax_invoice?: boolean;
+    enable_extended_pricing?: boolean;
+  } | null;
 }
 
 export interface FlexibleInvoicePdfInput {
@@ -321,9 +332,24 @@ export function normalizeBillPrintData(
     packedBy: raw.packedBy,
     isDuplicate: raw.isDuplicate,
     printCount: raw.printCount ?? raw.print_count,
+    billToAddress: (raw as any).billToAddress || (raw as any).bill_to_address || undefined,
+    shipToAddress: (raw as any).shipToAddress || (raw as any).ship_to_address || undefined,
+    ewayBillNo: (raw as any).ewayBillNo || (raw as any).eway_bill_no || undefined,
+    freightGstPercent: Number((raw as any).freightGstPercent ?? (raw as any).freight_gst_percent ?? 0),
+    freightGstPaise: Number((raw as any).freightGstPaise ?? (raw as any).freight_gst_paise ?? 0),
+    termsConditions: (raw as any).termsConditions || (raw as any).terms_conditions || undefined,
+    showStampSignature:
+      typeof (raw as any).showStampSignature === 'boolean'
+        ? (raw as any).showStampSignature
+        : typeof (raw as any).show_stamp_signature === 'boolean'
+          ? (raw as any).show_stamp_signature
+          : true,
+    customerPoNo: (raw as any).customerPoNo || (raw as any).customer_po_no || undefined,
+    customerPoDate: (raw as any).customerPoDate || (raw as any).customer_po_date || undefined,
+    profileConfig: (raw as any).profileConfig || store?.profile_config || undefined,
   };
 
-  const storeMeta: EscPosStoreInfo = {
+  const storeMeta: EscPosStoreInfo & Record<string, any> = {
     name: storeName,
     legalName: store?.legal_name || undefined,
     address: storeAddress,
@@ -331,6 +357,13 @@ export function normalizeBillPrintData(
     gstin: storeGstin,
     stateName: store?.state || 'Maharashtra',
     stateCode: store?.state_code || '27',
+    bank_name: store?.bank_name || undefined,
+    bank_account_no: store?.bank_account_no || undefined,
+    bank_ifsc: store?.bank_ifsc || undefined,
+    bank_branch: store?.bank_branch || undefined,
+    upi_id: store?.upi_id || undefined,
+    default_terms_conditions: store?.default_terms_conditions || undefined,
+    profile_config: store?.profile_config || undefined,
   };
 
   return { bill, storeMeta };

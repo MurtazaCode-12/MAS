@@ -82,6 +82,22 @@ export interface TenantStore {
   track_stock_configured: boolean;
   onboarding_completed?: boolean;
   is_pin_configured?: boolean;
+  memo_modify_pin_hash?: string | null;
+  memo_delete_pin_hash?: string | null;
+  is_legacy_delete_bcrypt?: boolean;
+  profile_config?: {
+    enable_b2b_documents: boolean;
+    enable_advanced_tax_invoice: boolean;
+    enable_extended_pricing: boolean;
+  };
+  bank_name?: string | null;
+  bank_account_no?: string | null;
+  bank_ifsc?: string | null;
+  bank_branch?: string | null;
+  upi_id?: string | null;
+  default_terms_conditions?: string | null;
+  stamp_signature_url?: string | null;
+  stamp_signature_data_url?: string | null;
   owner_name?: string;
   owner_email?: string;
   owner_phone?: string;
@@ -175,6 +191,14 @@ interface TenantConfigContextType {
   endSupportSession: (options?: { redirectTo?: string | null }) => Promise<void>;
   updateStoreDetails: (updates: Partial<TenantStore>) => Promise<boolean>;
   applyStoreSnapshot: (storeRow: any, settingsRow?: any) => void;
+  updateCachedMemoPins: (
+    storeId: string,
+    pins: {
+      memo_modify_pin_hash?: string | null;
+      memo_delete_pin_hash?: string | null;
+      is_legacy_delete_bcrypt?: boolean;
+    }
+  ) => Promise<void>;
   refreshTenantConfig: () => Promise<TenantStore | null>;
 }
 
@@ -438,6 +462,25 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         is_pin_configured: Boolean(
           cachedSettings.is_pin_configured ?? candidateStore.is_pin_configured
         ),
+        memo_modify_pin_hash:
+          cachedSettings.memo_modify_pin_hash ?? candidateStore.memo_modify_pin_hash ?? null,
+        memo_delete_pin_hash:
+          cachedSettings.memo_delete_pin_hash ?? candidateStore.memo_delete_pin_hash ?? null,
+        is_legacy_delete_bcrypt: Boolean(
+          cachedSettings.is_legacy_delete_bcrypt ?? candidateStore.is_legacy_delete_bcrypt
+        ),
+        profile_config: cachedSettings.profile_config ?? candidateStore.profile_config,
+        bank_name: cachedSettings.bank_name ?? candidateStore.bank_name ?? null,
+        bank_account_no: cachedSettings.bank_account_no ?? candidateStore.bank_account_no ?? null,
+        bank_ifsc: cachedSettings.bank_ifsc ?? candidateStore.bank_ifsc ?? null,
+        bank_branch: cachedSettings.bank_branch ?? candidateStore.bank_branch ?? null,
+        upi_id: cachedSettings.upi_id ?? candidateStore.upi_id ?? null,
+        default_terms_conditions:
+          cachedSettings.default_terms_conditions ?? candidateStore.default_terms_conditions ?? null,
+        stamp_signature_url:
+          cachedSettings.stamp_signature_url ?? candidateStore.stamp_signature_url ?? null,
+        stamp_signature_data_url:
+          cachedSettings.stamp_signature_data_url ?? candidateStore.stamp_signature_data_url ?? null,
       };
     }
 
@@ -554,11 +597,21 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
           try {
             const { data: settingsRow } = await supabase
               .from('store_settings')
-              .select('track_stock, track_stock_configured, onboarding_completed, is_pin_configured')
+              .select(
+                'track_stock, track_stock_configured, onboarding_completed, is_pin_configured, profile_config, bank_name, bank_account_no, bank_ifsc, bank_branch, upi_id, default_terms_conditions, stamp_signature_url'
+              )
               .eq('store_id', selected.id)
               .maybeSingle();
             if (settingsRow) {
-              loadedSettingsRow = settingsRow;
+              const prevCachedSettings = await getCachedStoreSettingsForOffline(selected.id);
+              const cachedDataUrl =
+                prevCachedSettings?.stamp_signature_url === settingsRow.stamp_signature_url
+                  ? prevCachedSettings?.stamp_signature_data_url ?? null
+                  : null;
+              loadedSettingsRow = {
+                ...settingsRow,
+                stamp_signature_data_url: cachedDataUrl,
+              };
               selected = {
                 ...selected,
                 track_stock:
@@ -575,10 +628,50 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
                 is_pin_configured: Boolean(
                   settingsRow.is_pin_configured ?? selected.is_pin_configured
                 ),
+                profile_config: settingsRow.profile_config ?? selected.profile_config,
+                bank_name: settingsRow.bank_name ?? null,
+                bank_account_no: settingsRow.bank_account_no ?? null,
+                bank_ifsc: settingsRow.bank_ifsc ?? null,
+                bank_branch: settingsRow.bank_branch ?? null,
+                upi_id: settingsRow.upi_id ?? null,
+                default_terms_conditions: settingsRow.default_terms_conditions ?? null,
+                stamp_signature_url: settingsRow.stamp_signature_url ?? null,
+                stamp_signature_data_url: cachedDataUrl,
               };
             }
           } catch {
             // store_settings merge is best-effort
+          }
+
+          try {
+            const { data: pinCfg } = await supabase.rpc('get_store_memo_pin_config', {
+              p_store_id: selected.id,
+            });
+            if (pinCfg && typeof pinCfg === 'object') {
+              const modHash = (pinCfg as any).memo_modify_pin_hash || null;
+              const delHash = (pinCfg as any).memo_delete_pin_hash || null;
+              const isLegacy = Boolean((pinCfg as any).is_legacy_delete_bcrypt);
+              selected = {
+                ...selected,
+                is_pin_configured: Boolean(
+                  (pinCfg as any).has_modify_pin ||
+                    (pinCfg as any).has_delete_pin ||
+                    selected.is_pin_configured
+                ),
+                memo_modify_pin_hash: modHash,
+                memo_delete_pin_hash: delHash,
+                is_legacy_delete_bcrypt: isLegacy,
+              };
+              loadedSettingsRow = {
+                ...(loadedSettingsRow || {}),
+                is_pin_configured: selected.is_pin_configured,
+                memo_modify_pin_hash: modHash,
+                memo_delete_pin_hash: delHash,
+                is_legacy_delete_bcrypt: isLegacy,
+              };
+            }
+          } catch {
+            // PIN config RPC is best-effort
           }
 
           scopedList = scopedList.map((s) => (s.id === selected!.id ? selected! : s));
@@ -850,6 +943,66 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
     }
   }, []);
 
+  const updateCachedMemoPins = useCallback(
+    async (
+      storeId: string,
+      pins: {
+        memo_modify_pin_hash?: string | null;
+        memo_delete_pin_hash?: string | null;
+        is_legacy_delete_bcrypt?: boolean;
+      }
+    ) => {
+      if (!storeId) return;
+      const existing = (await getCachedStoreSettingsForOffline(storeId)) || {};
+      const nextMod =
+        pins.memo_modify_pin_hash !== undefined
+          ? pins.memo_modify_pin_hash
+          : existing.memo_modify_pin_hash ?? null;
+      const nextDel =
+        pins.memo_delete_pin_hash !== undefined
+          ? pins.memo_delete_pin_hash
+          : existing.memo_delete_pin_hash ?? null;
+      const nextLegacy =
+        pins.is_legacy_delete_bcrypt !== undefined
+          ? pins.is_legacy_delete_bcrypt
+          : Boolean(existing.is_legacy_delete_bcrypt);
+
+      await cacheStoreSettingsForOffline(storeId, {
+        ...existing,
+        is_pin_configured: Boolean(nextMod || nextDel || existing.is_pin_configured),
+        memo_modify_pin_hash: nextMod,
+        memo_delete_pin_hash: nextDel,
+        is_legacy_delete_bcrypt: nextLegacy,
+      });
+
+      setActiveStore((prev) =>
+        prev.id === storeId
+          ? {
+              ...prev,
+              is_pin_configured: Boolean(nextMod || nextDel || prev.is_pin_configured),
+              memo_modify_pin_hash: nextMod,
+              memo_delete_pin_hash: nextDel,
+              is_legacy_delete_bcrypt: nextLegacy,
+            }
+          : prev
+      );
+      setStoresList((prev) =>
+        prev.map((s) =>
+          s.id === storeId
+            ? {
+                ...s,
+                is_pin_configured: Boolean(nextMod || nextDel || s.is_pin_configured),
+                memo_modify_pin_hash: nextMod,
+                memo_delete_pin_hash: nextDel,
+                is_legacy_delete_bcrypt: nextLegacy,
+              }
+            : s
+        )
+      );
+    },
+    []
+  );
+
   const isStockTrackingEnabled = Boolean((activeStore?.track_stock ?? true) && hasFeature('inventory'));
 
   return (
@@ -874,6 +1027,7 @@ export function TenantConfigProvider({ children }: { children: React.ReactNode }
         endSupportSession,
         updateStoreDetails,
         applyStoreSnapshot,
+        updateCachedMemoPins,
         refreshTenantConfig,
       }}
     >

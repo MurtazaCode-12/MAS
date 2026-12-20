@@ -1,3 +1,5 @@
+import { formatBillingItemLabel } from './item-display';
+
 /**
  * Pure, zero-dependency catalog record builder and A-Z / multi-word search filter helpers.
  * Safe for both browser React components and Node unit tests.
@@ -91,9 +93,7 @@ export function buildCatalogEntriesFromProducts<T extends CatalogItemLike = Cata
         (v: any) => v && v.is_hidden !== true && v.is_active !== false && !v.deleted_at
       );
       for (const v of visibleVariants) {
-        const typePart = v.variant_type && v.variant_type !== 'Standard' ? v.variant_type : '';
-        const labelSuffix = [typePart, v.size || ''].filter(Boolean).join(' ').trim() || 'Standard';
-        const fullName = `${p.name} — ${labelSuffix}`;
+        const fullName = formatBillingItemLabel(p.name, v.variant_type, v.size);
         const varCode = v.variant_code || v.sku || productCode;
         const hsn = v.hsn_code || p.hsn_code || '';
         const searchKey = `${fullName} ${p.name} ${v.variant_type || ''} ${v.size || ''} ${productCode} ${varCode} ${hsn} ${p.category_name || ''}`.toLowerCase();

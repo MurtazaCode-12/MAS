@@ -1,9 +1,12 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { supabase } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useStaffRole } from '@/context/StaffRoleContext';
+import { useTenantConfig } from '@/context/TenantConfigContext';
+import { verifyMemoPinInput } from '@/components/MemoPinModal';
+import { applyOfflineMemoDelete } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
 import { ShieldAlert, KeyRound, X, Trash2, Loader2, Lock, Settings } from 'lucide-react';
 
@@ -30,6 +33,7 @@ export default function PinDeleteBillModal({
 }: PinDeleteBillModalProps) {
   const router = useRouter();
   const { getApprovalPinStatus } = useStaffRole();
+  const { activeStore } = useTenantConfig();
   const [pin, setPin] = useState('');
   const [reason, setReason] = useState('');
   const [loading, setLoading] = useState(false);
@@ -38,25 +42,49 @@ export default function PinDeleteBillModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const isOnline =
+    typeof navigator === 'undefined' ? true : Boolean(navigator.onLine && isSupabaseConfigured());
+  const storedDeleteHash =
+    activeStore?.id === storeId ? activeStore.memo_delete_pin_hash ?? null : null;
+  const isLegacyBcrypt =
+    activeStore?.id === storeId ? Boolean(activeStore.is_legacy_delete_bcrypt) : false;
+
   useEffect(() => {
     if (!isOpen) return;
     setPin('');
     setReason('');
     setErrorMsg(null);
+
+    if (storedDeleteHash || isLegacyBcrypt) {
+      setPinConfigured(true);
+      if (!isOnline && isLegacyBcrypt && !storedDeleteHash) {
+        setErrorMsg(
+          'Delete Memo PIN uses a legacy hash; reconnect to the internet or update the Delete Memo PIN in Admin > Security.'
+        );
+      }
+      setTimeout(() => inputRef.current?.focus(), 40);
+      return;
+    }
+
+    if (!isOnline) {
+      setPinConfigured(false);
+      return;
+    }
+
     setCheckingPin(true);
     getApprovalPinStatus()
       .then((res) => {
-        setPinConfigured(res.is_pin_configured);
-        if (res.is_pin_configured) {
+        const configured = Boolean((res as any).has_delete_pin ?? res.is_pin_configured);
+        setPinConfigured(configured);
+        if (configured) {
           setTimeout(() => inputRef.current?.focus(), 40);
         }
       })
       .catch(() => {
-        setPinConfigured(true);
-        setTimeout(() => inputRef.current?.focus(), 40);
+        setPinConfigured(false);
       })
       .finally(() => setCheckingPin(false));
-  }, [isOpen, getApprovalPinStatus]);
+  }, [isOpen, storedDeleteHash, isLegacyBcrypt, isOnline, getApprovalPinStatus]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -74,38 +102,63 @@ export default function PinDeleteBillModal({
   if (!isOpen) return null;
 
   const docLabel = invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo';
+  const pinLabel =
+    invoiceType === 'KACCHA_ESTIMATE' ? 'Delete Memo PIN' : 'Delete Approval PIN';
 
   const handleConfirmDelete = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!/^\d{4,8}$/.test(pin.trim())) {
-      setErrorMsg('Enter your 4 to 8 digit Owner Approval PIN.');
-      return;
-    }
-    if (!supabase) {
-      setErrorMsg('Supabase client is unavailable offline. Reconnect to delete saved bills.');
-      return;
-    }
-
     setLoading(true);
     setErrorMsg(null);
     try {
-      const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
-        p_store_id: storeId,
-        p_invoice_id: invoiceId,
-        p_approval_pin: pin.trim(),
-        p_reason: reason.trim() || `${docLabel} deleted from Billing with Owner Approval PIN`,
+      const check = await verifyMemoPinInput({
+        storeId,
+        action: 'delete',
+        enteredPin: pin,
+        storedHash: storedDeleteHash,
+        isLegacyDeleteBcrypt: isLegacyBcrypt,
+        isOnline,
       });
-      if (error) {
-        setErrorMsg(formatUserError(error).message);
+
+      if (!check.ok) {
+        setErrorMsg(check.error || 'Invalid Delete PIN.');
         setPin('');
         inputRef.current?.focus();
         return;
       }
-      if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
-        setErrorMsg((data as any).message || 'Could not delete document.');
-        setPin('');
-        return;
+
+      const finalReason =
+        reason.trim() || `${docLabel} deleted from Billing with Delete PIN`;
+
+      if (isOnline && supabase) {
+        const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
+          p_store_id: storeId,
+          p_invoice_id: invoiceId,
+          p_approval_pin: check.rawPin,
+          p_reason: finalReason,
+          p_delete_pin_hash: check.deferredToServerBcrypt ? null : check.pinHash,
+        });
+        if (error) {
+          setErrorMsg(formatUserError(error).message);
+          setPin('');
+          inputRef.current?.focus();
+          return;
+        }
+        if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+          setErrorMsg((data as any).message || 'Could not delete document.');
+          setPin('');
+          inputRef.current?.focus();
+          return;
+        }
+      } else {
+        await applyOfflineMemoDelete({
+          storeId,
+          invoiceId,
+          invoiceNumber,
+          reason: finalReason,
+          deletePinHash: check.pinHash,
+        });
       }
+
       onDeleted(invoiceNumber);
     } catch (err) {
       setErrorMsg(formatUserError(err).message);
@@ -148,9 +201,9 @@ export default function PinDeleteBillModal({
                 <Lock className="w-5 h-5" />
               </div>
               <div className="space-y-1">
-                <p className="text-sm font-bold text-[#0F172A]">Owner Approval PIN Not Configured</p>
+                <p className="text-sm font-bold text-[#0F172A]">{pinLabel} Not Configured</p>
                 <p className="text-xs text-[#475569]">
-                  A Store Owner or Company Admin must configure the 4–8 digit Approval PIN before saved bills can be deleted.
+                  A Store Owner or Company Admin must configure the 4–6 digit {pinLabel} in Admin &gt; Security before saved bills can be deleted.
                 </p>
               </div>
               <div className="flex gap-2 justify-center">
@@ -188,7 +241,7 @@ export default function PinDeleteBillModal({
 
               <div>
                 <label className="block text-xs font-semibold text-[#0F172A] mb-1">
-                  Owner Approval PIN (4–8 digits) *
+                  {pinLabel} ({isLegacyBcrypt ? '4–8 digits' : '4–6 digits'}) *
                 </label>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-[#64748B] absolute left-3 top-3 pointer-events-none" />
@@ -196,9 +249,11 @@ export default function PinDeleteBillModal({
                     ref={inputRef}
                     type="password"
                     inputMode="numeric"
-                    maxLength={8}
+                    maxLength={isLegacyBcrypt ? 8 : 6}
                     value={pin}
-                    onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    onChange={(e) =>
+                      setPin(e.target.value.replace(/\D/g, '').slice(0, isLegacyBcrypt ? 8 : 6))
+                    }
                     placeholder="••••"
                     className="w-full h-10 pl-9 pr-3 border border-[#E2E8F0] rounded-[6px] text-center font-mono text-lg tracking-[0.3em] text-[#0F172A] mas-focus-ring"
                     required

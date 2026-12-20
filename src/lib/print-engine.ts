@@ -10,7 +10,7 @@
  * - Defers cleanup until `afterprint` (+ 1s) or a 120s (2-minute) fallback timeout.
  */
 
-export type PrintPageSize = 'MEMO_100x148' | 'A4' | 'A5' | '80mm' | '58mm';
+export type PrintPageSize = 'MEMO_105x188' | 'MEMO_100x148' | 'A4' | 'A5' | '80mm' | '58mm';
 
 const PRINT_IFRAME_ID = 'mas-print-iframe';
 const IMAGE_SETTLE_TIMEOUT_MS = 2500;
@@ -26,10 +26,15 @@ interface PageDimensionSpec {
 }
 
 const PAGE_DIMENSION_SPECS: Record<PrintPageSize, PageDimensionSpec> = {
+  MEMO_105x188: {
+    width: '104.9mm',
+    height: '188mm',
+    pageCss: 'size: 104.9mm 188mm; margin: 0 !important;',
+  },
   MEMO_100x148: {
-    width: '100.6mm',
-    height: '148mm',
-    pageCss: 'size: 100.6mm 148mm; margin: 0 !important;',
+    width: '104.9mm',
+    height: '188mm',
+    pageCss: 'size: 104.9mm 188mm; margin: 0 !important;',
   },
   A4: {
     width: '210mm',

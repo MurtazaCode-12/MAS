@@ -198,7 +198,9 @@ export function calculateCanonicalInvoice(options: BillCalculationOptions): Bill
       discountPaise = grossPaise.times(discVal.dividedBy(100)).round();
     }
 
-    if (discountPaise.greaterThan(grossPaise)) {
+    if (ratePaise.isNegative()) {
+      discountPaise = new Decimal(0);
+    } else if (discountPaise.greaterThan(grossPaise)) {
       discountPaise = grossPaise;
     }
 
@@ -270,7 +272,7 @@ export function calculateCanonicalInvoice(options: BillCalculationOptions): Bill
     // Compute final taxable value per line
     intermediateLines.forEach((line) => {
       line.taxablePaise = line.lineNetPaise.minus(line.allocatedBillDiscountPaise);
-      if (line.taxablePaise.isNegative()) {
+      if (!line.lineNetPaise.isNegative() && line.taxablePaise.isNegative()) {
         line.taxablePaise = new Decimal(0);
       }
     });

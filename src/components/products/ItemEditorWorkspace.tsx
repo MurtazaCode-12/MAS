@@ -33,6 +33,8 @@ import {
 } from '@/lib/mrp-pricing';
 import { itemSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useProfileConfig } from '@/hooks/useProfileConfig';
+import { formatFullItemName } from '@/lib/item-display';
 import { cacheProducts } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
 import { useMasterData } from '@/context/MasterDataContext';
@@ -56,6 +58,7 @@ interface EditableVariantRow {
   gst_rate: number;
   mrp_str: string;
   mrp_discount_str: string;
+  list_price_str: string;
   discount_overridden?: boolean;
   taxable_rate_str: string;
   memo_rate_str: string;
@@ -94,6 +97,7 @@ function buildBlankRow(
     gst_rate: defaults?.gst_rate ?? 18,
     mrp_str: defaults?.mrp_str ?? '',
     mrp_discount_str: defaults?.mrp_discount_str ?? '0',
+    list_price_str: defaults?.list_price_str ?? '',
     discount_overridden: false,
     taxable_rate_str: defaults?.taxable_rate_str ?? '',
     memo_rate_str: defaults?.memo_rate_str ?? '',
@@ -115,6 +119,7 @@ export default function ItemEditorWorkspace({
   onClose,
 }: ItemEditorWorkspaceProps) {
   const { activeStore, isReadOnlyLicense } = useTenantConfig();
+  const { enable_extended_pricing } = useProfileConfig();
   const { categories: liveCategories } = useMasterData();
   const workspaceRootRef = useRef<HTMLDivElement>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -179,6 +184,10 @@ export default function ItemEditorWorkspace({
             gst_rate: v.gst_rate ?? fallbackGst,
             mrp_str: rowMrpPaise > 0 ? toRupees(rowMrpPaise) : '',
             mrp_discount_str: String(clampMrpDiscountPercent(rowDisc)),
+            list_price_str:
+              (v as any).list_price_paise || (initialProduct as any).list_price_paise
+                ? toRupees(Number((v as any).list_price_paise || (initialProduct as any).list_price_paise || 0))
+                : '',
             discount_overridden: true,
             taxable_rate_str: v.taxable_rate_paise ? toRupees(v.taxable_rate_paise) : toRupees(fallbackTaxable),
             memo_rate_str: v.memo_rate_paise ? toRupees(v.memo_rate_paise) : toRupees(fallbackMemo),
@@ -200,6 +209,9 @@ export default function ItemEditorWorkspace({
           gst_rate: fallbackGst,
           mrp_str: fallbackMrp > 0 ? toRupees(fallbackMrp) : '',
           mrp_discount_str: String(clampMrpDiscountPercent(fallbackMrpDisc)),
+          list_price_str: (initialProduct as any).list_price_paise
+            ? toRupees(Number((initialProduct as any).list_price_paise || 0))
+            : '',
           discount_overridden: true,
           taxable_rate_str: toRupees(fallbackTaxable),
           memo_rate_str: toRupees(fallbackMemo),
@@ -426,6 +438,7 @@ export default function ItemEditorWorkspace({
           gst_rate: Math.max(0, sanitizeNumber(r.gst_rate, 18)),
           mrp_paise: mrpPaise,
           mrp_discount_percent: mrpDiscountPercent,
+          list_price_paise: Math.max(0, sanitizePaise(toPaise(r.list_price_str || 0))),
           purchase_rate_paise: purchasePaise,
           taxable_rate_paise: taxablePaise,
           memo_rate_paise: memoPaise,
@@ -441,6 +454,7 @@ export default function ItemEditorWorkspace({
         name: itemName,
         mrp_paise: primary.mrp_paise ?? 0,
         mrp_discount_percent: primary.mrp_discount_percent ?? 0,
+        list_price_paise: (primary as any).list_price_paise ?? 0,
         taxable_rate_paise: primary.taxable_rate_paise,
         memo_rate_paise: primary.memo_rate_paise,
         gst_rate: primary.gst_rate,
@@ -521,6 +535,7 @@ export default function ItemEditorWorkspace({
         gst_rate: primary.gst_rate,
         mrp_paise: primary.mrp_paise ?? 0,
         mrp_discount_percent: primary.mrp_discount_percent ?? 0,
+        list_price_paise: (primary as any).list_price_paise ?? 0,
         taxable_rate_paise: primary.taxable_rate_paise,
         memo_rate_paise: primary.memo_rate_paise,
         purchase_rate_paise: primary.purchase_rate_paise ?? 0,
@@ -1067,6 +1082,22 @@ export default function ItemEditorWorkspace({
                       className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
                   </div>
+                  {enable_extended_pricing && (
+                    <div>
+                      <label className="block mas-label mb-1">List Price ₹</label>
+                      <input
+                        data-enter-cell="true"
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={row.list_price_str}
+                        onChange={(e) => updateRowField(rIdx, 'list_price_str', e.target.value)}
+                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
+                        placeholder="0.00"
+                        className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block mas-label mb-1">8. Tax Invoice Rate ₹</label>
                     <input
@@ -1151,6 +1182,11 @@ export default function ItemEditorWorkspace({
                   <th className="py-3 px-2.5 w-24 text-right border-r border-[#E2E8F0] text-[#2563EB]">
                     Disc %
                   </th>
+                  {enable_extended_pricing && (
+                    <th className="py-3 px-2.5 w-28 text-right border-r border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]">
+                      List Price ₹
+                    </th>
+                  )}
                   <th className="py-3 px-2.5 w-32 text-right border-r border-[#E2E8F0] bg-[#ECFDF5]/60 text-[#047857]">
                     Tax Invoice ₹
                   </th>
@@ -1217,8 +1253,11 @@ export default function ItemEditorWorkspace({
                     </td>
 
                     {/* Auto-generated Variant Code + Background Auto-Save Status */}
-                    <td className="px-2.5 py-1.5 border-r border-[#E2E8F0] font-mono text-xs font-bold text-[#475569] bg-slate-50/70 whitespace-nowrap">
-                      <div>{generateVariantCode(itemCode, rIdx)}</div>
+                    <td className="px-2.5 py-1.5 border-r border-[#E2E8F0] font-mono text-xs font-bold text-[#475569] bg-slate-50/70">
+                      <div className="whitespace-nowrap">{generateVariantCode(itemCode, rIdx)}</div>
+                      <div className="text-[10px] font-sans font-medium text-[#334155] leading-tight mt-0.5 max-w-[160px] break-words">
+                        {formatFullItemName(itemName || 'Item', row.variant_type, row.size)}
+                      </div>
                       {row.saveStatus === 'saving' && (
                         <div className="text-[10px] font-sans font-semibold text-[#2563EB]">Saving...</div>
                       )}
@@ -1321,6 +1360,23 @@ export default function ItemEditorWorkspace({
                         className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-md mas-focus-ring"
                       />
                     </td>
+
+                    {/* List Price (Extended Pricing Only) */}
+                    {enable_extended_pricing && (
+                      <td className="p-1.5 border-r border-[#E2E8F0] bg-[#F8FAFC]/40">
+                        <input
+                          data-enter-cell="true"
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={row.list_price_str}
+                          onChange={(e) => updateRowField(rIdx, 'list_price_str', e.target.value)}
+                          onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
+                          placeholder="0.00"
+                          className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                        />
+                      </td>
+                    )}
 
                     {/* Tax Invoice Rate */}
                     <td className="p-1.5 border-r border-[#E2E8F0] bg-[#ECFDF5]/30">

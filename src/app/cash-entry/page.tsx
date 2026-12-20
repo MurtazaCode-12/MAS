@@ -426,7 +426,7 @@ function CashEntryWorkspace() {
       const { data, error } = await supabase
         .from('receipt_vouchers')
         .select(
-          'id, receipt_number, receipt_date, party_id, payment_mode, net_total_paise, total_adjusted_paise, total_discount_paise, excess_on_account_paise, narration, status, party:parties(id, name, area), receipt_allocations(invoice_id, adjust_paise, discount_percent, discount_paise, remarks)'
+          'id, receipt_number, receipt_date, party_id, payment_mode, net_total_paise, total_adjusted_paise, total_discount_paise, excess_on_account_paise, narration, status, party:parties(id, name, area_name), receipt_allocations(invoice_id, adjust_paise, discount_percent, discount_paise, remarks)'
         )
         .eq('store_id', activeStoreId)
         .neq('status', 'CANCELLED')

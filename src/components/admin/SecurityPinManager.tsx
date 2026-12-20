@@ -1,24 +1,26 @@
 'use client';
 
 import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  ShieldCheck, 
-  ShieldAlert, 
-  KeyRound, 
-  Lock, 
-  Unlock, 
-  Clock, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Eye, 
-  EyeOff, 
-  RefreshCw, 
+import {
+  ShieldCheck,
+  ShieldAlert,
+  KeyRound,
+  Lock,
+  Unlock,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  RefreshCw,
   FileText,
-  AlertCircle
+  AlertCircle,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { validateMemoPinFormat } from '@/lib/memo-pin';
+import { formatUserError } from '@/lib/format-user-error';
 
 interface AuditLogEntry {
   id: string;
@@ -30,8 +32,8 @@ interface AuditLogEntry {
 }
 
 export default function SecurityPinManager() {
-  const { activeStore } = useTenantConfig();
-  const { getApprovalPinStatus, setApprovalPin, isCompanyAdmin, membershipRole } = useStaffRole();
+  const { activeStore, isReadOnlyLicense, updateCachedMemoPins } = useTenantConfig();
+  const { getApprovalPinStatus, isCompanyAdmin, membershipRole } = useStaffRole();
   const canConfigureOwnerPin =
     isCompanyAdmin ||
     ['OWNER', 'COMPANY_ADMIN', 'ADMIN'].includes(String(membershipRole || '').toUpperCase());
@@ -40,35 +42,74 @@ export default function SecurityPinManager() {
     is_pin_configured: boolean;
     is_locked: boolean;
     minutes_remaining: number;
+    has_modify_pin: boolean;
+    has_delete_pin: boolean;
+    is_legacy_delete_bcrypt: boolean;
   }>({
-    is_pin_configured: false,
+    is_pin_configured: Boolean(activeStore?.memo_modify_pin_hash || activeStore?.memo_delete_pin_hash || activeStore?.is_pin_configured),
     is_locked: false,
     minutes_remaining: 0,
+    has_modify_pin: Boolean(activeStore?.memo_modify_pin_hash),
+    has_delete_pin: Boolean(activeStore?.memo_delete_pin_hash || activeStore?.is_legacy_delete_bcrypt),
+    is_legacy_delete_bcrypt: Boolean(activeStore?.is_legacy_delete_bcrypt),
   });
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
 
-  // Form State
-  const [newPin, setNewPin] = useState('');
-  const [confirmPin, setConfirmPin] = useState('');
-  const [showPin, setShowPin] = useState(false);
+  const [modifyPin, setModifyPin] = useState('');
+  const [deletePin, setDeletePin] = useState('');
+  const [showModifyPin, setShowModifyPin] = useState(false);
+  const [showDeletePin, setShowDeletePin] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formMsg, setFormMsg] = useState<{ text: string; isError: boolean } | null>(null);
 
-  // Audit Logs
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
 
   const fetchStatus = useCallback(async () => {
     setIsLoadingStatus(true);
     try {
-      const status = await getApprovalPinStatus();
-      setPinStatus(status);
+      const base = await getApprovalPinStatus();
+      let hasMod = Boolean(activeStore?.memo_modify_pin_hash);
+      let hasDel = Boolean(activeStore?.memo_delete_pin_hash || activeStore?.is_legacy_delete_bcrypt);
+      let isLegacy = Boolean(activeStore?.is_legacy_delete_bcrypt);
+
+      if (activeStore?.id && isSupabaseConfigured() && supabase) {
+        const { data: cfg } = await supabase.rpc('get_store_memo_pin_config', {
+          p_store_id: activeStore.id,
+        });
+        if (cfg && typeof cfg === 'object') {
+          hasMod = Boolean((cfg as any).has_modify_pin);
+          hasDel = Boolean((cfg as any).has_delete_pin);
+          isLegacy = Boolean((cfg as any).is_legacy_delete_bcrypt);
+          await updateCachedMemoPins(activeStore.id, {
+            memo_modify_pin_hash: (cfg as any).memo_modify_pin_hash ?? null,
+            memo_delete_pin_hash: (cfg as any).memo_delete_pin_hash ?? null,
+            is_legacy_delete_bcrypt: isLegacy,
+          });
+        }
+      }
+
+      setPinStatus({
+        is_pin_configured: Boolean(hasMod || hasDel || base.is_pin_configured),
+        is_locked: Boolean(base.is_locked),
+        minutes_remaining: Number(base.minutes_remaining || 0),
+        has_modify_pin: hasMod,
+        has_delete_pin: hasDel,
+        is_legacy_delete_bcrypt: isLegacy,
+      });
     } catch (err) {
       console.error('Failed to fetch PIN status:', err);
     } finally {
       setIsLoadingStatus(false);
     }
-  }, [getApprovalPinStatus]);
+  }, [
+    activeStore?.id,
+    activeStore?.memo_modify_pin_hash,
+    activeStore?.memo_delete_pin_hash,
+    activeStore?.is_legacy_delete_bcrypt,
+    getApprovalPinStatus,
+    updateCachedMemoPins,
+  ]);
 
   const fetchAuditLogs = useCallback(async () => {
     if (!activeStore?.id || !isSupabaseConfigured() || !supabase) return;
@@ -79,6 +120,9 @@ export default function SecurityPinManager() {
         .select('*')
         .eq('store_id', activeStore.id)
         .in('action', [
+          'MEMO_PINS_UPDATED',
+          'MEMO_MODIFIED_WITH_PIN',
+          'MEMO_DELETED_WITH_PIN',
           'PIN_CONFIGURED',
           'OWNER_PIN_UPDATED',
           'INVOICE_DELETED_WITH_PIN',
@@ -105,50 +149,104 @@ export default function SecurityPinManager() {
   }, [activeStore?.id]);
 
   useEffect(() => {
-    fetchStatus();
-    fetchAuditLogs();
+    void fetchStatus();
+    void fetchAuditLogs();
   }, [fetchStatus, fetchAuditLogs]);
 
-  const handleSavePin = async (e: React.FormEvent) => {
+  const handleSaveMemoPins = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormMsg(null);
 
     if (!canConfigureOwnerPin) {
       setFormMsg({
-        text: 'Only Store Owner or Company Admin may set or change the Owner Approval PIN.',
+        text: 'Only Store Owner or Company Admin may set or change Estimate Memo PINs.',
         isError: true,
       });
       return;
     }
 
-    const cleanPin = newPin.trim();
-    if (cleanPin.length < 4 || cleanPin.length > 8 || !/^\d+$/.test(cleanPin)) {
-      setFormMsg({ text: 'Owner Approval PIN must be strictly 4 to 8 numeric digits.', isError: true });
+    if (isReadOnlyLicense) {
+      setFormMsg({
+        text: 'Read-Only Support Mode or restricted license: PIN updates are blocked.',
+        isError: true,
+      });
       return;
     }
 
-    if (cleanPin !== confirmPin.trim()) {
-      setFormMsg({ text: 'PINs do not match. Please re-enter carefully.', isError: true });
+    const cleanMod = modifyPin.trim();
+    const cleanDel = deletePin.trim();
+
+    if (!cleanMod && !cleanDel) {
+      setFormMsg({
+        text: 'Enter a 4–6 digit Modify Memo PIN and/or Delete Memo PIN to save.',
+        isError: true,
+      });
+      return;
+    }
+
+    if (cleanMod) {
+      const check = validateMemoPinFormat(cleanMod);
+      if (!check.valid) {
+        setFormMsg({ text: `Modify Memo PIN: ${check.error}`, isError: true });
+        return;
+      }
+    }
+
+    if (cleanDel) {
+      const check = validateMemoPinFormat(cleanDel);
+      if (!check.valid) {
+        setFormMsg({ text: `Delete Memo PIN: ${check.error}`, isError: true });
+        return;
+      }
+    }
+
+    if (cleanMod && cleanDel && cleanMod === cleanDel) {
+      setFormMsg({
+        text: 'Modify PIN and Delete PIN must be different.',
+        isError: true,
+      });
+      return;
+    }
+
+    if (!activeStore?.id || !isSupabaseConfigured() || !supabase) {
+      setFormMsg({
+        text: 'Internet connection required to update PINs on the server.',
+        isError: true,
+      });
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const res = await setApprovalPin(cleanPin);
-      if (res.success) {
-        setFormMsg({
-          text: res.message || 'Owner Approval PIN successfully saved and enforced.',
-          isError: false,
-        });
-        setNewPin('');
-        setConfirmPin('');
-        await fetchStatus();
-        await fetchAuditLogs();
-      } else {
-        setFormMsg({ text: res.message || 'Failed to set Owner Approval PIN.', isError: true });
+      const { data, error } = await supabase.rpc('set_store_memo_pins', {
+        p_store_id: activeStore.id,
+        p_modify_pin: cleanMod || null,
+        p_delete_pin: cleanDel || null,
+      });
+
+      if (error) {
+        setFormMsg({ text: formatUserError(error).message, isError: true });
+        return;
       }
+
+      const modHash = (data as any)?.memo_modify_pin_hash ?? undefined;
+      const delHash = (data as any)?.memo_delete_pin_hash ?? undefined;
+      await updateCachedMemoPins(activeStore.id, {
+        memo_modify_pin_hash: modHash,
+        memo_delete_pin_hash: delHash,
+        is_legacy_delete_bcrypt: false,
+      });
+
+      setModifyPin('');
+      setDeletePin('');
+      setFormMsg({
+        text: 'Estimate Memo PINs saved and synced for both online and offline verification.',
+        isError: false,
+      });
+      await fetchStatus();
+      await fetchAuditLogs();
     } catch (err: any) {
-      setFormMsg({ text: err.message || 'Failed to update Owner Approval PIN.', isError: true });
+      setFormMsg({ text: formatUserError(err).message, isError: true });
     } finally {
       setIsSubmitting(false);
     }
@@ -161,20 +259,20 @@ export default function SecurityPinManager() {
         <div>
           <div className="flex items-center gap-2 mb-1">
             <KeyRound className="w-5 h-5 text-amber-400" />
-            <h2 className="text-base font-bold">Manager Approval PIN & Zero-Trust Override Gateway</h2>
+            <h2 className="text-base font-bold">Separate Modify &amp; Delete Memo PINs (Online + Offline)</h2>
           </div>
           <p className="text-xs text-slate-300 max-w-2xl leading-relaxed">
-            Under zero-trust ERP principles and MCA audit compliance, high-risk overrides (credit limit bypass, manual rate changes, memo voiding, stock adjustments) require an explicit, cryptographic Bcrypt-hashed Manager PIN.
+            Creating new Estimate Memos and viewing/printing saved memos never require a PIN. Editing any saved Estimate Memo requires the <strong>Modify Memo PIN</strong>, while deleting/cancelling requires a separate <strong>Delete Memo PIN</strong>.
           </p>
         </div>
         <button
           type="button"
           onClick={() => {
-            fetchStatus();
-            fetchAuditLogs();
+            void fetchStatus();
+            void fetchAuditLogs();
           }}
           disabled={isLoadingStatus || isLoadingLogs}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-700/80 hover:bg-slate-700 active:bg-slate-600 rounded-lg text-xs font-semibold text-slate-200 transition-colors self-start sm:self-auto"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-700/80 hover:bg-slate-700 active:bg-slate-600 rounded-lg text-xs font-semibold text-slate-200 transition-colors self-start sm:self-auto cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStatus || isLoadingLogs ? 'animate-spin' : ''}`} />
           <span>Refresh Status</span>
@@ -183,160 +281,211 @@ export default function SecurityPinManager() {
 
       {/* Status Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* Card 1: Configuration Status */}
         <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm flex items-start gap-4">
-          <div className={`p-3 rounded-xl ${
-            pinStatus.is_pin_configured ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'
-          }`}>
-            {pinStatus.is_pin_configured ? (
+          <div
+            className={`p-3 rounded-xl ${
+              pinStatus.has_modify_pin ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'
+            }`}
+          >
+            <Pencil className="w-6 h-6" />
+          </div>
+          <div className="flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Modify Memo PIN</span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
+                  pinStatus.has_modify_pin
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : 'bg-rose-100 text-rose-800 border border-rose-300'
+                }`}
+              >
+                {pinStatus.has_modify_pin ? 'CONFIGURED' : 'NOT SET'}
+              </span>
+            </div>
+            <h3 className="text-sm font-bold text-slate-900 mt-1">
+              {pinStatus.has_modify_pin ? 'Modify Protection Active' : 'Modify PIN Required'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              Required to edit any saved Estimate Memo from Billing or the Bills Register (online or offline).
+            </p>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm flex items-start gap-4">
+          <div
+            className={`p-3 rounded-xl ${
+              pinStatus.is_locked
+                ? 'bg-rose-50 text-rose-600'
+                : pinStatus.has_delete_pin
+                ? 'bg-emerald-50 text-emerald-600'
+                : 'bg-rose-50 text-rose-600'
+            }`}
+          >
+            {pinStatus.is_locked ? (
+              <Lock className="w-6 h-6" />
+            ) : pinStatus.has_delete_pin ? (
               <ShieldCheck className="w-6 h-6" />
             ) : (
               <ShieldAlert className="w-6 h-6" />
             )}
           </div>
           <div className="flex-1">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Gateway Policy</span>
-              <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
-                pinStatus.is_pin_configured 
-                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
-                  : 'bg-rose-100 text-rose-800 border border-rose-300'
-              }`}>
-                {pinStatus.is_pin_configured ? 'ACTIVE & ENFORCED' : 'NOT CONFIGURED (BLOCKED)'}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Delete Memo PIN</span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
+                  pinStatus.is_locked
+                    ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                    : pinStatus.has_delete_pin
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : 'bg-rose-100 text-rose-800 border border-rose-300'
+                }`}
+              >
+                {pinStatus.is_locked
+                  ? `LOCKED (~${pinStatus.minutes_remaining}m)`
+                  : pinStatus.has_delete_pin
+                  ? 'CONFIGURED'
+                  : 'NOT SET'}
               </span>
             </div>
             <h3 className="text-sm font-bold text-slate-900 mt-1">
-              {pinStatus.is_pin_configured 
-                ? 'Owner Approval PIN Configured' 
-                : 'Setup-Before-Use Enforced'}
+              {pinStatus.has_delete_pin ? 'Delete Protection Active' : 'Delete PIN Required'}
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              {pinStatus.is_pin_configured
-                ? 'Bill deletion, credit overrides, and manager actions are protected by Bcrypt verification.'
-                : 'Deleting saved bills or sensitive overrides is blocked until the Owner configures a 4–8 digit PIN below.'}
-            </p>
-          </div>
-        </div>
-
-        {/* Card 2: Lockout Protection */}
-        <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm flex items-start gap-4">
-          <div className={`p-3 rounded-xl ${
-            pinStatus.is_locked ? 'bg-rose-50 text-rose-600' : 'bg-blue-50 text-blue-600'
-          }`}>
-            {pinStatus.is_locked ? (
-              <Lock className="w-6 h-6" />
-            ) : (
-              <Unlock className="w-6 h-6" />
-            )}
-          </div>
-          <div className="flex-1">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Brute-Force Guard</span>
-              <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${
-                pinStatus.is_locked 
-                  ? 'bg-rose-100 text-rose-800 border border-rose-300' 
-                  : 'bg-blue-100 text-blue-800 border border-blue-300'
-              }`}>
-                {pinStatus.is_locked ? `LOCKED (~${pinStatus.minutes_remaining}m)` : 'NORMAL'}
-              </span>
-            </div>
-            <h3 className="text-sm font-bold text-slate-900 mt-1">
-              {pinStatus.is_locked ? 'Security Lockout Active' : 'Automated 15-Min Lockout'}
-            </h3>
-            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              {pinStatus.is_locked
-                ? `5 consecutive incorrect attempts detected. Override authorization is frozen for ~${pinStatus.minutes_remaining} minutes.`
-                : '5 consecutive failed attempts trigger an automatic 15-minute freeze to prevent brute-force attacks.'}
+              {pinStatus.is_legacy_delete_bcrypt
+                ? 'Legacy bcrypt delete PIN detected. Re-save Delete Memo PIN below to enable offline delete verification.'
+                : 'Required to delete/cancel any saved Estimate Memo from Billing, Search, or Bills Register.'}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Set / Change PIN Form (OWNER / COMPANY_ADMIN Only) */}
-      {canConfigureOwnerPin && (
-      <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm space-y-4">
-        <div className="flex items-center space-x-2 pb-2.5 border-b border-slate-200">
-          <KeyRound className="w-4 h-4 text-blue-600" />
-          <h3 className="text-sm font-bold text-slate-900">
-            {pinStatus.is_pin_configured ? 'Update Owner Approval PIN' : 'Set Owner Approval PIN'}
-          </h3>
-        </div>
-
-        {formMsg && (
-          <div
-            className={`p-3 rounded-lg text-xs font-semibold flex items-center space-x-2 ${
-              formMsg.isError
-                ? 'bg-rose-50 border border-rose-200 text-rose-800'
-                : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
-            }`}
-          >
-            {formMsg.isError ? (
-              <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-600" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-600" />
-            )}
-            <span>{formMsg.text}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleSavePin} className="max-w-xl space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-slate-700 font-bold mb-1 text-xs">
-                New Owner Approval PIN <span className="text-red-500">*</span>
-              </label>
-              <div className="relative">
-                <input
-                  type={showPin ? 'text' : 'password'}
-                  maxLength={8}
-                  required
-                  value={newPin}
-                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="4–8 numeric digits"
-                  className="w-full bg-slate-50 border border-slate-300 rounded p-2.5 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPin(!showPin)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                >
-                  {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-              <p className="text-[10px] text-slate-400 mt-1">Between 4 and 8 numeric digits only.</p>
-            </div>
-
-            <div>
-              <label className="block text-slate-700 font-bold mb-1 text-xs">
-                Confirm New PIN <span className="text-red-500">*</span>
-              </label>
-              <input
-                type={showPin ? 'text' : 'password'}
-                maxLength={8}
-                required
-                value={confirmPin}
-                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="Confirm digits"
-                className="w-full bg-slate-50 border border-slate-300 rounded p-2.5 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
+      {/* Set / Change Separate Memo PINs (OWNER / COMPANY_ADMIN Only) */}
+      {canConfigureOwnerPin ? (
+        <div className="bg-white border border-slate-300 rounded-xl p-5 shadow-flat-sm space-y-4">
+          <div className="flex items-center space-x-2 pb-2.5 border-b border-slate-200">
+            <KeyRound className="w-4 h-4 text-blue-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              Configure Modify &amp; Delete Memo PINs
+            </h3>
           </div>
 
-          <div className="pt-2 flex items-center justify-between">
-            <p className="text-[11px] text-slate-500">
-              PIN is irreversibly hashed using PostgreSQL <code className="text-slate-700 font-mono">crypt(..., gen_salt(&apos;bf&apos;, 10))</code>.
-            </p>
-            <button
-              type="submit"
-              disabled={isSubmitting || newPin.length < 4}
-              className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all"
+          {formMsg && (
+            <div
+              className={`p-3 rounded-lg text-xs font-semibold flex items-center space-x-2 ${
+                formMsg.isError
+                  ? 'bg-rose-50 border border-rose-200 text-rose-800'
+                  : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+              }`}
             >
-              <ShieldCheck className="w-4 h-4" />
-              <span>{isSubmitting ? 'Saving PIN...' : 'Save Owner Approval PIN'}</span>
-            </button>
-          </div>
-        </form>
-      </div>
+              {formMsg.isError ? (
+                <AlertCircle className="w-4 h-4 flex-shrink-0 text-rose-600" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 flex-shrink-0 text-emerald-600" />
+              )}
+              <span>{formMsg.text}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSaveMemoPins} className="max-w-2xl space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-700 font-bold text-xs inline-flex items-center gap-1">
+                    <Pencil className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Modify Memo PIN</span>
+                  </label>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      pinStatus.has_modify_pin
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border border-amber-200'
+                    }`}
+                  >
+                    {pinStatus.has_modify_pin ? 'Set' : 'Not Set'}
+                  </span>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showModifyPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={modifyPin}
+                    onChange={(e) => setModifyPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder={pinStatus.has_modify_pin ? 'Enter new 4–6 digits to change' : '4–6 numeric digits'}
+                    className="w-full bg-slate-50 border border-slate-300 rounded p-2.5 pr-9 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowModifyPin(!showModifyPin)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label="Toggle Modify PIN visibility"
+                  >
+                    {showModifyPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">Required to edit any saved Estimate Memo</p>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-700 font-bold text-xs inline-flex items-center gap-1">
+                    <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                    <span>Delete Memo PIN</span>
+                  </label>
+                  <span
+                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      pinStatus.has_delete_pin
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border border-amber-200'
+                    }`}
+                  >
+                    {pinStatus.has_delete_pin ? 'Set' : 'Not Set'}
+                  </span>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showDeletePin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={deletePin}
+                    onChange={(e) => setDeletePin(e.target.value.replace(/\D/g, ''))}
+                    placeholder={pinStatus.has_delete_pin ? 'Enter new 4–6 digits to change' : '4–6 numeric digits'}
+                    className="w-full bg-slate-50 border border-slate-300 rounded p-2.5 pr-9 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDeletePin(!showDeletePin)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    aria-label="Toggle Delete PIN visibility"
+                  >
+                    {showDeletePin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">Required to delete/cancel any saved Estimate Memo</p>
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[11px] text-slate-500">
+                Both PINs must be 4–6 numeric digits, strictly different from each other, and are stored solely as domain-salted SHA-256 hashes.
+              </p>
+              <button
+                type="submit"
+                disabled={isSubmitting || (!modifyPin.trim() && !deletePin.trim())}
+                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{isSubmitting ? 'Saving PINs...' : 'Save Memo PINs'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 text-xs font-semibold text-amber-900 flex items-center gap-2">
+          <Unlock className="w-4 h-4 text-amber-700 shrink-0" />
+          <span>Only the Store Owner or Company Admin can view or update the Modify and Delete Memo PIN settings.</span>
+        </div>
       )}
 
       {/* Security Audit Trail */}
@@ -351,7 +500,9 @@ export default function SecurityPinManager() {
 
         {auditLogs.length === 0 ? (
           <div className="py-8 text-center text-slate-400 text-xs">
-            {isLoadingLogs ? 'Loading security audit logs...' : 'No security override events recorded yet. Every manager override attempt is permanently logged here.'}
+            {isLoadingLogs
+              ? 'Loading security audit logs...'
+              : 'No security override events recorded yet. Every PIN update, memo modify, and memo delete is permanently logged here.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -380,18 +531,22 @@ export default function SecurityPinManager() {
                         })}
                       </td>
                       <td className="py-2 px-3">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wide uppercase ${
-                          log.action === 'PIN_CONFIGURED' 
-                            ? 'bg-blue-100 text-blue-800'
-                            : log.action === 'PIN_OVERRIDE'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }`}>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wide uppercase ${
+                            log.action === 'MEMO_PINS_UPDATED' || log.action === 'PIN_CONFIGURED'
+                              ? 'bg-blue-100 text-blue-800'
+                              : log.action === 'MEMO_MODIFIED_WITH_PIN' || log.action === 'PIN_OVERRIDE'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : log.action === 'MEMO_DELETED_WITH_PIN' || log.action === 'INVOICE_DELETED_WITH_PIN'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
                           {log.action}
                         </span>
                       </td>
                       <td className="py-2 px-3 font-mono text-slate-700">
-                        {state.action_type || log.entity_name} {state.reference_id ? `(#${state.reference_id})` : ''}
+                        {state.invoice_number ? `#${state.invoice_number}` : state.action_type || log.entity_name}
                       </td>
                       <td className="py-2 px-3 text-slate-600 font-mono text-[11px] truncate max-w-xs">
                         {JSON.stringify(state)}

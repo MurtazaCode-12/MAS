@@ -534,3 +534,52 @@ export function computeSalespersonLedgerSummary(params: {
     pendingBalancePaise: totalPending.toNumber(),
   };
 }
+
+/**
+ * Computes separate Tax Invoice Pending and Estimate Memo Pending totals (in paise)
+ * using exact Decimal arithmetic, excluding cancelled/voided bills and converted memos.
+ */
+export function computeSeparateVoucherPendingTotals(params: {
+  invoices: LedgerInvoiceInput[];
+  allowedPartyIds?: Set<string>;
+  fromDate?: string;
+  toDate?: string;
+  salespersonName?: string;
+}): { taxInvoicePendingPaise: number; estimateMemoPendingPaise: number } {
+  const { invoices, allowedPartyIds, fromDate, toDate, salespersonName } = params;
+  const spNorm = (salespersonName || '').trim().toLowerCase();
+  let taxPending = new Decimal(0);
+  let memoPending = new Decimal(0);
+
+  for (const inv of invoices || []) {
+    if (!inv) continue;
+    const status = String(inv.status || 'ACTIVE').toUpperCase();
+    if (status === 'VOIDED' || status === 'CANCELLED') continue;
+    if (isMemoVoucherType(inv.invoice_type) && Boolean(inv.is_converted)) continue;
+    if (allowedPartyIds && !allowedPartyIds.has(inv.party_id)) continue;
+    if (spNorm && (inv.salesperson_name || '').trim().toLowerCase() !== spNorm) continue;
+
+    const invDate = (inv.invoice_date || '').slice(0, 10);
+    if (fromDate && invDate && invDate < fromDate) continue;
+    if (toDate && invDate && invDate > toDate) continue;
+
+    const total = Math.max(0, Math.trunc(Number(inv.total_paise || 0)));
+    const paid = Math.max(0, Math.trunc(Number(inv.paid_amount_paise || 0)));
+    const bal = Math.max(
+      0,
+      Math.trunc(Number(inv.balance_amount_paise ?? Math.max(0, total - paid)))
+    );
+    if (bal <= 0) continue;
+
+    if (isMemoVoucherType(inv.invoice_type)) {
+      memoPending = memoPending.plus(bal);
+    } else {
+      taxPending = taxPending.plus(bal);
+    }
+  }
+
+  return {
+    taxInvoicePendingPaise: taxPending.toNumber(),
+    estimateMemoPendingPaise: memoPending.toNumber(),
+  };
+}

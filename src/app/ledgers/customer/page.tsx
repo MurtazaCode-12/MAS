@@ -1,8 +1,8 @@
 'use client';
 
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
   Calendar,
@@ -11,6 +11,7 @@ import {
   MessageCircle,
   Printer,
   RefreshCw,
+  Trash2,
   UserCheck,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -19,6 +20,7 @@ import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
 import { formatUserError } from '@/lib/format-user-error';
 import {
+  applyOfflineMemoDelete,
   cacheServerInvoicesForOffline,
   cacheServerPaymentsForOffline,
   getCachedParties,
@@ -30,12 +32,15 @@ import {
 } from '@/lib/offline-store';
 import {
   computeCustomerLedgerStatement,
+  computeSeparateVoucherPendingTotals,
   formatLedgerDateDDMMYY,
   isMemoVoucherType,
+  type CustomerLedgerTxRow,
   type LedgerInvoiceInput,
   type LedgerPartyInput,
   type LedgerPaymentInput,
 } from '@/lib/ledger-utils';
+import MemoPinModal from '@/components/MemoPinModal';
 import { printCustomerLedgerStatement } from '@/lib/print-dispatcher';
 import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
 import { downloadPdfBlob, generateLedgerPdfBlob } from '@/lib/print-pdf';
@@ -60,6 +65,7 @@ function getFyStartISO(): string {
 function CustomerLedgerContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const queryClient = useQueryClient();
   const { activeStore } = useTenantConfig();
   const storeId = activeStore?.id || INITIAL_MOCK_STORE.id;
 
@@ -72,6 +78,9 @@ function CustomerLedgerContent() {
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isSendingWa, setIsSendingWa] = useState(false);
+  const [focusedRowIdx, setFocusedRowIdx] = useState<number>(0);
+  const [selectedMemoIds, setSelectedMemoIds] = useState<Set<string>>(() => new Set());
+  const [deletePinOpen, setDeletePinOpen] = useState(false);
 
   const showBanner = (message: string, type: 'success' | 'error' = 'success') => {
     setActionBanner({ message, type });
@@ -272,7 +281,7 @@ function CustomerLedgerContent() {
     [selectedParties]
   );
 
-  const allInvoices = ledgerDataset?.invoices || [];
+  const allInvoices = useMemo(() => ledgerDataset?.invoices || [], [ledgerDataset?.invoices]);
 
   const scopedInvoices = useMemo(() => {
     if (voucherScope === 'ALL') return allInvoices;
@@ -293,6 +302,78 @@ function CustomerLedgerContent() {
       includeConvertedMemos: true,
     });
   }, [selectedParty, scopedInvoices, allInvoices, ledgerDataset?.payments, fromDate, toDate]);
+
+  const pendingSplit = useMemo(() => {
+    const allowedPartyIds = new Set(selectedParties.map((p) => p.id));
+    return computeSeparateVoucherPendingTotals({
+      invoices: allInvoices,
+      allowedPartyIds,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+    });
+  }, [allInvoices, selectedParties, fromDate, toDate]);
+
+  const isDeletableMemoRow = useCallback((row?: CustomerLedgerTxRow | null): boolean => {
+    return Boolean(row && row.invoiceId && row.voucherType === 'ESTIMATE_MEMO' && !row.isConvertedMemo);
+  }, []);
+
+  const deletableMemoIds = useMemo(
+    () => statement.rows.filter(isDeletableMemoRow).map((r) => r.invoiceId as string),
+    [statement.rows, isDeletableMemoRow]
+  );
+
+  useEffect(() => {
+    setSelectedMemoIds(new Set());
+    setFocusedRowIdx(0);
+  }, [selectedParty?.id, voucherScope, fromDate, toDate]);
+
+  useEffect(() => {
+    if (!selectedParty || deletePinOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (statement.rows.length === 0) return;
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedRowIdx((prev) => Math.min(statement.rows.length - 1, prev + 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedRowIdx((prev) => Math.max(0, prev - 1));
+      } else if (e.key === 'F3') {
+        e.preventDefault();
+        e.stopPropagation();
+        const row = statement.rows[focusedRowIdx];
+        if (!isDeletableMemoRow(row) || !row?.invoiceId) return;
+        setSelectedMemoIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(row.invoiceId!)) next.delete(row.invoiceId!);
+          else next.add(row.invoiceId!);
+          return next;
+        });
+      } else if (e.key === 'F1') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (deletableMemoIds.length === 0) return;
+        setSelectedMemoIds((prev) =>
+          prev.size === deletableMemoIds.length ? new Set() : new Set(deletableMemoIds)
+        );
+      } else if (e.key === 'Delete' && selectedMemoIds.size > 0) {
+        e.preventDefault();
+        setDeletePinOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    selectedParty,
+    deletePinOpen,
+    statement.rows,
+    focusedRowIdx,
+    isDeletableMemoRow,
+    deletableMemoIds,
+    selectedMemoIds.size,
+  ]);
 
   const multiPartySummary = useMemo(() => {
     const rows = selectedParties.map((p) => {
@@ -321,7 +402,7 @@ function CustomerLedgerContent() {
       totalCreditsPaise: rows.reduce((s, r) => s + r.totalCreditsPaise, 0),
       closingBalancePaise: rows.reduce((s, r) => s + r.closingBalancePaise, 0),
     };
-  }, [selectedParties, scopedInvoices, ledgerDataset?.payments, fromDate, toDate]);
+  }, [selectedParties, scopedInvoices, allInvoices, ledgerDataset?.payments, fromDate, toDate]);
 
   const activeTotals = selectedParty ? statement : multiPartySummary;
 
@@ -409,11 +490,11 @@ function CustomerLedgerContent() {
 
   const handlePrintStatement = async () => {
     if (selectedParty) {
-      const res = await printCustomerLedgerStatement(buildSingleLedgerPdfInput(), { format: 'A4' });
+      const res = await printCustomerLedgerStatement(buildSingleLedgerPdfInput(), { format: 'A5' });
       if (!res.ok) showBanner(res.error || 'Could not print customer statement.', 'error');
       return;
     }
-    const res = await printLedgerOrReportTable(buildMultiExportConfig());
+    const res = await printLedgerOrReportTable(buildMultiExportConfig(), 'A5');
     if (!res.ok) showBanner(res.error || 'Could not print customer ledger.', 'error');
   };
 
@@ -588,19 +669,34 @@ function CustomerLedgerContent() {
           />
         </div>
 
-        <div className="md:col-span-2 space-y-1">
+        <div className="md:col-span-3 space-y-1">
           <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
             Voucher Scope
           </label>
-          <select
-            value={voucherScope}
-            onChange={(e) => setVoucherScope(e.target.value as any)}
-            className="w-full h-[38px] px-3 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-medium text-[#0F172A] mas-focus-ring cursor-pointer"
-          >
-            <option value="ALL">All Bills (Tax + Memo)</option>
-            <option value="PAKKA_GST">Tax Invoices Only</option>
-            <option value="KACCHA_ESTIMATE">Estimate Memos Only</option>
-          </select>
+          <div className="inline-flex w-full rounded-[6px] border border-[#CBD5E1] bg-[#F8FAFC] p-0.5">
+            {([
+              { id: 'ALL', label: 'All' },
+              { id: 'PAKKA_GST', label: 'Tax Invoices' },
+              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memos' },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setVoucherScope(opt.id)}
+                className={`flex-1 h-[34px] px-2 rounded-[4px] text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  voucherScope === opt.id
+                    ? opt.id === 'PAKKA_GST'
+                      ? 'bg-[#2563EB] text-white'
+                      : opt.id === 'KACCHA_ESTIMATE'
+                      ? 'bg-[#334155] text-white'
+                      : 'bg-[#0F172A] text-white'
+                    : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="md:col-span-4 grid grid-cols-2 gap-2">
@@ -697,8 +793,8 @@ function CustomerLedgerContent() {
         </div>
       </div>
 
-      {/* 4 KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* KPI Cards (incl. Separate Tax Invoice vs Estimate Memo Pending) */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
             Opening Balance
@@ -746,6 +842,24 @@ function CustomerLedgerContent() {
             <span className="text-xs font-semibold">
               {activeTotals.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
             </span>
+          </div>
+        </div>
+
+        <div className="bg-[#EFF6FF]/60 border border-[#BFDBFE] rounded-[8px] px-4 py-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#1D4ED8]">
+            Tax Invoice Pending
+          </div>
+          <div className="text-[18px] font-bold font-mono tabular-nums text-[#1E3A8A] mt-1">
+            {formatINR(pendingSplit.taxInvoicePendingPaise)}
+          </div>
+        </div>
+
+        <div className="bg-[#F8FAFC] border border-[#CBD5E1] rounded-[8px] px-4 py-3">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+            Estimate Memo Pending
+          </div>
+          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
+            {formatINR(pendingSplit.estimateMemoPendingPaise)}
           </div>
         </div>
       </div>
@@ -817,9 +931,29 @@ function CustomerLedgerContent() {
           </div>
         ) : (
           <div className="overflow-x-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs">
+              <div className="text-[#475569] font-medium">
+                <span className="font-semibold text-[#0F172A]">Keyboard:</span>{' '}
+                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">↑/↓</kbd> Navigate &bull;{' '}
+                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F3</kbd> Toggle Memo &bull;{' '}
+                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F1</kbd> Select All Memos &bull;{' '}
+                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">Del</kbd> Delete Selected
+              </div>
+              {selectedMemoIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDeletePinOpen(true)}
+                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected ({selectedMemoIds.size})</span>
+                </button>
+              )}
+            </div>
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                  <th className="py-2.5 px-2 w-9 text-center">Sel</th>
                   <th className="py-2.5 px-3 w-28">Date</th>
                   <th className="py-2.5 px-3 w-36">Doc #</th>
                   <th className="py-2.5 px-3">Particulars</th>
@@ -830,6 +964,7 @@ function CustomerLedgerContent() {
               </thead>
               <tbody className="divide-y divide-[#E2E8F0] text-sm">
                 <tr className="bg-[#F8FAFC]/70 text-xs">
+                  <td className="py-2 px-2 text-center text-[#94A3B8]">—</td>
                   <td className="py-2 px-3 font-mono text-[#64748B]">{fromDate || 'Opening'}</td>
                   <td className="py-2 px-3 font-mono font-semibold text-[#475569]">B/F</td>
                   <td className="py-2 px-3 font-semibold text-[#0F172A]">Opening Balance</td>
@@ -845,16 +980,51 @@ function CustomerLedgerContent() {
 
                 {statement.rows.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-sm text-[#64748B]">
+                    <td colSpan={7} className="py-8 text-center text-sm text-[#64748B]">
                       No transactions in this period for {selectedParty.name}.
                     </td>
                   </tr>
                 ) : (
-                  statement.rows.map((row) => (
+                  statement.rows.map((row, rowIdx) => {
+                    const canDelete = isDeletableMemoRow(row);
+                    const isSelected = Boolean(row.invoiceId && selectedMemoIds.has(row.invoiceId));
+                    const isFocused = rowIdx === focusedRowIdx;
+                    const isTaxRow = row.voucherType === 'TAX_INVOICE';
+                    return (
                     <tr
                       key={row.id}
-                      className={`hover:bg-[#F8FAFC] transition-colors ${row.isConvertedMemo ? 'bg-[#F8FAFC]/60' : ''}`}
+                      onClick={() => setFocusedRowIdx(rowIdx)}
+                      className={`transition-colors ${
+                        isSelected
+                          ? 'bg-[#FEF2F2]/80'
+                          : row.isConvertedMemo
+                          ? 'bg-[#F8FAFC]/60'
+                          : isTaxRow
+                          ? 'bg-[#EFF6FF]/40 hover:bg-[#EFF6FF]/70'
+                          : 'hover:bg-[#F8FAFC]'
+                      } ${isFocused ? 'ring-2 ring-inset ring-[#2563EB]/60' : ''}`}
                     >
+                      <td className="py-2 px-2 text-center">
+                        {canDelete && row.invoiceId ? (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => {
+                              setFocusedRowIdx(rowIdx);
+                              setSelectedMemoIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.invoiceId!)) next.delete(row.invoiceId!);
+                                else next.add(row.invoiceId!);
+                                return next;
+                              });
+                            }}
+                            className="w-4 h-4 accent-[#DC2626] cursor-pointer"
+                            title="Select Estimate Memo for deletion (F3)"
+                          />
+                        ) : (
+                          <span className="text-[11px] text-[#CBD5E1]">—</span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 font-mono text-xs text-[#475569]">
                         {formatLedgerDateDDMMYY(row.date)}
                       </td>
@@ -918,11 +1088,12 @@ function CustomerLedgerContent() {
                         </span>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
 
                 <tr className="bg-[#F8FAFC] border-t-2 border-[#E2E8F0] font-bold">
-                  <td colSpan={3} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
+                  <td colSpan={4} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
                     Period Totals &amp; Closing Balance
                   </td>
                   <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
@@ -943,6 +1114,61 @@ function CustomerLedgerContent() {
           </div>
         )}
       </div>
+      <MemoPinModal
+        open={deletePinOpen}
+        action="delete"
+        memoLabel={`${selectedMemoIds.size} Estimate Memo${selectedMemoIds.size === 1 ? '' : 's'}`}
+        storeId={storeId}
+        storedHash={activeStore?.id === storeId ? activeStore.memo_delete_pin_hash ?? null : null}
+        isLegacyDeleteBcrypt={
+          activeStore?.id === storeId ? Boolean(activeStore.is_legacy_delete_bcrypt) : false
+        }
+        onClose={() => setDeletePinOpen(false)}
+        onVerified={async ({ rawPin, pinHash, deferredToServerBcrypt }) => {
+          const idsToDelete = Array.from(selectedMemoIds);
+          const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+          let deletedCount = 0;
+
+          for (const invId of idsToDelete) {
+            const matchedRow = statement.rows.find((r) => r.invoiceId === invId);
+            if (isOnline && isSupabaseConfigured() && supabase) {
+              const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
+                p_store_id: storeId,
+                p_invoice_id: invId,
+                p_approval_pin: deferredToServerBcrypt ? rawPin : null,
+                p_reason: 'Deleted from Customer Ledger with Delete Memo PIN',
+                p_delete_pin_hash: deferredToServerBcrypt ? null : pinHash,
+              });
+              if (error) {
+                throw new Error(formatUserError(error).message);
+              }
+              if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+                throw new Error((data as any).message || 'Delete Memo PIN rejected.');
+              }
+              deletedCount += 1;
+            } else {
+              await applyOfflineMemoDelete({
+                storeId,
+                invoiceId: invId,
+                invoiceNumber: matchedRow?.docNumber,
+                reason: 'Deleted from Customer Ledger (Offline)',
+                deletePinHash: pinHash,
+              });
+              deletedCount += 1;
+            }
+          }
+
+          setDeletePinOpen(false);
+          setSelectedMemoIds(new Set());
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['customer-ledger'] }),
+            queryClient.invalidateQueries({ queryKey: ['invoices'] }),
+            queryClient.invalidateQueries({ queryKey: ['parties'] }),
+            queryClient.invalidateQueries({ queryKey: ['products'] }),
+          ]);
+          showBanner(`Deleted ${deletedCount} Estimate Memo${deletedCount === 1 ? '' : 's'} cleanly.`);
+        }}
+      />
     </div>
   );
 }

@@ -59,18 +59,19 @@ export const invoiceItemPayloadSchema = z
     conversion_multiplier: z.number().finite().gt(0).optional(),
     product_name: z.string().trim().min(1, 'Product name is required'),
     quantity_billed: z.number().finite().gt(0, 'Item quantity must be greater than 0'),
-    unit_rate_paise: z.number().finite().min(0, 'Item rate cannot be negative'),
+    unit_rate_paise: z.number().finite(),
+    is_return: z.boolean().optional(),
     discount_type: z.enum(['PERCENT', 'FLAT']).optional().default('PERCENT'),
     discount_value: z.number().finite().min(0, 'Discount cannot be negative').optional().default(0),
     discount_percent: z.number().finite().min(0, 'Discount % cannot be negative').max(100, 'Discount % cannot exceed 100%').optional().default(0),
     discount_amount_paise: z.number().finite().min(0).optional().default(0),
     discount_paise: z.number().finite().min(0).optional().default(0),
-    taxable_value_paise: z.number().finite().min(0).optional().default(0),
+    taxable_value_paise: z.number().finite().optional().default(0),
     gst_rate: z.number().finite().min(0, 'GST rate cannot be negative').max(100),
     cgst_paise: z.number().finite().min(0),
     sgst_paise: z.number().finite().min(0),
     igst_paise: z.number().finite().min(0),
-    total_item_paise: z.number().finite().min(0),
+    total_item_paise: z.number().finite(),
   })
   .superRefine((item, ctx) => {
     if (item.discount_type === 'PERCENT' && (item.discount_value < 0 || item.discount_value > 100)) {
@@ -90,7 +91,7 @@ export const invoicePayloadSchema = z
     invoice_type: z.enum(['PAKKA_GST', 'KACCHA_ESTIMATE']),
     invoice_date: z.string().trim().min(8, 'Valid invoice date is required'),
     payment_mode: z.enum(['CASH', 'UPI', 'CREDIT', 'BANK_TRANSFER']),
-    grand_total_paise: z.number().finite().min(0, 'Bill total cannot be negative'),
+    grand_total_paise: z.number().finite(),
     paid_amount_paise: z.number().finite().min(0, 'Paid amount cannot be negative'),
     freight_gst_rate: z.coerce.number().finite().min(0).max(100).optional().default(0),
     transport_gst_rate: z.coerce.number().finite().min(0).max(100).optional().default(0),
@@ -102,7 +103,7 @@ export const invoicePayloadSchema = z
     items: z.array(invoiceItemPayloadSchema).min(1, 'At least 1 line item is required before saving.'),
   })
   .superRefine((val, ctx) => {
-    if (val.paid_amount_paise > val.grand_total_paise) {
+    if (val.paid_amount_paise > Math.max(0, val.grand_total_paise)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['paid_amount_paise'],

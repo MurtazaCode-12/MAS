@@ -399,7 +399,10 @@ export type SyncQueueEntityType =
   | 'product_size'
   | 'product_variant'
   | 'invoice'
-  | 'receipt_voucher';
+  | 'invoice_update'
+  | 'invoice_delete'
+  | 'receipt_voucher'
+  | 'b2b_document';
 
 export type SyncQueueStatus = 'pending' | 'failed';
 
@@ -533,10 +536,15 @@ interface MASDatabase extends DBSchema {
     value: LocalBackupRecord;
     indexes: { 'by-store': string; 'by-created': string };
   };
+  b2b_documents: {
+    key: string;
+    value: Record<string, any>;
+    indexes: { 'by-store': string; 'by-type': string };
+  };
 }
 
 const DB_NAME = 'mas_accounting_offline_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 let dbPromise: Promise<IDBPDatabase<MASDatabase>> | null = null;
 
@@ -620,6 +628,13 @@ export async function getDB(): Promise<IDBPDatabase<MASDatabase>> {
           lbStore.createIndex('by-store', 'store_id');
           lbStore.createIndex('by-created', 'created_at');
         }
+
+        // v4: Non-posting B2B Documents (Quotations, Proforma, PO, Customer PO)
+        if (!db.objectStoreNames.contains('b2b_documents')) {
+          const b2bStore = db.createObjectStore('b2b_documents', { keyPath: 'id' });
+          b2bStore.createIndex('by-store', 'store_id');
+          b2bStore.createIndex('by-type', 'doc_type');
+        }
       },
     });
   }
@@ -662,7 +677,10 @@ export const SYNC_DEPENDENCY_ORDER: Record<SyncQueueEntityType, number> = {
   product_size: 4,
   product_variant: 4,
   invoice: 5,
-  receipt_voucher: 6,
+  invoice_update: 6,
+  invoice_delete: 7,
+  receipt_voucher: 8,
+  b2b_document: 9,
 };
 
 export const OFFLINE_AUTH_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
@@ -1385,6 +1403,7 @@ export function sanitizeProductPayload(
     current_stock_base_qty: stockQty,
     mrp_paise: mrpPaise,
     mrp_discount_percent: mrpDiscountPercent,
+    list_price_paise: Math.max(0, sanitizePaise(product?.list_price_paise)),
     taxable_rate_paise: taxablePaise,
     memo_rate_paise: memoPaise,
     last_purchase_cost_paise: lastPurchaseCostPaise,
@@ -1465,6 +1484,14 @@ export function sanitizeVariantPayload(
     gst_rate: gstRate,
     mrp_paise: mrpPaise,
     mrp_discount_percent: mrpDiscountPercent,
+    list_price_paise: Math.max(
+      0,
+      sanitizePaise(
+        isFiniteNumericInput(variant?.list_price_paise)
+          ? variant.list_price_paise
+          : parentProduct?.list_price_paise
+      )
+    ),
     purchase_rate_paise: purchasePaise,
     taxable_rate_paise: taxablePaise,
     memo_rate_paise: memoPaise,
@@ -2544,6 +2571,64 @@ async function upsertQueueItemToSupabase(
       return await syncOfflineInvoicePayload(item.store_id, healedPayload, localId);
     }
 
+    if (item.entity_type === 'invoice_update') {
+      const healedPayload = sanitizeInvoiceSyncPayload(
+        {
+          ...(item.payload || {}),
+          invoice_id: item.payload?.invoice_id || item.entity_id,
+          id: item.payload?.id || item.entity_id,
+        },
+        item.store_id
+      );
+      delete healedPayload.modify_pin;
+      const { data, error } = await supabase
+        .rpc('update_invoice_atomic', {
+          p_payload: healedPayload,
+        })
+        .abortSignal(timeout.signal);
+      if (error) {
+        logMasSyncError('invoice_update', healedPayload.invoice_number || item.entity_id, error);
+        throw error;
+      }
+      if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+        throw new Error((data as any).message || 'Failed syncing modified memo.');
+      }
+      return {
+        local_id: item.entity_id,
+        idempotency_key: item.entity_id,
+        invoice_id: (data as any)?.invoice_id || item.entity_id,
+        server_invoice_number: (data as any)?.invoice_number || healedPayload.invoice_number || item.entity_id,
+      };
+    }
+
+    if (item.entity_type === 'invoice_delete') {
+      const cleanDeleteHash = String(item.payload?.delete_pin_hash || '').trim() || null;
+      const cleanReason =
+        String(item.payload?.reason || '').trim() || 'Deleted offline with Delete Memo PIN';
+      const { data, error } = await supabase
+        .rpc('delete_invoice_with_pin_atomic', {
+          p_store_id: item.store_id,
+          p_invoice_id: item.payload?.invoice_id || item.entity_id,
+          p_approval_pin: null,
+          p_reason: cleanReason,
+          p_delete_pin_hash: cleanDeleteHash,
+        })
+        .abortSignal(timeout.signal);
+      if (error) {
+        logMasSyncError('invoice_delete', item.entity_label || item.entity_id, error);
+        throw error;
+      }
+      if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+        throw new Error((data as any).message || 'Failed syncing deleted memo.');
+      }
+      return {
+        local_id: item.entity_id,
+        idempotency_key: item.entity_id,
+        invoice_id: item.entity_id,
+        server_invoice_number: String(item.payload?.invoice_number || item.entity_label || item.entity_id),
+      };
+    }
+
     if (item.entity_type === 'receipt_voucher') {
       const { data, error } = await supabase
         .rpc('save_receipt_voucher_atomic', {
@@ -2556,6 +2641,25 @@ async function upsertQueueItemToSupabase(
       if (error) throw error;
       if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
         throw new Error((data as any).message || 'Failed syncing receipt voucher.');
+      }
+      return;
+    }
+
+    if (item.entity_type === 'b2b_document') {
+      const { data, error } = await supabase
+        .rpc('save_b2b_document_atomic', {
+          p_payload: {
+            ...(item.payload || {}),
+            store_id: item.store_id,
+          },
+        })
+        .abortSignal(timeout.signal);
+      if (error) {
+        logMasSyncError('b2b_document', item.entity_label || item.entity_id, error);
+        throw error;
+      }
+      if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+        throw new Error((data as any).message || 'Failed syncing B2B document.');
       }
       return;
     }
@@ -2705,7 +2809,11 @@ async function runFlushPendingSyncQueueInternal(
       synced++;
       if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
         syncedParties++;
-      } else if (item.entity_type === 'invoice') {
+      } else if (
+        item.entity_type === 'invoice' ||
+        item.entity_type === 'invoice_update' ||
+        item.entity_type === 'invoice_delete'
+      ) {
         syncedInvoices++;
         if (res) syncedInvoiceSummaries.push(res);
       } else {
@@ -4548,4 +4656,253 @@ export async function queueOrSaveReceiptVoucher(payload: {
     total_discount_paise: totalDisc,
     excess_on_account_paise: excess,
   };
+}
+
+/**
+ * Pure builder for offline memo modify queue payload (zero plaintext PINs).
+ */
+export function buildOfflineMemoUpdateQueuePayload(params: {
+  storeId: string;
+  invoiceId: string;
+  rawPayload: Record<string, any>;
+  modifyPinHash: string;
+}): Record<string, any> {
+  const sanitized = sanitizeInvoiceSyncPayload(
+    {
+      ...(params.rawPayload || {}),
+      invoice_id: params.invoiceId,
+      id: params.invoiceId,
+      modify_pin_hash: String(params.modifyPinHash || '').trim(),
+    },
+    params.storeId
+  );
+  delete sanitized.modify_pin;
+  delete sanitized.approval_pin;
+  return sanitized;
+}
+
+/**
+ * Pure builder for offline memo delete queue payload (zero plaintext PINs).
+ */
+export function buildOfflineMemoDeleteQueuePayload(params: {
+  storeId: string;
+  invoiceId: string;
+  invoiceNumber?: string;
+  reason?: string;
+  deletePinHash: string;
+}): Record<string, any> {
+  return {
+    store_id: params.storeId,
+    invoice_id: params.invoiceId,
+    invoice_number: params.invoiceNumber || undefined,
+    delete_pin_hash: String(params.deletePinHash || '').trim(),
+    reason: String(params.reason || '').trim() || 'Deleted offline with Delete Memo PIN',
+  };
+}
+
+/**
+ * Applies a PIN-verified Estimate Memo edit locally in IndexedDB and queues
+ * `invoice_update` for server sync upon reconnect (never storing plaintext PINs).
+ */
+export async function applyOfflineMemoUpdate(params: {
+  storeId: string;
+  invoiceId: string;
+  payload: Record<string, any>;
+  modifyPinHash: string;
+}): Promise<void> {
+  const db = await getDB();
+  const cleanPayload = buildOfflineMemoUpdateQueuePayload({
+    storeId: params.storeId,
+    invoiceId: params.invoiceId,
+    rawPayload: params.payload,
+    modifyPinHash: params.modifyPinHash,
+  });
+  const nowIso = new Date().toISOString();
+
+  const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
+  if (existingCached) {
+    await db.put('cached_invoices', {
+      ...existingCached,
+      party_id: cleanPayload.party_id ?? existingCached.party_id,
+      invoice_date: cleanPayload.invoice_date || existingCached.invoice_date,
+      payment_mode: cleanPayload.payment_mode || existingCached.payment_mode,
+      subtotal_paise: cleanPayload.subtotal_paise,
+      additional_discount_type: cleanPayload.additional_discount_type,
+      additional_discount_value: cleanPayload.additional_discount_value,
+      additional_discount_paise: cleanPayload.additional_discount_paise,
+      freight_charges_paise: cleanPayload.freight_charges_paise,
+      transport_charges_paise: cleanPayload.transport_charges_paise,
+      packing_charges_paise: cleanPayload.packing_charges_paise,
+      transport_name: cleanPayload.transport_name,
+      transporter_name: cleanPayload.transporter_name,
+      packed_by: cleanPayload.packed_by,
+      notes: cleanPayload.notes,
+      total_paise: cleanPayload.total_paise,
+      grand_total_paise: cleanPayload.grand_total_paise,
+      paid_amount_paise: cleanPayload.paid_amount_paise,
+      balance_amount_paise: cleanPayload.balance_amount_paise,
+      payment_status: cleanPayload.payment_status,
+      invoice_items: cleanPayload.items || existingCached.invoice_items,
+      updated_at: nowIso,
+    });
+  }
+
+  await db.put('pending_sync_queue', {
+    queue_id: `invoice_update:${params.invoiceId}`,
+    store_id: params.storeId,
+    entity_type: 'invoice_update',
+    entity_id: params.invoiceId,
+    entity_label: `${cleanPayload.invoice_number || params.invoiceId} (Modified)`,
+    payload: cleanPayload,
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  emitMasterQueueUpdated({ storeId: params.storeId, action: 'enqueued_invoice_update' });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { invoiceId: params.invoiceId } }));
+    window.dispatchEvent(
+      new CustomEvent('mas-financial-invalidated', {
+        detail: { source: 'OFFLINE_MEMO_UPDATE', timestamp: Date.now() },
+      })
+    );
+  }
+}
+
+/**
+ * Applies a PIN-verified Estimate Memo deletion locally in IndexedDB and queues
+ * `invoice_delete` for server sync upon reconnect (never storing plaintext PINs).
+ */
+export async function applyOfflineMemoDelete(params: {
+  storeId: string;
+  invoiceId: string;
+  invoiceNumber?: string;
+  reason?: string;
+  deletePinHash: string;
+}): Promise<void> {
+  const db = await getDB();
+  const nowIso = new Date().toISOString();
+
+  const offlineRec = await db.get('offline_invoices', params.invoiceId).catch(() => undefined);
+  if (offlineRec) {
+    await db.delete('offline_invoices', params.invoiceId).catch(() => undefined);
+    const idem = offlineRec.payload?.idempotency_key || params.invoiceId;
+    await db.delete('pending_sync_queue', `invoice:${idem}`).catch(() => undefined);
+    emitMasterQueueUpdated({ storeId: params.storeId, action: 'deleted_offline_memo' });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { invoiceId: params.invoiceId } }));
+    }
+    return;
+  }
+
+  const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
+  if (existingCached) {
+    await db.put('cached_invoices', {
+      ...existingCached,
+      status: 'CANCELLED',
+      voided_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  const cleanPayload = buildOfflineMemoDeleteQueuePayload(params);
+  await db.delete('pending_sync_queue', `invoice_update:${params.invoiceId}`).catch(() => undefined);
+  await db.put('pending_sync_queue', {
+    queue_id: `invoice_delete:${params.invoiceId}`,
+    store_id: params.storeId,
+    entity_type: 'invoice_delete',
+    entity_id: params.invoiceId,
+    entity_label: `${params.invoiceNumber || params.invoiceId} (Deleted)`,
+    payload: cleanPayload,
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  emitMasterQueueUpdated({ storeId: params.storeId, action: 'enqueued_invoice_delete' });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { invoiceId: params.invoiceId } }));
+    window.dispatchEvent(
+      new CustomEvent('mas-financial-invalidated', {
+        detail: { source: 'OFFLINE_MEMO_DELETE', timestamp: Date.now() },
+      })
+    );
+  }
+}
+
+export async function getCachedB2BDocuments(
+  storeId: string,
+  docType?: string
+): Promise<Array<Record<string, any>>> {
+  if (!storeId || typeof window === 'undefined') return [];
+  const db = await getDB();
+  const rows = await db.getAllFromIndex('b2b_documents', 'by-store', storeId);
+  return rows
+    .filter((r) => !docType || r.doc_type === docType)
+    .sort((a, b) => String(b.doc_date || '').localeCompare(String(a.doc_date || '')) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
+}
+
+export async function saveCachedB2BDocuments(
+  docs: Array<Record<string, any>>
+): Promise<void> {
+  if (typeof window === 'undefined' || !Array.isArray(docs) || docs.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction('b2b_documents', 'readwrite');
+  for (const doc of docs) {
+    if (doc?.id) {
+      await tx.store.put(doc);
+    }
+  }
+  await tx.done;
+}
+
+export async function queueOfflineB2BDocument(
+  storeId: string,
+  docPayload: Record<string, any>
+): Promise<void> {
+  assertMasterWriteAllowed(storeId);
+  const db = await getDB();
+  const nowIso = new Date().toISOString();
+  const docId = isValidUUID(docPayload.id) ? docPayload.id : generateUUID();
+  const idempotencyKey = isValidUUID(docPayload.idempotency_key)
+    ? docPayload.idempotency_key
+    : generateUUID();
+  const docNumber = String(docPayload.doc_number || `OFFLINE-${docPayload.doc_type || 'DOC'}`).trim();
+
+  const cachedDoc = {
+    ...docPayload,
+    id: docId,
+    store_id: storeId,
+    doc_number: docNumber,
+    idempotency_key: idempotencyKey,
+    sync_status: 'PENDING',
+    updated_at: nowIso,
+    created_at: docPayload.created_at || nowIso,
+  };
+  await db.put('b2b_documents', cachedDoc);
+
+  await db.put('pending_sync_queue', {
+    queue_id: `b2b_document:${idempotencyKey}`,
+    store_id: storeId,
+    entity_type: 'b2b_document',
+    entity_id: idempotencyKey,
+    entity_label: `${docNumber} (${docPayload.party_name || 'Party'})`,
+    payload: {
+      ...docPayload,
+      store_id: storeId,
+      idempotency_key: idempotencyKey,
+    },
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  emitMasterQueueUpdated({ storeId, action: 'enqueued_b2b_document' });
 }

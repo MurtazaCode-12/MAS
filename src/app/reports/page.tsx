@@ -19,9 +19,10 @@ import {
   Clock
 } from 'lucide-react';
 import { formatINR } from '@/lib/money';
+import { aggregateCollectionsByPeriod } from '@/lib/collections-math';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useTenantConfig } from '@/context/TenantConfigContext';
-import { getCachedServerInvoicesForOffline } from '@/lib/offline-store';
+import { getCachedServerInvoicesForOffline, getCachedServerPaymentsForOffline } from '@/lib/offline-store';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import RestrictedAccessView from '@/components/layout/RestrictedAccessView';
 import ActiveFilterChips, { FilterChipItem } from '@/components/ui/ActiveFilterChips';
@@ -71,12 +72,15 @@ function ReportsPageContent() {
   const { activeStore } = useTenantConfig();
   const activeStoreId = activeStore?.id || '';
   const [invoices, setInvoices] = useState<any[]>([]);
+  const [billPayments, setBillPayments] = useState<any[]>([]);
+  const [receiptVouchers, setReceiptVouchers] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
 
     const mapInvoiceRow = (inv: any) => ({
+      id: inv.id,
       invoice_date: inv.invoice_date,
       invoice_type: inv.invoice_type,
       invoice_number: inv.invoice_number,
@@ -107,41 +111,79 @@ function ReportsPageContent() {
 
     async function fetchInvoices() {
       if (!activeStoreId) {
-        if (!cancelled) setInvoices([]);
+        if (!cancelled) {
+          setInvoices([]);
+          setBillPayments([]);
+          setReceiptVouchers([]);
+        }
         return;
       }
       setIsLoading(true);
       try {
         if (isSupabaseConfigured() && supabase && (typeof navigator === 'undefined' || navigator.onLine)) {
-          const { data, error } = await supabase
-            .from('invoices')
-            .select('*, invoice_items(*)')
-            .eq('store_id', activeStoreId)
-            .neq('status', 'CANCELLED')
-            .neq('status', 'VOIDED')
-            .or('is_converted.is.null,is_converted.eq.false')
-            .order('invoice_date', { ascending: false });
+          const [invRes, payRes, rvRes] = await Promise.all([
+            supabase
+              .from('invoices')
+              .select('*, invoice_items(*)')
+              .eq('store_id', activeStoreId)
+              .neq('status', 'CANCELLED')
+              .neq('status', 'VOIDED')
+              .or('is_converted.is.null,is_converted.eq.false')
+              .order('invoice_date', { ascending: false }),
+            supabase
+              .from('bill_payments')
+              .select('id, invoice_id, receipt_id, payment_date, amount_paise, status')
+              .eq('store_id', activeStoreId)
+              .order('payment_date', { ascending: false }),
+            supabase
+              .from('receipt_vouchers')
+              .select('id, receipt_date, total_amount_paise, on_account_paise, status')
+              .eq('store_id', activeStoreId)
+              .order('receipt_date', { ascending: false }),
+          ]);
 
-          if (!error && Array.isArray(data)) {
-            if (!cancelled) setInvoices(data.map(mapInvoiceRow));
+          if (!invRes.error && Array.isArray(invRes.data)) {
+            if (!cancelled) {
+              setInvoices(invRes.data.map(mapInvoiceRow));
+              setBillPayments(Array.isArray(payRes.data) ? payRes.data : []);
+              setReceiptVouchers(Array.isArray(rvRes.data) ? rvRes.data : []);
+            }
             return;
           }
         }
-        const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+        const [cached, cachedPayments] = await Promise.all([
+          getCachedServerInvoicesForOffline(activeStoreId),
+          getCachedServerPaymentsForOffline(activeStoreId),
+        ]);
         const filteredCached = (cached || []).filter(
           (inv: any) => inv.status !== 'CANCELLED' && inv.status !== 'VOIDED' && !inv.is_converted
         );
-        if (!cancelled) setInvoices(filteredCached.map(mapInvoiceRow));
+        if (!cancelled) {
+          setInvoices(filteredCached.map(mapInvoiceRow));
+          setBillPayments(cachedPayments || []);
+          setReceiptVouchers([]);
+        }
       } catch (e) {
         console.warn('Could not fetch invoices from Supabase, using offline cache:', e);
         try {
-          const cached = await getCachedServerInvoicesForOffline(activeStoreId);
+          const [cached, cachedPayments] = await Promise.all([
+            getCachedServerInvoicesForOffline(activeStoreId),
+            getCachedServerPaymentsForOffline(activeStoreId),
+          ]);
           const filteredCached = (cached || []).filter(
             (inv: any) => inv.status !== 'CANCELLED' && inv.status !== 'VOIDED' && !inv.is_converted
           );
-          if (!cancelled) setInvoices(filteredCached.map(mapInvoiceRow));
+          if (!cancelled) {
+            setInvoices(filteredCached.map(mapInvoiceRow));
+            setBillPayments(cachedPayments || []);
+            setReceiptVouchers([]);
+          }
         } catch {
-          if (!cancelled) setInvoices([]);
+          if (!cancelled) {
+            setInvoices([]);
+            setBillPayments([]);
+            setReceiptVouchers([]);
+          }
         }
       } finally {
         if (!cancelled) setIsLoading(false);
@@ -163,25 +205,38 @@ function ReportsPageContent() {
     });
   }, [invoices, voucherTypeFilter]);
 
+  // Collections strictly aggregated by receipt/payment date (not invoice_date)
+  const collectionsByPeriod = useMemo(() => {
+    return aggregateCollectionsByPeriod({
+      invoices,
+      billPayments,
+      receiptVouchers,
+      granularity,
+      voucherTypeFilter,
+    });
+  }, [invoices, billPayments, receiptVouchers, granularity, voucherTypeFilter]);
+
   // Aggregate Sales (Day-wise / Month-wise)
   const salesRows: SalesRow[] = useMemo(() => {
     const map = new Map<string, SalesRow>();
 
+    const emptyRow = (period: string): SalesRow => ({
+      period,
+      billCount: 0,
+      taxInvoiceCount: 0,
+      estimateCount: 0,
+      subtotalPaise: 0,
+      discountPaise: 0,
+      freightTransportPaise: 0,
+      gstPaise: 0,
+      totalPaise: 0,
+      paidPaise: 0,
+      balancePaise: 0,
+    });
+
     for (const inv of filteredInvoices) {
       const key = granularity === 'DAY' ? inv.invoice_date : inv.invoice_date.slice(0, 7);
-      const existing = map.get(key) || {
-        period: key,
-        billCount: 0,
-        taxInvoiceCount: 0,
-        estimateCount: 0,
-        subtotalPaise: 0,
-        discountPaise: 0,
-        freightTransportPaise: 0,
-        gstPaise: 0,
-        totalPaise: 0,
-        paidPaise: 0,
-        balancePaise: 0,
-      };
+      const existing = map.get(key) || emptyRow(key);
 
       existing.billCount += 1;
       if (inv.invoice_type === 'PAKKA_GST') existing.taxInvoiceCount += 1;
@@ -192,14 +247,19 @@ function ReportsPageContent() {
       existing.freightTransportPaise += (inv.freight_charges_paise || 0) + (inv.transport_charges_paise || 0);
       existing.gstPaise += (inv.cgst_paise || 0) + (inv.sgst_paise || 0) + (inv.igst_paise || 0);
       existing.totalPaise += inv.total_paise || 0;
-      existing.paidPaise += inv.paid_amount_paise || 0;
       existing.balancePaise += inv.balance_amount_paise || 0;
 
       map.set(key, existing);
     }
 
+    collectionsByPeriod.forEach((collectedPaise, periodKey) => {
+      const existing = map.get(periodKey) || emptyRow(periodKey);
+      existing.paidPaise = collectedPaise;
+      map.set(periodKey, existing);
+    });
+
     return Array.from(map.values()).sort((a, b) => b.period.localeCompare(a.period));
-  }, [filteredInvoices, granularity]);
+  }, [filteredInvoices, granularity, collectionsByPeriod]);
 
   // Aggregate Product Sales (Day-wise / Month-wise)
   const productRows: ProductSalesRow[] = useMemo(() => {

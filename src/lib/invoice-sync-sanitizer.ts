@@ -101,23 +101,23 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     const unitCode = String(it?.unit || it?.uom_code || it?.uom || 'PCS').trim().toUpperCase() || 'PCS';
     const qty = Math.max(0, toFiniteNum(it?.quantity_billed ?? it?.quantity ?? it?.qty, 1)) || 1;
     const multiplier = Math.max(0.0001, toFiniteNum(it?.conversion_multiplier, 1));
-    const unitRatePaise = Math.max(
-      0,
-      toFiniteInt(it?.unit_rate_paise ?? it?.rate_paise ?? it?.taxable_rate_paise, 0)
+    const unitRatePaise = toFiniteInt(
+      it?.unit_rate_paise ?? it?.rate_paise ?? it?.taxable_rate_paise,
+      0
     );
+    const isReturn = unitRatePaise < 0;
     const grossLine = Math.round(qty * unitRatePaise);
-    const discPaise = Math.max(
-      0,
-      toFiniteInt(it?.discount_amount_paise ?? it?.discount_paise, 0)
+    const discPaise = isReturn
+      ? 0
+      : Math.max(0, toFiniteInt(it?.discount_amount_paise ?? it?.discount_paise, 0));
+    const fallbackLineNet = isReturn ? grossLine : Math.max(0, grossLine - discPaise);
+    const lineTotalPaise = toFiniteInt(
+      it?.total_item_paise ?? it?.line_total_paise ?? it?.total_paise,
+      fallbackLineNet
     );
-    const fallbackLineNet = Math.max(0, grossLine - discPaise);
-    const lineTotalPaise = Math.max(
-      0,
-      toFiniteInt(it?.total_item_paise ?? it?.line_total_paise ?? it?.total_paise, fallbackLineNet)
-    );
-    const taxableValPaise = Math.max(
-      0,
-      toFiniteInt(it?.taxable_value_paise ?? it?.taxable_paise, lineTotalPaise)
+    const taxableValPaise = toFiniteInt(
+      it?.taxable_value_paise ?? it?.taxable_paise,
+      lineTotalPaise
     );
     const gstRate = isTax ? Math.max(0, toFiniteNum(it?.gst_rate ?? it?.tax_rate, 0)) : 0;
     const cgst = isTax ? Math.max(0, toFiniteInt(it?.cgst_paise, 0)) : 0;
@@ -143,7 +143,8 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
       quantity_billed: qty,
       unit_rate_paise: unitRatePaise,
       rate_paise: unitRatePaise,
-      taxable_rate_paise: Math.max(0, toFiniteInt(it?.taxable_rate_paise, unitRatePaise)),
+      is_return: isReturn,
+      taxable_rate_paise: toFiniteInt(it?.taxable_rate_paise, unitRatePaise),
       discount_type: String(it?.discount_type || '').trim().toUpperCase() === 'FLAT' ? 'FLAT' : 'PERCENT',
       discount_value: discVal,
       discount_percent: discPct,
@@ -165,14 +166,11 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
   });
 
   const computedItemsSubtotal = sanitizedItems.reduce(
-    (sum: number, it: Record<string, any>) => sum + Math.max(0, toFiniteInt(it.total_item_paise, 0)),
+    (sum: number, it: Record<string, any>) => sum + toFiniteInt(it.total_item_paise, 0),
     0
   );
 
-  const subtotalPaise = Math.max(
-    0,
-    toFiniteInt(raw.subtotal_paise, computedItemsSubtotal)
-  );
+  const subtotalPaise = toFiniteInt(raw.subtotal_paise, computedItemsSubtotal);
   const additionalDiscPaise = Math.max(
     0,
     toFiniteInt(
@@ -216,17 +214,15 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     ? Math.max(0, toFiniteInt(raw.taxable_value_paise ?? raw.taxable_paise ?? raw.taxable_amount_paise, subtotalPaise))
     : 0;
 
-  const fallbackTotal = Math.max(
-    0,
-    (isTax ? taxableValuePaise + taxPaise : Math.max(0, computedItemsSubtotal - additionalDiscPaise)) +
-      packingChargesPaise +
-      handlingChargesPaise +
-      freightChargesPaise +
-      transportChargesPaise
-  );
-  const grandTotalPaise = Math.max(
-    0,
-    toFiniteInt(raw.grand_total_paise ?? raw.total_paise, fallbackTotal)
+  const fallbackTotal =
+    (isTax ? taxableValuePaise + taxPaise : computedItemsSubtotal - additionalDiscPaise) +
+    packingChargesPaise +
+    handlingChargesPaise +
+    freightChargesPaise +
+    transportChargesPaise;
+  const grandTotalPaise = toFiniteInt(
+    raw.grand_total_paise ?? raw.total_paise,
+    fallbackTotal
   );
 
   const rawPaid = Math.max(
@@ -284,8 +280,19 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     freight_charges_paise: freightChargesPaise,
     freight_paise: freightChargesPaise,
     freight_gst_rate: freightGstRate,
+    freight_gst_percent: isTax ? freightGstRate : 0,
     freight_gst_paise: freightGstPaise,
     freight_tax_paise: freightGstPaise,
+    bill_to_address: String(raw.bill_to_address || '').trim() || null,
+    ship_to_address: String(raw.ship_to_address || '').trim() || null,
+    eway_bill_no: String(raw.eway_bill_no || raw.eway_bill_number || '').trim() || null,
+    terms_conditions: String(raw.terms_conditions || '').trim() || null,
+    show_stamp_signature: typeof raw.show_stamp_signature === 'boolean' ? raw.show_stamp_signature : true,
+    customer_po_no: String(raw.customer_po_no || '').trim() || null,
+    customer_po_date: String(raw.customer_po_date || '').trim().slice(0, 10) || null,
+    source_b2b_document_id: isValidPgUuid(raw.source_b2b_document_id)
+      ? raw.source_b2b_document_id.trim()
+      : null,
     transport_charges_paise: transportChargesPaise,
     transport_gst_rate: transportGstRate,
     transport_gst_paise: transportGstPaise,

@@ -40,6 +40,7 @@ import {
 import { formatUserError } from '@/lib/format-user-error';
 import HotkeysHelpModal from '@/components/modals/HotkeysHelpModal';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import { useProfileConfig } from '@/hooks/useProfileConfig';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { normalizeAppPath } from '@/lib/route-path';
 import { useAuth } from '@/context/AuthContext';
@@ -49,9 +50,14 @@ import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import { FeatureKey, ModularPermissionKey } from '@/lib/rbac';
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': 'Billing',
+  '/': 'Home',
+  '/billing': 'Billing',
   '/cash-entry': 'Cash Entry',
   '/invoices': 'All Bills & Memos',
+  '/documents/quotations': 'Quotations',
+  '/documents/proforma': 'Proforma Invoices',
+  '/documents/purchase-orders': 'Purchase Orders',
+  '/documents/customer-pos': 'Received Customer POs',
   '/customers': 'Parties',
   '/products': 'Items & Stock Matrix',
   '/daybook': 'Day Book',
@@ -115,6 +121,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const { user, profile, isSuperAdmin, isAuthInitialized, isLoading: authLoading, isProfileLoading, signOut } = useAuth();
   const { activeStore, storesList, switchActiveStore, isStockTrackingEnabled, hasFeature, isModuleEnabled, isReadOnlyLicense } =
     useTenantConfig();
+  const { enable_b2b_documents } = useProfileConfig();
   const { isCompanyAdmin, hasModularPermission } = useStaffRole();
   const headerRef = useRef<HTMLElement>(null);
   const closeHoverTimerRef = useRef<number | null>(null);
@@ -297,14 +304,34 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       id: 'billing',
       label: 'Billing',
       icon: ReceiptText,
-      matchPaths: ['/', '/cash-entry', '/invoices', '/daybook', '/credit-notes', '/orders', '/packing-slips'],
+      matchPaths: [
+        '/',
+        '/billing',
+        '/cash-entry',
+        '/invoices',
+        '/daybook',
+        '/credit-notes',
+        '/orders',
+        '/packing-slips',
+        ...(enable_b2b_documents
+          ? ['/documents/quotations', '/documents/proforma', '/documents/purchase-orders', '/documents/customer-pos']
+          : []),
+      ],
       items: [
-        { label: 'New Bill (Tax / Memo)', href: '/', featureKey: 'invoicing' },
+        { label: 'New Bill (Tax / Memo)', href: '/billing', featureKey: 'invoicing' },
         { label: 'Cash Entry (FIFO Receipts)', href: '/cash-entry', permissionKey: 'vouchers.create' },
         { label: 'All Bills & Memos', href: '/invoices', featureKey: 'invoicing' },
         ...(isReadOnlyLicense
           ? []
           : [{ label: 'Scan Bill / Memo (AI)', action: 'scan-bill' as const, featureKey: 'invoicing' as FeatureKey }]),
+        ...(enable_b2b_documents
+          ? [
+              { label: 'Documents: Quotations', href: '/documents/quotations' },
+              { label: 'Documents: Proforma Invoices', href: '/documents/proforma' },
+              { label: 'Documents: Purchase Orders', href: '/documents/purchase-orders' },
+              { label: 'Documents: Received Customer POs', href: '/documents/customer-pos' },
+            ]
+          : []),
         { label: 'Receipts & Day Book', href: '/daybook', permissionKey: 'vouchers.create' },
         { label: 'Sales Orders', href: '/orders', moduleKey: 'sales_orders_packing' },
         { label: 'Packing Slips', href: '/packing-slips', moduleKey: 'sales_orders_packing' },

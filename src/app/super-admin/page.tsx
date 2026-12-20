@@ -40,6 +40,11 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useAuth } from '@/context/AuthContext';
 import { STRICT_SUPER_ADMIN_EMAIL, isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import {
+  ProfileConfig,
+  DEFAULT_PROFILE_CONFIG,
+  normalizeProfileConfig,
+} from '@/lib/profile-config';
+import {
   useTenantConfig,
   TenantStore,
   LicenseType,
@@ -254,6 +259,12 @@ function SuperAdminConsoleContent() {
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [isDeletingStore, setIsDeletingStore] = useState(false);
 
+  // Per-Profile Feature Flags Modal State
+  const [profileFeaturesModalStore, setProfileFeaturesModalStore] = useState<TenantStore | null>(null);
+  const [profileFeaturesDraft, setProfileFeaturesDraft] =
+    useState<ProfileConfig>(DEFAULT_PROFILE_CONFIG);
+  const [isSavingProfileFeatures, setIsSavingProfileFeatures] = useState(false);
+
   // Confirmation-Gated Kill-Switch State
   const [pendingKillSwitch, setPendingKillSwitch] = useState<{
     status: LicenseStatus6;
@@ -386,7 +397,18 @@ function SuperAdminConsoleContent() {
     setIsLoading(true);
     try {
       if (isSupabaseConfigured() && supabase) {
-        const { data: storeRows, error } = await supabase.rpc('admin_list_stores_summary');
+        const [{ data: storeRows, error }, { data: profileCfgRows }] = await Promise.all([
+          supabase.rpc('admin_list_stores_summary'),
+          supabase.rpc('admin_get_store_profile_configs'),
+        ]);
+        const profileCfgMap = new Map<string, ProfileConfig>();
+        if (Array.isArray(profileCfgRows)) {
+          for (const pc of profileCfgRows as any[]) {
+            if (pc?.store_id) {
+              profileCfgMap.set(pc.store_id, normalizeProfileConfig(pc.profile_config));
+            }
+          }
+        }
 
         if (!error && Array.isArray(storeRows)) {
           const mapped: TenantStore[] = storeRows.map((row: any) => ({
@@ -418,6 +440,7 @@ function SuperAdminConsoleContent() {
             one_time_paid_amount_paise: Number(row.one_time_paid_amount_paise || 0),
             one_time_paid_at: null,
             enabled_modules: { ...DEFAULT_ENABLED_MODULES },
+            profile_config: profileCfgMap.get(row.id) || { ...DEFAULT_PROFILE_CONFIG },
             track_stock: row.track_stock ?? true,
             track_stock_configured: true,
             owner_name: row.owner_name || 'Owner',
@@ -1396,6 +1419,29 @@ function SuperAdminConsoleContent() {
                       <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
                         <button
                           type="button"
+                          onClick={() => {
+                            setProfileFeaturesModalStore(t);
+                            setProfileFeaturesDraft(normalizeProfileConfig(t.profile_config));
+                          }}
+                          className="bg-white hover:bg-[#F8FAFC] text-[#0F172A] px-2.5 py-1 rounded-[5px] font-semibold text-[11px] border border-[#CBD5E1] inline-flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Sparkles className="w-3 h-3 text-[#2563EB]" />
+                          <span>Profile Features</span>
+                          {(() => {
+                            const pc = normalizeProfileConfig(t.profile_config);
+                            const enabledCount =
+                              Number(pc.enable_b2b_documents) +
+                              Number(pc.enable_advanced_tax_invoice) +
+                              Number(pc.enable_extended_pricing);
+                            return enabledCount > 0 ? (
+                              <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-[#EFF6FF] text-[#1D4ED8] text-[10px] font-bold">
+                                {enabledCount}
+                              </span>
+                            ) : null;
+                          })()}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleOpenLicensingDrawer(t, 'FEATURES')}
                           className="bg-[#EFF6FF] hover:bg-blue-100 text-[#1D4ED8] px-2.5 py-1 rounded-[5px] font-semibold text-[11px] border border-blue-200 inline-flex items-center gap-1 transition cursor-pointer"
                         >
@@ -2165,6 +2211,124 @@ function SuperAdminConsoleContent() {
       )}
 
       {/* MODAL 3: START EXPIRING READ-ONLY SUPPORT SESSION */}
+      {profileFeaturesModalStore && (
+        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-lg border border-[#E2E8F0] rounded-[8px] overflow-hidden shadow-xl">
+            <div className="px-5 py-3.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between">
+              <div>
+                <h3 className="text-[14px] font-bold text-[#0F172A]">
+                  Profile Features — {profileFeaturesModalStore.trade_name || profileFeaturesModalStore.name}
+                </h3>
+                <p className="text-[11px] text-[#64748B]">
+                  All flags default to OFF for standard clients. Changes apply immediately on next sync.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProfileFeaturesModalStore(null)}
+                className="text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3">
+              {[
+                {
+                  key: 'enable_b2b_documents' as const,
+                  title: 'B2B Documents Pack',
+                  desc: 'Quotations, Proforma Invoices, Purchase Orders & Received Customer POs with 1-click Tax Invoice conversion.',
+                },
+                {
+                  key: 'enable_advanced_tax_invoice' as const,
+                  title: 'Advanced Tax Invoice',
+                  desc: 'Bill To / Ship To, E-Way Bill No., Freight GST %, Bank Account Details, Default Terms & Stamp/Signature.',
+                },
+                {
+                  key: 'enable_extended_pricing' as const,
+                  title: 'Extended Pricing',
+                  desc: 'Item Master List Price (₹) and line-wise Discount (% + ₹ amount) on Billing & A4 printouts.',
+                },
+              ].map((item) => {
+                const checked = profileFeaturesDraft[item.key];
+                return (
+                  <label
+                    key={item.key}
+                    className="flex items-start justify-between gap-4 p-3 rounded-[6px] border border-[#E2E8F0] hover:bg-[#F8FAFC] cursor-pointer"
+                  >
+                    <div>
+                      <div className="text-xs font-bold text-[#0F172A]">{item.title}</div>
+                      <div className="text-[11px] text-[#64748B] mt-0.5 leading-snug">{item.desc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setProfileFeaturesDraft((prev) => ({
+                          ...prev,
+                          [item.key]: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-4 w-4 accent-[#2563EB] cursor-pointer shrink-0"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="px-5 py-3 border-t border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setProfileFeaturesModalStore(null)}
+                className="h-9 px-4 rounded-[6px] border border-[#CBD5E1] bg-white text-xs font-semibold text-[#475569] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isSavingProfileFeatures}
+                onClick={async () => {
+                  if (!supabase || !profileFeaturesModalStore) return;
+                  setIsSavingProfileFeatures(true);
+                  try {
+                    const { error } = await supabase.rpc('admin_update_store_profile_config', {
+                      p_store_id: profileFeaturesModalStore.id,
+                      p_profile_config: profileFeaturesDraft,
+                    });
+                    if (error) throw error;
+                    const savedCfg = normalizeProfileConfig(profileFeaturesDraft);
+                    setTenants((prev) =>
+                      prev.map((st) =>
+                        st.id === profileFeaturesModalStore.id
+                          ? { ...st, profile_config: savedCfg }
+                          : st
+                      )
+                    );
+                    showFlash(
+                      `Updated Profile Features for ${profileFeaturesModalStore.trade_name || profileFeaturesModalStore.name}.`,
+                      'success'
+                    );
+                    setProfileFeaturesModalStore(null);
+                  } catch (err: any) {
+                    showFlash(`Failed to save Profile Features: ${err?.message || 'Error'}`, 'error');
+                  } finally {
+                    setIsSavingProfileFeatures(false);
+                  }
+                }}
+                className="h-9 px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {isSavingProfileFeatures ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{isSavingProfileFeatures ? 'Saving...' : 'Save Features'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {supportTargetTenant && (
         <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
           <form

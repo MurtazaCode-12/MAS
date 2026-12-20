@@ -167,8 +167,10 @@ export function calculateItemFinancials(params: ItemCalculationParams): ItemCalc
     }
   }
 
-  // Ensure discount doesn't exceed gross
-  if (discountPaise.greaterThan(grossPaise)) {
+  // Ensure discount doesn't exceed positive gross, and never apply discount to negative return rows
+  if (ratePaise.isNegative()) {
+    discountPaise = new Decimal(0);
+  } else if (discountPaise.greaterThan(grossPaise)) {
     discountPaise = grossPaise;
   }
 

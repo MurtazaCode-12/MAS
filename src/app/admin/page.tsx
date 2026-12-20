@@ -30,6 +30,7 @@ import SecurityPinManager from '@/components/admin/SecurityPinManager';
 import McaAuditTrailViewer from '@/components/admin/McaAuditTrailViewer';
 import FinancialYearLockManager from '@/components/admin/FinancialYearLockManager';
 import PrinterSettingsPanel from '@/components/admin/PrinterSettingsPanel';
+import TaxInvoiceBrandingPanel from '@/components/admin/TaxInvoiceBrandingPanel';
 import ApiWebhooksManager from '@/components/admin/ApiWebhooksManager';
 import TeamUsersManager from '@/components/admin/TeamUsersManager';
 import SubscriptionPlanPanel from '@/components/admin/SubscriptionPlanPanel';
@@ -732,7 +733,12 @@ function AdminPageContent() {
       {/* ========================================================================= */}
       {/* TAB 9: WORKSTATION PRINTER SETUP */}
       {/* ========================================================================= */}
-      {activeTab === 'PRINTING' && <PrinterSettingsPanel />}
+      {activeTab === 'PRINTING' && (
+        <>
+          <PrinterSettingsPanel />
+          <TaxInvoiceBrandingPanel />
+        </>
+      )}
     </div>
   );
 }

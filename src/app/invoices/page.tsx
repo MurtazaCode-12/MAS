@@ -74,10 +74,13 @@ import {
   discardOfflineInvoice,
   repairAndRetryAllOfflineInvoices,
   discardAllFailedOfflineInvoices,
+  applyOfflineMemoDelete,
 } from '@/lib/offline-store';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import OwnerPinModal from '@/components/modals/OwnerPinModal';
+import MemoPinModal from '@/components/MemoPinModal';
+import { setInMemoryMemoModifyUnlock } from '@/lib/memo-pin';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import EmptyState from '@/components/ui/EmptyState';
@@ -359,6 +362,10 @@ function InvoicesPageContent() {
   const [recoveryModalInvoice, setRecoveryModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [reminderModalInvoice, setReminderModalInvoice] = useState<MasterInvoiceRecord | null>(null);
   const [voidMemoModalInvoice, setVoidMemoModalInvoice] = useState<MasterInvoiceRecord | null>(null);
+  const [memoPinPrompt, setMemoPinPrompt] = useState<{
+    action: 'modify' | 'delete';
+    invoice: MasterInvoiceRecord;
+  } | null>(null);
   const [taxInvoiceBlockNotice, setTaxInvoiceBlockNotice] = useState<MasterInvoiceRecord | null>(null);
   const [showScanBillModal, setShowScanBillModal] = useState<boolean>(false);
   const [convertModalInvoice, setConvertModalInvoice] = useState<MasterInvoiceRecord | null>(null);
@@ -1257,6 +1264,23 @@ function InvoicesPageContent() {
     }
   };
 
+  const handleEditInvoiceClick = (inv: MasterInvoiceRecord) => {
+    if (isReadOnlyLicense) {
+      showFlash('Organization license is suspended/expired. Operating in Read-Only Mode.', 'error');
+      return;
+    }
+    if (inv.is_converted) {
+      showFlash('Converted Estimate Memos are read-only.', 'warning');
+      return;
+    }
+    if (inv.invoice_type === 'KACCHA_ESTIMATE') {
+      setMemoPinPrompt({ action: 'modify', invoice: inv });
+      return;
+    }
+    setDetailInvoice(null);
+    router.push(`/?edit=${encodeURIComponent(inv.id)}`);
+  };
+
   const handleInitiateVoid = (inv: MasterInvoiceRecord) => {
     if (isReadOnlyLicense) {
       showFlash('Organization license is suspended/expired. Operating in Read-Only Mode.', 'error');
@@ -1271,23 +1295,7 @@ function InvoicesPageContent() {
       return;
     }
 
-    const startVoid = () => {
-      setVoidMemoModalInvoice(inv);
-      setVoidReason('');
-    };
-
-    if (!hasPermission('can_void_estimate_memo')) {
-      setPendingPinAction({
-        reason: `Voiding Estimate Memo #${inv.invoice_number} requires Manager PIN authorization.`,
-        actionType: 'VOID_ESTIMATE_MEMO',
-        referenceId: inv.id,
-        callback: startVoid,
-      });
-      setShowOwnerPinModal(true);
-      return;
-    }
-
-    startVoid();
+    setMemoPinPrompt({ action: 'delete', invoice: inv });
   };
 
   const openConvertedTargetInvoice = async (memoInv: MasterInvoiceRecord) => {
@@ -2588,7 +2596,7 @@ function InvoicesPageContent() {
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  router.push(`/?edit=${encodeURIComponent(inv.id)}`);
+                                  handleEditInvoiceClick(inv);
                                 }}
                                 className="min-h-[44px] lg:min-h-[32px] px-2 inline-flex items-center justify-center gap-1 bg-white hover:bg-[#EFF6FF] border border-blue-200 rounded-[6px] text-[#1D4ED8] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
                                 title="Edit / Modify saved bill in Billing"
@@ -2775,7 +2783,7 @@ function InvoicesPageContent() {
                       {inv.status === 'ACTIVE' && !inv.is_converted && !inv.is_pending_sync && (
                         <button
                           type="button"
-                          onClick={() => router.push(`/?edit=${encodeURIComponent(inv.id)}`)}
+                          onClick={() => handleEditInvoiceClick(inv)}
                           className="min-h-[44px] px-3 rounded-lg border border-blue-200 bg-white hover:bg-[#EFF6FF] text-[#1D4ED8] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                         >
                           <Pencil className="w-4 h-4" />
@@ -3724,11 +3732,7 @@ function InvoicesPageContent() {
                 {detailInvoice.status === 'ACTIVE' && !detailInvoice.is_converted && !detailInvoice.is_pending_sync && (
                   <button
                     type="button"
-                    onClick={() => {
-                      const targetId = detailInvoice.id;
-                      setDetailInvoice(null);
-                      router.push(`/?edit=${encodeURIComponent(targetId)}`);
-                    }}
+                    onClick={() => handleEditInvoiceClick(detailInvoice)}
                     className="px-3 py-1.5 bg-white hover:bg-[#EFF6FF] border border-blue-300 text-[#1D4ED8] rounded font-bold text-xs flex items-center space-x-1 cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
@@ -3925,6 +3929,75 @@ function InvoicesPageContent() {
           setShowOwnerPinModal(false);
         }}
       />
+
+      {memoPinPrompt && (
+        <MemoPinModal
+          open={true}
+          action={memoPinPrompt.action}
+          memoLabel={`Estimate Memo #${memoPinPrompt.invoice.invoice_number}`}
+          storeId={memoPinPrompt.invoice.store_id || activeStore?.id || INITIAL_MOCK_STORE.id}
+          storedHash={
+            memoPinPrompt.action === 'modify'
+              ? activeStore?.memo_modify_pin_hash ?? null
+              : activeStore?.memo_delete_pin_hash ?? null
+          }
+          isLegacyDeleteBcrypt={
+            memoPinPrompt.action === 'delete' ? Boolean(activeStore?.is_legacy_delete_bcrypt) : false
+          }
+          onVerified={async ({ rawPin, pinHash, deferredToServerBcrypt }) => {
+            const target = memoPinPrompt.invoice;
+            const targetStoreId = target.store_id || activeStore?.id || INITIAL_MOCK_STORE.id;
+            if (memoPinPrompt.action === 'modify') {
+              setInMemoryMemoModifyUnlock(target.id, { rawPin, pinHash });
+              setMemoPinPrompt(null);
+              setDetailInvoice(null);
+              router.push(`/?edit=${encodeURIComponent(target.id)}`);
+              return;
+            }
+
+            const isOnline =
+              typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
+            if (isOnline && supabase) {
+              const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
+                p_store_id: targetStoreId,
+                p_invoice_id: target.id,
+                p_approval_pin: rawPin,
+                p_reason: 'Estimate Memo deleted from Bill Register with Delete PIN',
+                p_delete_pin_hash: deferredToServerBcrypt ? null : pinHash,
+              });
+              if (error) {
+                throw new Error(formatUserError(error).message);
+              }
+              if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+                throw new Error((data as any).message || 'Could not delete Estimate Memo.');
+              }
+            } else {
+              await applyOfflineMemoDelete({
+                storeId: targetStoreId,
+                invoiceId: target.id,
+                invoiceNumber: target.invoice_number,
+                reason: 'Estimate Memo deleted offline from Bill Register with Delete PIN',
+                deletePinHash: pinHash,
+              });
+            }
+
+            setInvoices((prev) => prev.filter((item) => item.id !== target.id));
+            if (detailInvoice?.id === target.id) {
+              setDetailInvoice(null);
+            }
+            setMemoPinPrompt(null);
+            showFlash(
+              `✓ Estimate Memo #${target.invoice_number} deleted${isOnline ? '' : ' (queued for sync)'}.`,
+              'success'
+            );
+            await syncAccountingState(queryClient, targetStoreId, {
+              partyId: target.party_id,
+              scope: 'VOID_MEMO',
+            });
+          }}
+          onClose={() => setMemoPinPrompt(null)}
+        />
+      )}
 
       {/* AI Bill / Memo Scanner Modal */}
       <ScanBillModal

@@ -5,7 +5,7 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { getCachedServerInvoicesForOffline } from '@/lib/offline-store';
 import { formatINR } from '@/lib/money';
 import { formatUserError } from '@/lib/format-user-error';
-import { Search, X, Lock, AlertTriangle, Loader2, FileText } from 'lucide-react';
+import { Search, X, Lock, AlertTriangle, Loader2, FileText, Trash2 } from 'lucide-react';
 
 export interface LoadedBillingInvoiceRecord {
   id: string;
@@ -55,6 +55,7 @@ interface BillSearchModalProps {
   isOpen: boolean;
   storeId: string;
   onSelectBill: (bill: LoadedBillingInvoiceRecord) => void;
+  onDeleteBill?: (bill: LoadedBillingInvoiceRecord) => void;
   onClose: () => void;
 }
 
@@ -62,6 +63,7 @@ export default function BillSearchModal({
   isOpen,
   storeId,
   onSelectBill,
+  onDeleteBill,
   onClose,
 }: BillSearchModalProps) {
   const [query, setQuery] = useState('');
@@ -87,7 +89,7 @@ export default function BillSearchModal({
           const { data, error } = await supabase
             .from('invoices')
             .select(
-              'id, store_id, party_id, invoice_number, invoice_type, invoice_date, payment_mode, payment_status, paid_amount_paise, is_converted, converted_invoice_id, status, billing_mode, additional_discount_type, additional_discount_value, additional_discount_paise, freight_charges_paise, freight_gst_rate, transport_charges_paise, transport_gst_rate, packing_charges_paise, transporter_name, transport_name, booking_station, eway_bill_number, lr_number, packed_by, notes, total_paise, subtotal_paise, created_at, party:parties(id, name, area, district, phone, gstin), invoice_items(*)'
+              'id, store_id, party_id, invoice_number, invoice_type, invoice_date, payment_mode, payment_status, paid_amount_paise, is_converted, converted_invoice_id, status, billing_mode, additional_discount_type, additional_discount_value, additional_discount_paise, freight_charges_paise, freight_gst_rate, transport_charges_paise, transport_gst_rate, packing_charges_paise, transporter_name, transport_name, booking_station, eway_bill_number, lr_number, packed_by, notes, total_paise, subtotal_paise, created_at, party:parties(id, name, area_name, district_name, phone, gstin), invoice_items(*)'
             )
             .eq('store_id', storeId)
             .neq('status', 'CANCELLED')
@@ -258,11 +260,27 @@ export default function BillSearchModal({
                       ) : null}
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="font-mono font-bold tabular-nums text-sm text-[#0F172A]">
-                      {formatINR(b.total_paise || 0)}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="text-right">
+                      <div className="font-mono font-bold tabular-nums text-sm text-[#0F172A]">
+                        {formatINR(b.total_paise || 0)}
+                      </div>
+                      <div className="text-[11px] text-[#64748B]">{b.payment_status || 'UNPAID'}</div>
                     </div>
-                    <div className="text-[11px] text-[#64748B]">{b.payment_status || 'UNPAID'}</div>
+                    {onDeleteBill && !isLocked && (
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        title={`Delete ${b.invoice_number}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteBill(b);
+                        }}
+                        className="p-1.5 rounded-[5px] border border-red-200 bg-white hover:bg-red-50 text-[#B91C1C] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </span>
+                    )}
                   </div>
                 </button>
               );
