@@ -198,8 +198,15 @@ export function calculateCanonicalInvoice(options: BillCalculationOptions): Bill
       discountPaise = grossPaise.times(discVal.dividedBy(100)).round();
     }
 
-    if (ratePaise.isNegative()) {
-      discountPaise = new Decimal(0);
+    if (qty.isNegative() || ratePaise.isNegative()) {
+      if (discType === 'PERCENT' && discVal.greaterThan(0)) {
+        const absGross = grossPaise.abs();
+        const absDisc = absGross.times(discVal.dividedBy(100)).round();
+        const cappedAbsDisc = absDisc.greaterThan(absGross) ? absGross : absDisc;
+        discountPaise = cappedAbsDisc.negated();
+      } else {
+        discountPaise = new Decimal(0);
+      }
     } else if (discountPaise.greaterThan(grossPaise)) {
       discountPaise = grossPaise;
     }

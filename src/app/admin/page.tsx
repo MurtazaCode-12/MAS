@@ -355,7 +355,7 @@ function AdminPageContent() {
                   required
                   value={formBiz.tradeName}
                   onChange={(e) => setFormBiz({ ...formBiz, tradeName: e.target.value })}
-                  placeholder="e.g. MCODES ELECTRICALS & DISTRIBUTION"
+                  placeholder="e.g. SHREE GANESH TRADERS"
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded text-xs font-semibold text-slate-900 focus:bg-white focus:border-blue-600"
                 />
               </div>

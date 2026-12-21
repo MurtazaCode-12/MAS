@@ -34,7 +34,7 @@ export function filterCommittedInvoiceItems<
     const pid = String(row.product_id ?? row.productId ?? '').trim();
     const pname = String(row.product_name ?? row.productName ?? '').trim();
     const qty = Number(row.quantity_billed ?? row.quantity ?? 0);
-    return pid.length > 0 && pname.length > 0 && Number.isFinite(qty) && qty > 0;
+    return pid.length > 0 && pname.length > 0 && Number.isFinite(qty) && qty !== 0;
   });
 }
 
@@ -58,7 +58,7 @@ export const invoiceItemPayloadSchema = z
     tier_level: z.number().int().min(1).optional(),
     conversion_multiplier: z.number().finite().gt(0).optional(),
     product_name: z.string().trim().min(1, 'Product name is required'),
-    quantity_billed: z.number().finite().gt(0, 'Item quantity must be greater than 0'),
+    quantity_billed: z.number().finite().refine((v) => v !== 0, 'Item quantity cannot be zero'),
     unit_rate_paise: z.number().finite(),
     is_return: z.boolean().optional(),
     discount_type: z.enum(['PERCENT', 'FLAT']).optional().default('PERCENT'),

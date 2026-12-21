@@ -2285,6 +2285,11 @@ function SuperAdminConsoleContent() {
                   title: 'Extended Pricing',
                   desc: 'Item Master List Price (₹) and line-wise Discount (% + ₹ amount) on Billing & A4 printouts.',
                 },
+                {
+                  key: 'show_mrp_discount_in_items' as const,
+                  title: 'Show MRP & Discount in Items',
+                  desc: 'Display MRP (₹) and MRP Discount % columns and fields in Item Master.',
+                },
               ].map((item) => {
                 const checked = profileFeaturesDraft[item.key];
                 return (

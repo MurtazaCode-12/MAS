@@ -5576,16 +5576,18 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     const sanitizerMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
     const offlineStoreMod = loadTsModule('src/lib/offline-store.ts');
 
-    // 1. normalizeProfileConfig defaults all 3 flags to false
+    // 1. normalizeProfileConfig defaults all 4 flags to false
     assert.deepEqual(profileMod.normalizeProfileConfig(undefined), {
       enable_b2b_documents: false,
       enable_advanced_tax_invoice: false,
       enable_extended_pricing: false,
+      show_mrp_discount_in_items: false,
     });
     assert.deepEqual(profileMod.normalizeProfileConfig({ enable_b2b_documents: true }), {
       enable_b2b_documents: true,
       enable_advanced_tax_invoice: false,
       enable_extended_pricing: false,
+      show_mrp_discount_in_items: false,
     });
 
     // 2. Freight GST splits cleanly into CGST + SGST vs IGST via Decimal.ROUND_HALF_UP
@@ -6100,5 +6102,213 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     assert.equal(pinDeleteModalSrc.includes('bg-amber-100 border-2 border-amber-400'), true);
     assert.equal(memoPinModalSrc.includes('active receipts are allocated'), false);
     assert.equal(pinDeleteModalSrc.includes('active receipts are allocated'), false);
+  });
+
+  test('78. Negative-qty returns, Old-PIN verification, 104.9x188mm fixed header/party layout & Print-Prompt -> New focus', async () => {
+    const moneyMod = loadTsModule('src/lib/money.ts');
+    const sanitizerMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const validatorsMod = loadTsModule('src/lib/validators.ts');
+    const memoPinMod = loadTsModule('src/lib/memo-pin.ts');
+    const templatesMod = loadTsModule('src/lib/invoice-templates.ts');
+
+    // 1. Negative qty (-2) with positive rate (Rs 150 = 15000p) -> -30000p line total & RETURNED
+    const itemFin = moneyMod.calculateItemFinancials({
+      quantity: -2,
+      unitRatePaise: 15000,
+      discountType: 'PERCENT',
+      discountValue: 0,
+      gstRate: 0,
+      isInterState: false,
+    });
+    assert.equal(itemFin.totalPaise, -30000);
+
+    const sanitized = sanitizerMod.sanitizeInvoiceSyncPayload(
+      {
+        store_id: '11111111-1111-4111-8111-111111111111',
+        invoice_type: 'KACCHA_ESTIMATE',
+        customer_name: 'CASH',
+        items: [
+          {
+            product_id: '22222222-2222-4222-8222-222222222222',
+            product_name: 'Test Item',
+            quantity_billed: -2,
+            unit_rate_paise: 15000,
+          },
+        ],
+      },
+      '11111111-1111-4111-8111-111111111111'
+    );
+    assert.equal(sanitized.items[0].qty, -2);
+    assert.equal(sanitized.items[0].is_return, true);
+    assert.equal(sanitized.items[0].total_item_paise, -30000);
+    assert.equal(validatorsMod.filterCommittedInvoiceItems(sanitized.items).length, 1);
+    assert.equal(validatorsMod.invoiceItemPayloadSchema.safeParse(sanitized.items[0]).success, true);
+
+    // 2. Old-PIN verification (allows first-time setup, blocks wrong old PIN, accepts matching old PIN)
+    const storeId = '11111111-1111-4111-8111-111111111111';
+    const firstTime = await memoPinMod.verifyOldMemoPinChange({
+      storeId,
+      action: 'modify',
+      oldPinInput: '',
+      existingHash: null,
+    });
+    assert.equal(firstTime.ok, true);
+
+    const existingHash = await memoPinMod.hashMemoPin(storeId, 'modify', '1111');
+    const wrongOld = await memoPinMod.verifyOldMemoPinChange({
+      storeId,
+      action: 'modify',
+      oldPinInput: '2222',
+      existingHash,
+    });
+    assert.equal(wrongOld.ok, false);
+
+    const rightOld = await memoPinMod.verifyOldMemoPinChange({
+      storeId,
+      action: 'modify',
+      oldPinInput: '1111',
+      existingHash,
+    });
+    assert.equal(rightOld.ok, true);
+    assert.equal(rightOld.oldPinHash, existingHash);
+
+    // 3. 104.9x188mm Estimate Memo uses fixed 2-col header/party tables, 186.5mm buffer, RETURNED on qty < 0
+    const memoHtml = templatesMod.buildEstimateMemoHtml(
+      {
+        invoiceNumber: 'M-101',
+        invoiceDate: '2026-12-21',
+        invoiceType: 'KACCHA_ESTIMATE',
+        customerName: 'CASH',
+        subtotalPaise: -30000,
+        totalPaise: -30000,
+        items: [
+          {
+            name: 'ADJUSTABLE BRACKET',
+            variantType: 'Standard',
+            variantSize: 'Standard',
+            qty: -2,
+            uom: 'PCS',
+            unitRatePaise: 15000,
+            totalPaise: -30000,
+          },
+        ],
+      },
+      { name: 'SHREE GANESH TRADERS' }
+    );
+    assert.equal(memoHtml.includes('top-head-table'), true);
+    assert.equal(memoHtml.includes('party-table'), true);
+    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('RETURNED'), true);
+    assert.equal(memoHtml.includes('Standard'), false);
+    assert.equal(memoHtml.toUpperCase().includes('MCODES ELECTRICALS'), false);
+  });
+
+  test('79. Natural sort, MRP flag default, centered overlay window, and Billwise Balance ledger totals', () => {
+    const naturalMod = loadTsModule('src/lib/natural-sort.ts');
+    const profileMod = loadTsModule('src/lib/profile-config.ts');
+    const catalogMod = loadTsModule('src/lib/catalog-filter.ts');
+    const ledgerMod = loadTsModule('src/lib/ledger-utils.ts');
+
+    // 1. Fraction-safe small-to-big sorting
+    const fractions = ['10"', '2"', '1/2"', '1 1/2"', '3/4"', '1"', '1/4"'];
+    fractions.sort(naturalMod.compareNatural);
+    assert.deepEqual(fractions, ['1/4"', '1/2"', '3/4"', '1"', '1 1/2"', '2"', '10"']);
+
+    const mmSizes = ['100mm', '12mm', '6mm'];
+    mmSizes.sort(naturalMod.compareNatural);
+    assert.deepEqual(mmSizes, ['6mm', '12mm', '100mm']);
+
+    // 2. Profile config defaults show_mrp_discount_in_items to false
+    const cfg = profileMod.normalizeProfileConfig({});
+    assert.equal(cfg.show_mrp_discount_in_items, false);
+
+    // 3. Centered overlay window includes target index and adjacent items
+    const win = catalogMod.computeCenteredOverlayWindow(500, 300, 80);
+    assert.equal(win.start <= 300 && win.end > 301, true);
+    assert.equal(win.end - win.start, 80);
+
+    // 4. Billwise Balance & Separate Voucher Billed/Paid/Pending Totals
+    const invoices = [
+      {
+        id: 'inv-tax-open',
+        invoice_number: 'INV-001',
+        invoice_type: 'PAKKA_GST',
+        invoice_date: '2026-12-01',
+        party_id: 'p1',
+        party_name: 'Alpha Traders',
+        total_paise: 100000,
+        paid_amount_paise: 40000,
+        balance_amount_paise: 60000,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'inv-tax-paid',
+        invoice_number: 'INV-002',
+        invoice_type: 'PAKKA_GST',
+        invoice_date: '2026-12-02',
+        party_id: 'p1',
+        party_name: 'Alpha Traders',
+        total_paise: 50000,
+        paid_amount_paise: 50000,
+        balance_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'inv-memo-open',
+        invoice_number: 'M-101',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-03',
+        party_id: 'p1',
+        party_name: 'Alpha Traders',
+        total_paise: 80000,
+        paid_amount_paise: 20000,
+        balance_amount_paise: 60000,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'inv-memo-converted',
+        invoice_number: 'M-100',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-01',
+        party_id: 'p1',
+        party_name: 'Alpha Traders',
+        total_paise: 90000,
+        paid_amount_paise: 0,
+        balance_amount_paise: 90000,
+        status: 'ACTIVE',
+        is_converted: true,
+      },
+      {
+        id: 'inv-memo-cancelled',
+        invoice_number: 'M-099',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-01',
+        party_id: 'p1',
+        party_name: 'Alpha Traders',
+        total_paise: 70000,
+        paid_amount_paise: 0,
+        balance_amount_paise: 70000,
+        status: 'CANCELLED',
+        is_converted: false,
+      },
+    ];
+
+    const split = ledgerMod.computeSeparateVoucherPendingTotals({ invoices });
+    assert.equal(split.taxInvoiceBilledPaise, 150000);
+    assert.equal(split.taxInvoicePaidPaise, 90000);
+    assert.equal(split.taxInvoicePendingPaise, 60000);
+    assert.equal(split.estimateMemoBilledPaise, 80000);
+    assert.equal(split.estimateMemoPaidPaise, 20000);
+    assert.equal(split.estimateMemoPendingPaise, 60000);
+
+    const billwise = ledgerMod.buildBillwiseBalanceRows({ invoices });
+    assert.equal(billwise.length, 2);
+    assert.deepEqual(
+      billwise.map((r) => r.refNo),
+      ['INV-001', 'M-101']
+    );
   });
 });

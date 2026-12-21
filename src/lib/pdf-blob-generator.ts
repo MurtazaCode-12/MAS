@@ -211,23 +211,36 @@ export function normalizeBillPrintData(
 
   let items: BillPrintItem[] = [];
   if (Array.isArray(raw.items) && raw.items.length > 0) {
-    items = raw.items.map((it) => ({
-      ...it,
-      gstRate: isTax ? Number(it.gstRate || 0) : 0,
-      hsn: isTax ? it.hsn : undefined,
-    }));
+    items = raw.items.map((it) => {
+      const q = Number(it.qty ?? 1);
+      const r = Number(it.unitRatePaise || 0);
+      const baseName = String(it.name || 'Item').trim();
+      const isRet = q < 0 || r < 0;
+      return {
+        ...it,
+        name: isRet && !/RETURNED/i.test(baseName) ? `${baseName} [RETURNED]` : baseName,
+        gstRate: isTax ? Number(it.gstRate || 0) : 0,
+        hsn: isTax ? it.hsn : undefined,
+      };
+    });
   } else if (Array.isArray(raw.invoice_items) && raw.invoice_items.length > 0) {
-    items = raw.invoice_items.map((it) => ({
-      name: it.description || it.name || 'Item',
-      uom: it.uom_code || 'PCS',
-      qty: Number(it.quantity_billed || 1),
-      unitRatePaise: Number(it.unit_rate_paise || 0),
-      discountPaise: Number(it.discount_amount_paise || 0),
-      taxablePaise: Number(it.taxable_value_paise || 0),
-      gstRate: isTax ? Number(it.gst_rate || 0) : 0,
-      totalPaise: Number(it.total_item_paise || 0),
-      hsn: isTax ? it.hsn_code : undefined,
-    }));
+    items = raw.invoice_items.map((it) => {
+      const q = Number(it.quantity_billed ?? 1);
+      const r = Number(it.unit_rate_paise || 0);
+      const baseName = String(it.description || it.name || 'Item').trim();
+      const isRet = q < 0 || r < 0;
+      return {
+        name: isRet && !/RETURNED/i.test(baseName) ? `${baseName} [RETURNED]` : baseName,
+        uom: it.uom_code || 'PCS',
+        qty: q,
+        unitRatePaise: r,
+        discountPaise: Number(it.discount_amount_paise || 0),
+        taxablePaise: Number(it.taxable_value_paise || 0),
+        gstRate: isTax ? Number(it.gst_rate || 0) : 0,
+        totalPaise: Number(it.total_item_paise || 0),
+        hsn: isTax ? it.hsn_code : undefined,
+      };
+    });
   } else {
     items = [
       {
@@ -245,7 +258,7 @@ export function normalizeBillPrintData(
     ];
   }
 
-  const partyName = (raw.customerName || raw.party_name || party?.name || 'Counter Cash Customer').trim();
+  const partyName = (raw.customerName || raw.party_name || party?.name || 'CASH').trim();
   const customerAddress = buildEnglishPartyAddress(party, raw.customerAddress);
   const customerPhone =
     (

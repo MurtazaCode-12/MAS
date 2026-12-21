@@ -30,6 +30,7 @@ import {
   groupCatalogEntriesByParent,
   filterGroupVariants,
   findBestMatchingVariantIndex,
+  computeCenteredOverlayWindow,
 } from '@/lib/catalog-filter';
 
 export type OverlayType = 'CUSTOMER' | 'ITEM';
@@ -150,6 +151,8 @@ export interface AlphabeticalOverlayModalProps {
   items?: ItemOverlayRecord[];
   partyLastRates?: PartyLastRateMap;
   itemViewMode?: ItemViewMode;
+  lastAddedProductId?: string | null;
+  lastAddedVariantId?: string | null;
   onChangeItemViewMode?: (mode: ItemViewMode) => void;
   onSelectCustomer?: (customer: CustomerOverlayRecord) => void;
   onSelectItem?: (item: ItemOverlayRecord, options?: ItemSelectionOptions) => void;
@@ -665,6 +668,8 @@ export default function AlphabeticalOverlayModal({
   items = [],
   partyLastRates,
   itemViewMode: controlledItemViewMode,
+  lastAddedProductId = null,
+  lastAddedVariantId = null,
   onChangeItemViewMode,
   onSelectCustomer,
   onSelectItem,
@@ -680,6 +685,7 @@ export default function AlphabeticalOverlayModal({
   const [selectedLetter, setSelectedLetter] = useState<string>('ALL');
   const [activeIndex, setActiveIndex] = useState(0);
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
+  const [windowStart, setWindowStart] = useState<number>(0);
   const [visibleCount, setVisibleCount] = useState<number>(WINDOW_BATCH_SIZE);
 
   // Two-Step Item Drill-Down State
@@ -911,9 +917,24 @@ export default function AlphabeticalOverlayModal({
       setMode('FILTER');
       setSelectedLetter('ALL');
       setSelectedCategory('ALL');
-      setVisibleCount(WINDOW_BATCH_SIZE);
+      let targetIdx = 0;
+      let nextStart = 0;
+      let nextEnd = WINDOW_BATCH_SIZE;
+      if (type === 'ITEM' && !cleanInit && lastAddedProductId) {
+        const foundIdx = sortedRawList.findIndex(
+          (g: any) => g.id === lastAddedProductId || g.product_id === lastAddedProductId
+        );
+        if (foundIdx >= 0) {
+          targetIdx = foundIdx;
+          const win = computeCenteredOverlayWindow(sortedRawList.length, foundIdx, WINDOW_BATCH_SIZE);
+          nextStart = win.start;
+          nextEnd = win.end;
+        }
+      }
+      setWindowStart(nextStart);
+      setVisibleCount(nextEnd);
       setJumpBuffer('');
-      setActiveIndex(0);
+      setActiveIndex(targetIdx);
       setItemStep('PARENTS');
       setSelectedParentId(null);
       setStep2SelectedType('ALL');
@@ -965,7 +986,7 @@ export default function AlphabeticalOverlayModal({
       `[data-overlay-idx="${activeIndex}"]`
     ) as HTMLElement | null;
     if (activeEl) {
-      activeEl.scrollIntoView({ block: 'nearest' });
+      activeEl.scrollIntoView({ block: 'center' });
     }
   }, [activeIndex, visibleCount, isOpen, itemStep]);
 
@@ -1582,7 +1603,8 @@ export default function AlphabeticalOverlayModal({
   if (!isOpen) return null;
 
   const isStep2Variants = type === 'ITEM' && itemStep === 'VARIANTS' && activeParentGroup !== null;
-  const visibleSlice = displayedList.slice(0, visibleCount);
+  const effectiveStart = filterQuery.trim() || selectedLetter !== 'ALL' || selectedCategory !== 'ALL' ? 0 : windowStart;
+  const visibleSlice = displayedList.slice(effectiveStart, Math.max(effectiveStart + WINDOW_BATCH_SIZE, visibleCount));
   const availableLetterMap: Record<string, number | undefined> = {
     ALL: categoryFilteredList.length > 0 ? 0 : undefined,
     ...letterIndexMap,
@@ -2108,7 +2130,8 @@ export default function AlphabeticalOverlayModal({
                             : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5'
                         }
                       >
-                        {visibleSlice.map((entry, globalIdx) => {
+                        {visibleSlice.map((entry, sliceIdx) => {
+                          const globalIdx = effectiveStart + sliceIdx;
                           const isActive = globalIdx === activeIndex;
 
                           if (type === 'CUSTOMER') {

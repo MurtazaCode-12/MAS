@@ -45,6 +45,7 @@ import { useStaffRole } from '@/context/StaffRoleContext';
 import { normalizeAppPath } from '@/lib/route-path';
 import { useAuth } from '@/context/AuthContext';
 import { MasLogo } from '@/components/BrandLogo';
+import WorkspaceCloseButton from '@/components/ui/WorkspaceCloseButton';
 import { isRouteEnabled } from '@/config/feature-flags';
 import { isStrictPlatformSuperAdmin } from '@/lib/super-admin';
 import { FeatureKey, ModularPermissionKey } from '@/lib/rbac';
@@ -124,6 +125,8 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const { enable_b2b_documents } = useProfileConfig();
   const { isCompanyAdmin, hasModularPermission } = useStaffRole();
   const headerRef = useRef<HTMLElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const topMenuBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const closeHoverTimerRef = useRef<number | null>(null);
 
   const [isOnline, setIsOnline] = useState(true);
@@ -132,6 +135,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncPopoverOpen, setSyncPopoverOpen] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [focusedSubmenuIdx, setFocusedSubmenuIdx] = useState<number>(0);
   const [syncToast, setSyncToast] = useState<{
     type: 'info' | 'success' | 'error' | 'warning';
     message: string;
@@ -428,11 +432,123 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const userNameLabel = profile?.full_name?.split(' ')[0] || user?.email?.split('@')[0] || 'Account';
   const userInitial = userNameLabel.charAt(0).toUpperCase();
 
+  useEffect(() => {
+    const onGlobalAltM = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'm') {
+        const hasOpenModal = Boolean(
+          document.querySelector('[role="dialog"], .fixed.inset-0')
+        );
+        if (hasOpenModal) return;
+        const firstGroup = menuGroups[0];
+        if (!firstGroup) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setSyncPopoverOpen(false);
+        setOpenMenuId(firstGroup.id);
+        setFocusedSubmenuIdx(0);
+        requestAnimationFrame(() => {
+          topMenuBtnRefs.current[firstGroup.id]?.focus();
+        });
+      }
+    };
+    window.addEventListener('keydown', onGlobalAltM, true);
+    return () => window.removeEventListener('keydown', onGlobalAltM, true);
+  }, [menuGroups]);
+
+  const handleNavKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (!navRef.current?.contains(document.activeElement)) return;
+    if (menuGroups.length === 0) return;
+
+    const currentGroupIdx = Math.max(
+      0,
+      menuGroups.findIndex((g) => g.id === (openMenuId || ''))
+    );
+    const activeGroup = menuGroups[currentGroupIdx] || menuGroups[0];
+
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextIdx = (currentGroupIdx + 1) % menuGroups.length;
+      const nextGroup = menuGroups[nextIdx];
+      setOpenMenuId(nextGroup.id);
+      setFocusedSubmenuIdx(0);
+      topMenuBtnRefs.current[nextGroup.id]?.focus();
+      return;
+    }
+
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      const prevIdx = (currentGroupIdx - 1 + menuGroups.length) % menuGroups.length;
+      const prevGroup = menuGroups[prevIdx];
+      setOpenMenuId(prevGroup.id);
+      setFocusedSubmenuIdx(0);
+      topMenuBtnRefs.current[prevGroup.id]?.focus();
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!openMenuId) {
+        setOpenMenuId(activeGroup.id);
+        setFocusedSubmenuIdx(0);
+        return;
+      }
+      setFocusedSubmenuIdx((idx) => (idx + 1) % activeGroup.items.length);
+      return;
+    }
+
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!openMenuId) {
+        setOpenMenuId(activeGroup.id);
+        setFocusedSubmenuIdx(Math.max(0, activeGroup.items.length - 1));
+        return;
+      }
+      setFocusedSubmenuIdx(
+        (idx) => (idx - 1 + activeGroup.items.length) % activeGroup.items.length
+      );
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      if (!openMenuId) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenuId(activeGroup.id);
+        setFocusedSubmenuIdx(0);
+        return;
+      }
+      const targetItem = activeGroup.items[focusedSubmenuIdx] || activeGroup.items[0];
+      if (targetItem) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenMenuId(null);
+        if (targetItem.action === 'scan-bill') {
+          handleScanBillTrigger();
+        } else if (targetItem.href) {
+          router.push(targetItem.href);
+        }
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      (e.nativeEvent as any)?.stopImmediatePropagation?.();
+      setOpenMenuId(null);
+      (document.activeElement as HTMLElement | null)?.blur?.();
+    }
+  };
+
   return (
     <>
       <header
         ref={headerRef}
-        className="w-full max-w-full h-[60px] min-h-[60px] bg-slate-800 text-white border-b-2 border-slate-900 px-3 lg:px-5 flex items-center justify-between gap-3 sticky top-0 z-40 select-none no-print"
+        className="w-full max-w-full h-[52px] min-h-[52px] bg-slate-800 text-white border-b-2 border-slate-900 px-3 lg:px-5 flex items-center justify-between gap-3 sticky top-0 z-40 select-none no-print"
       >
         {/* Left: Drawer Button (<1024px) + MAS Brand + Top Dropdown Menus (>=1024px) */}
         <div className="flex items-center gap-2 lg:gap-3 min-w-0">
@@ -459,7 +575,13 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
           </span>
 
           {/* Desktop Horizontal Top Bar Dropdowns */}
-          <nav aria-label="Primary Top Navigation" className="hidden lg:flex items-center gap-1 ml-1">
+          <nav
+            ref={navRef}
+            onKeyDown={handleNavKeyDown}
+            aria-label="Primary Top Navigation"
+            title="Press Alt+M for keyboard menu navigation"
+            className="hidden lg:flex items-center gap-1 ml-1"
+          >
             {menuGroups.map((group) => {
               const Icon = group.icon;
               const isActive = group.matchPaths.includes(pathname);
@@ -498,14 +620,18 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   }}
                 >
                   <button
+                    ref={(el) => {
+                      topMenuBtnRefs.current[group.id] = el;
+                    }}
                     type="button"
                     aria-expanded={isOpen}
                     onClick={() => {
                       setSyncPopoverOpen(false);
                       setUserMenuOpen(false);
+                      setFocusedSubmenuIdx(0);
                       setOpenMenuId((cur) => (cur === group.id ? null : group.id));
                     }}
-                    className={`h-10 px-3 rounded-lg inline-flex items-center gap-1.5 text-[16px] transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`h-9 px-3 rounded-lg inline-flex items-center gap-1.5 text-[16px] transition-colors cursor-pointer whitespace-nowrap focus:outline-none focus:ring-2 focus:ring-sky-300 ${
                       isActive
                         ? activePastelPill
                         : isOpen
@@ -529,18 +655,24 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                       className="absolute left-0 top-full pt-1.5 w-72 z-[120]"
                     >
                       <div className="bg-white text-slate-900 border-2 border-slate-300 rounded-xl shadow-xl p-1.5 space-y-0.5">
-                        {group.items.map((item) => {
+                        {group.items.map((item, itemIdx) => {
+                          const isFocusedSubItem = isOpen && focusedSubmenuIdx === itemIdx;
                           if (item.action === 'scan-bill') {
                             return (
                               <button
                                 key={item.label}
                                 type="button"
                                 role="menuitem"
+                                onMouseEnter={() => setFocusedSubmenuIdx(itemIdx)}
                                 onClick={handleScanBillTrigger}
-                                className="w-full min-h-[42px] px-3 rounded-lg text-left text-[15px] font-semibold text-slate-900 hover:bg-sky-100 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                                className={`w-full min-h-[42px] px-3 rounded-lg text-left text-[15px] font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                  isFocusedSubItem
+                                    ? 'bg-slate-900 text-white'
+                                    : 'text-slate-900 hover:bg-sky-100'
+                                }`}
                               >
                                 <span>{item.label}</span>
-                                <Camera className="w-4 h-4 text-sky-700 shrink-0" />
+                                <Camera className={`w-4 h-4 shrink-0 ${isFocusedSubItem ? 'text-sky-300' : 'text-sky-700'}`} />
                               </button>
                             );
                           }
@@ -553,9 +685,12 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                               key={`${item.href}-${item.label}`}
                               href={item.href || '/'}
                               role="menuitem"
+                              onMouseEnter={() => setFocusedSubmenuIdx(itemIdx)}
                               onClick={() => setOpenMenuId(null)}
                               className={`w-full min-h-[42px] px-3 rounded-lg text-[15px] flex items-center justify-between gap-2 transition-colors ${
-                                item.superAdminOnly
+                                isFocusedSubItem
+                                  ? 'bg-slate-900 text-white font-bold'
+                                  : item.superAdminOnly
                                   ? 'text-slate-900 bg-slate-100 hover:bg-slate-200 font-bold'
                                   : subActive
                                   ? 'bg-sky-100 text-slate-900 font-bold'
@@ -563,7 +698,9 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                               }`}
                             >
                               <span className="truncate">{item.label}</span>
-                              {item.superAdminOnly && <ShieldAlert className="w-4 h-4 text-slate-800 shrink-0" />}
+                              {item.superAdminOnly && (
+                                <ShieldAlert className={`w-4 h-4 shrink-0 ${isFocusedSubItem ? 'text-amber-300' : 'text-slate-800'}`} />
+                              )}
                             </Link>
                           );
                         })}
@@ -634,13 +771,16 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   }}
                   aria-expanded={syncPopoverOpen}
                   title="Cloud sync status & offline queue recovery"
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-3 h-10 rounded-lg text-[14px] font-bold shrink-0 cursor-pointer transition-colors ${pillClass}`}
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-3 h-9 rounded-lg text-[14px] font-bold shrink-0 cursor-pointer transition-colors ${pillClass}`}
                 >
                   {pillIcon}
                   <span className="tabular-nums whitespace-nowrap">{pillLabel}</span>
                 </button>
               );
             })()}
+            {pathname !== '/' && pathname !== '/billing' && (
+              <WorkspaceCloseButton className="h-9 px-2.5 text-[14px]" />
+            )}
 
             {syncPopoverOpen && (
               <div

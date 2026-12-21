@@ -19,6 +19,7 @@ import {
   type LedgerReportExportConfig,
 } from '@/lib/ledger-report-export';
 import { formatINR } from '@/lib/money';
+import { compareNatural } from '@/lib/natural-sort';
 import { BarChart3, Printer, Download, RefreshCw, AlertTriangle } from 'lucide-react';
 
 function ProductWiseReportWorkspace() {
@@ -92,7 +93,7 @@ function ProductWiseReportWorkspace() {
         }
       }
     }
-    return Array.from(seen.values()).sort((a, b) => a.label.localeCompare(b.label));
+    return Array.from(seen.values()).sort((a, b) => compareNatural(a.label, b.label));
   }, [products]);
 
   const report = useMemo(

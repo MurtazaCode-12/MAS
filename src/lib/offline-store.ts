@@ -372,9 +372,26 @@ export interface CachedParty {
   promotional_prefs?: PartyPromotionalPrefs;
   opening_bills?: PartyOpeningBill[];
   last_followup_at?: string;
+  is_system_cash?: boolean;
   is_cash_counter?: boolean;
   last_followup_channel?: 'WHATSAPP' | 'EMAIL' | string;
   last_followup_note?: string;
+}
+
+export function isSystemCashParty(party?: {
+  is_system_cash?: boolean | null;
+  is_cash_counter?: boolean | null;
+  name?: string | null;
+  code?: string | null;
+} | null): boolean {
+  if (!party) return false;
+  if (party.is_system_cash === true || party.is_cash_counter === true) return true;
+  const upperName = String(party.name || '').trim().toUpperCase();
+  if (upperName === 'CASH' || upperName === 'COUNTER CASH' || upperName === 'COUNTER CASH CUSTOMER') {
+    return true;
+  }
+  const upperCode = String(party.code || '').trim().toUpperCase();
+  return upperCode === 'CASH-COUNTER' || upperCode === 'CUST-CASH';
 }
 
 export interface OfflineInvoiceRecord {
@@ -2665,6 +2682,16 @@ async function upsertQueueItemToSupabase(
         /^[0-9a-f]{64}$/i.test(item.payload.memo_delete_pin_hash)
           ? item.payload.memo_delete_pin_hash.toLowerCase()
           : null;
+      const oldModHash =
+        typeof item.payload?.old_modify_pin_hash === 'string' &&
+        /^[0-9a-f]{64}$/i.test(item.payload.old_modify_pin_hash)
+          ? item.payload.old_modify_pin_hash.toLowerCase()
+          : null;
+      const oldDelHash =
+        typeof item.payload?.old_delete_pin_hash === 'string' &&
+        /^[0-9a-f]{64}$/i.test(item.payload.old_delete_pin_hash)
+          ? item.payload.old_delete_pin_hash.toLowerCase()
+          : null;
       if (!modHash && !delHash) {
         return;
       }
@@ -2675,6 +2702,8 @@ async function upsertQueueItemToSupabase(
           p_delete_pin: null,
           p_modify_pin_hash: modHash,
           p_delete_pin_hash: delHash,
+          p_old_modify_pin_hash: oldModHash,
+          p_old_delete_pin_hash: oldDelHash,
         })
         .abortSignal(timeout.signal);
       if (error) throw error;
@@ -4049,11 +4078,11 @@ export async function resolveStoreCounterCashPartyId(storeId: string): Promise<s
   try {
     const { data } = await supabase
       .from('parties')
-      .select('id, code, name, is_cash_counter')
+      .select('id, code, name, is_system_cash, is_cash_counter')
       .eq('store_id', storeId)
       .eq('is_active', true)
       .is('deleted_at', null)
-      .or('is_cash_counter.eq.true,code.eq.CASH-COUNTER,code.eq.CUST-CASH')
+      .or('is_system_cash.eq.true,is_cash_counter.eq.true,code.eq.CASH-COUNTER,code.eq.CUST-CASH')
       .limit(1)
       .maybeSingle();
     if (data?.id) return data.id;
@@ -4756,6 +4785,67 @@ export async function applyOfflineMemoUpdate(params: {
   const nowIso = new Date().toISOString();
 
   const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
+  const partyRec = cleanPayload.party_id
+    ? await db.get('parties', cleanPayload.party_id).catch(() => undefined)
+    : undefined;
+  const targetIsCash = isSystemCashParty({
+    is_system_cash: partyRec?.is_system_cash ?? cleanPayload.is_system_cash,
+    is_cash_counter: partyRec?.is_cash_counter ?? cleanPayload.is_cash_counter,
+    name: partyRec?.name ?? cleanPayload.customer_name ?? cleanPayload.party_name,
+    code: partyRec?.code,
+  });
+
+  const autoCashPaymentId = `${params.invoiceId}-autocash`;
+  let computedPaid = Number(cleanPayload.paid_amount_paise ?? 0);
+  let computedBalance = Number(cleanPayload.balance_amount_paise ?? 0);
+  let computedPayStatus = String(cleanPayload.payment_status || 'UNPAID');
+
+  try {
+    const allPay = await db.getAllFromIndex('cached_payments', 'by-store', params.storeId);
+    const manualPaid = allPay
+      .filter(
+        (p: any) =>
+          String(p?.invoice_id || '') === params.invoiceId &&
+          p?.id !== autoCashPaymentId &&
+          !p?.is_auto_cash &&
+          String(p?.status || 'ACTIVE').toUpperCase() === 'ACTIVE'
+      )
+      .reduce((s: number, p: any) => s + Math.max(0, Number(p?.amount_paise || 0) + Number(p?.discount_paise || 0)), 0);
+
+    const netGrand = Number(cleanPayload.grand_total_paise ?? cleanPayload.total_paise ?? 0);
+    if (targetIsCash) {
+      const targetAuto = Math.max(0, netGrand - manualPaid);
+      computedPaid = Math.max(0, netGrand);
+      computedBalance = netGrand - computedPaid;
+      computedPayStatus = 'PAID';
+      if (targetAuto > 0) {
+        await db.put('cached_payments', {
+          id: autoCashPaymentId,
+          store_id: params.storeId,
+          party_id: cleanPayload.party_id,
+          invoice_id: params.invoiceId,
+          payment_number: `CASH-${cleanPayload.invoice_number || params.invoiceId}`,
+          payment_date: cleanPayload.invoice_date,
+          amount_paise: targetAuto,
+          discount_paise: 0,
+          payment_mode: 'CASH',
+          is_auto_cash: true,
+          notes: 'Auto Counter Cash Settlement (Offline)',
+          status: 'ACTIVE',
+        });
+      } else {
+        await db.delete('cached_payments', autoCashPaymentId).catch(() => undefined);
+      }
+    } else {
+      await db.delete('cached_payments', autoCashPaymentId).catch(() => undefined);
+      computedPaid = manualPaid;
+      computedBalance = netGrand - manualPaid;
+      computedPayStatus = computedBalance <= 0 && (manualPaid > 0 || netGrand <= 0) ? 'PAID' : manualPaid > 0 ? 'PARTIAL' : 'UNPAID';
+    }
+  } catch {
+    // Non-fatal
+  }
+
   if (existingCached) {
     await db.put('cached_invoices', {
       ...existingCached,
@@ -4775,9 +4865,10 @@ export async function applyOfflineMemoUpdate(params: {
       notes: cleanPayload.notes,
       total_paise: cleanPayload.total_paise,
       grand_total_paise: cleanPayload.grand_total_paise,
-      paid_amount_paise: cleanPayload.paid_amount_paise,
-      balance_amount_paise: cleanPayload.balance_amount_paise,
-      payment_status: cleanPayload.payment_status,
+      paid_amount_paise: computedPaid,
+      balance_amount_paise: computedBalance,
+      balance_due_paise: computedBalance,
+      payment_status: computedPayStatus,
       invoice_items: cleanPayload.items || existingCached.invoice_items,
       updated_at: nowIso,
     });
@@ -5269,6 +5360,8 @@ export async function enqueueStoreMemoPinsSync(params: {
   storeId: string;
   memo_modify_pin_hash?: string | null;
   memo_delete_pin_hash?: string | null;
+  old_modify_pin_hash?: string | null;
+  old_delete_pin_hash?: string | null;
 }): Promise<void> {
   const storeId = String(params.storeId || '').trim();
   if (!storeId) {
@@ -5277,6 +5370,8 @@ export async function enqueueStoreMemoPinsSync(params: {
 
   const rawMod = params.memo_modify_pin_hash ? String(params.memo_modify_pin_hash).trim().toLowerCase() : null;
   const rawDel = params.memo_delete_pin_hash ? String(params.memo_delete_pin_hash).trim().toLowerCase() : null;
+  const rawOldMod = params.old_modify_pin_hash ? String(params.old_modify_pin_hash).trim().toLowerCase() : null;
+  const rawOldDel = params.old_delete_pin_hash ? String(params.old_delete_pin_hash).trim().toLowerCase() : null;
 
   if (rawMod && !/^[0-9a-f]{64}$/.test(rawMod)) {
     throw new Error('Modify Memo PIN hash must be a 64-character lowercase hex digest.');
@@ -5295,6 +5390,8 @@ export async function enqueueStoreMemoPinsSync(params: {
 
   const mergedModHash = rawMod ?? (existing?.payload?.memo_modify_pin_hash || null);
   const mergedDelHash = rawDel ?? (existing?.payload?.memo_delete_pin_hash || null);
+  const mergedOldModHash = rawOldMod ?? (existing?.payload?.old_modify_pin_hash || null);
+  const mergedOldDelHash = rawOldDel ?? (existing?.payload?.old_delete_pin_hash || null);
 
   await db.put('pending_sync_queue', {
     queue_id: queueId,
@@ -5306,6 +5403,8 @@ export async function enqueueStoreMemoPinsSync(params: {
       store_id: storeId,
       memo_modify_pin_hash: mergedModHash,
       memo_delete_pin_hash: mergedDelHash,
+      old_modify_pin_hash: mergedOldModHash,
+      old_delete_pin_hash: mergedOldDelHash,
     },
     status: 'pending',
     retry_count: 0,

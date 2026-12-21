@@ -4,12 +4,14 @@ export interface ProfileConfig {
   enable_b2b_documents: boolean;
   enable_advanced_tax_invoice: boolean;
   enable_extended_pricing: boolean;
+  show_mrp_discount_in_items: boolean;
 }
 
 export const DEFAULT_PROFILE_CONFIG: ProfileConfig = {
   enable_b2b_documents: false,
   enable_advanced_tax_invoice: false,
   enable_extended_pricing: false,
+  show_mrp_discount_in_items: false,
 };
 
 export function normalizeProfileConfig(raw: unknown): ProfileConfig {
@@ -21,6 +23,7 @@ export function normalizeProfileConfig(raw: unknown): ProfileConfig {
     enable_b2b_documents: obj.enable_b2b_documents === true,
     enable_advanced_tax_invoice: obj.enable_advanced_tax_invoice === true,
     enable_extended_pricing: obj.enable_extended_pricing === true,
+    show_mrp_discount_in_items: obj.show_mrp_discount_in_items === true,
   };
 }
 

@@ -541,16 +541,29 @@ export function computeSalespersonLedgerSummary(params: {
  * Computes separate Tax Invoice Pending and Estimate Memo Pending totals (in paise)
  * using exact Decimal arithmetic, excluding cancelled/voided bills and converted memos.
  */
+export interface SeparateVoucherTotals {
+  taxInvoiceBilledPaise: number;
+  taxInvoicePaidPaise: number;
+  taxInvoicePendingPaise: number;
+  estimateMemoBilledPaise: number;
+  estimateMemoPaidPaise: number;
+  estimateMemoPendingPaise: number;
+}
+
 export function computeSeparateVoucherPendingTotals(params: {
   invoices: LedgerInvoiceInput[];
   allowedPartyIds?: Set<string>;
   fromDate?: string;
   toDate?: string;
   salespersonName?: string;
-}): { taxInvoicePendingPaise: number; estimateMemoPendingPaise: number } {
+}): SeparateVoucherTotals {
   const { invoices, allowedPartyIds, fromDate, toDate, salespersonName } = params;
   const spNorm = (salespersonName || '').trim().toLowerCase();
+  let taxBilled = new Decimal(0);
+  let taxPaid = new Decimal(0);
   let taxPending = new Decimal(0);
+  let memoBilled = new Decimal(0);
+  let memoPaid = new Decimal(0);
   let memoPending = new Decimal(0);
 
   for (const inv of invoices || []) {
@@ -571,17 +584,124 @@ export function computeSeparateVoucherPendingTotals(params: {
       0,
       Math.trunc(Number(inv.balance_amount_paise ?? Math.max(0, total - paid)))
     );
-    if (bal <= 0) continue;
 
     if (isMemoVoucherType(inv.invoice_type)) {
-      memoPending = memoPending.plus(bal);
+      memoBilled = memoBilled.plus(total);
+      memoPaid = memoPaid.plus(paid);
+      if (bal > 0) memoPending = memoPending.plus(bal);
     } else {
-      taxPending = taxPending.plus(bal);
+      taxBilled = taxBilled.plus(total);
+      taxPaid = taxPaid.plus(paid);
+      if (bal > 0) taxPending = taxPending.plus(bal);
     }
   }
 
   return {
+    taxInvoiceBilledPaise: taxBilled.toNumber(),
+    taxInvoicePaidPaise: taxPaid.toNumber(),
     taxInvoicePendingPaise: taxPending.toNumber(),
+    estimateMemoBilledPaise: memoBilled.toNumber(),
+    estimateMemoPaidPaise: memoPaid.toNumber(),
     estimateMemoPendingPaise: memoPending.toNumber(),
   };
+}
+
+export interface BillwiseBalanceRow {
+  invoiceId: string;
+  refNo: string;
+  date: string;
+  dateDDMMYY: string;
+  invoiceType: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'ESTIMATE_MEMO';
+  isMemo: boolean;
+  partyId: string;
+  partyName: string;
+  areaName: string;
+  salespersonName: string;
+  billAmtPaise: number;
+  paidPaise: number;
+  pendingBalancePaise: number;
+}
+
+export function buildBillwiseBalanceRows(params: {
+  invoices: LedgerInvoiceInput[];
+  parties?: LedgerPartyInput[];
+  areas?: Array<{ id: string; name: string }>;
+  allowedPartyIds?: Set<string>;
+  fromDate?: string;
+  toDate?: string;
+  voucherScope?: 'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE';
+  salespersonName?: string;
+}): BillwiseBalanceRow[] {
+  const {
+    invoices,
+    parties = [],
+    areas = [],
+    allowedPartyIds,
+    fromDate,
+    toDate,
+    voucherScope = 'ALL',
+    salespersonName,
+  } = params;
+  const partyById = new Map<string, LedgerPartyInput>();
+  for (const p of parties) {
+    if (p?.id) partyById.set(p.id, p);
+  }
+  const areaNameById = new Map<string, string>();
+  for (const a of areas) {
+    if (a?.id && a?.name) areaNameById.set(a.id, a.name);
+  }
+  const spNorm = (salespersonName || '').trim().toLowerCase();
+  const rows: BillwiseBalanceRow[] = [];
+
+  for (const inv of invoices || []) {
+    if (!inv) continue;
+    const status = String(inv.status || 'ACTIVE').toUpperCase();
+    if (status === 'VOIDED' || status === 'CANCELLED') continue;
+    const isMemo = isMemoVoucherType(inv.invoice_type);
+    if (isMemo && Boolean(inv.is_converted)) continue;
+    if (voucherScope === 'PAKKA_GST' && isMemo) continue;
+    if (voucherScope === 'KACCHA_ESTIMATE' && !isMemo) continue;
+    if (allowedPartyIds && !allowedPartyIds.has(inv.party_id)) continue;
+    if (spNorm && (inv.salesperson_name || '').trim().toLowerCase() !== spNorm) continue;
+
+    const invDate = (inv.invoice_date || '').slice(0, 10);
+    if (fromDate && invDate && invDate < fromDate) continue;
+    if (toDate && invDate && invDate > toDate) continue;
+
+    const total = Math.max(0, Math.trunc(Number(inv.total_paise || 0)));
+    const paid = Math.max(0, Math.trunc(Number(inv.paid_amount_paise || 0)));
+    const bal = Math.max(
+      0,
+      Math.trunc(Number(inv.balance_amount_paise ?? Math.max(0, total - paid)))
+    );
+    if (bal <= 0) continue;
+
+    const party = partyById.get(inv.party_id);
+    const partyName = (party?.name || inv.party_name || 'Unknown Party').trim();
+    const areaName = party ? resolvePartyAreaName(party, areaNameById) : 'Unassigned';
+
+    rows.push({
+      invoiceId: inv.id,
+      refNo: inv.invoice_number || '-',
+      date: invDate,
+      dateDDMMYY: formatLedgerDateDDMMYY(invDate),
+      invoiceType: inv.invoice_type,
+      isMemo,
+      partyId: inv.party_id,
+      partyName,
+      areaName,
+      salespersonName: (inv.salesperson_name || party?.salesperson_name || '').trim(),
+      billAmtPaise: total,
+      paidPaise: paid,
+      pendingBalancePaise: bal,
+    });
+  }
+
+  rows.sort((a, b) => {
+    const cmp = (a.date || '').localeCompare(b.date || '');
+    if (cmp !== 0) return cmp;
+    return (a.refNo || '').localeCompare(b.refNo || '');
+  });
+
+  return rows;
 }

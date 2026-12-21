@@ -31,6 +31,7 @@ import {
   type CachedParty,
 } from '@/lib/offline-store';
 import {
+  buildBillwiseBalanceRows,
   computeCustomerLedgerStatement,
   computeSeparateVoucherPendingTotals,
   formatLedgerDateDDMMYY,
@@ -76,6 +77,7 @@ function CustomerLedgerContent() {
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
+  const [billwiseMode, setBillwiseMode] = useState(false);
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isSendingWa, setIsSendingWa] = useState(false);
   const [focusedRowIdx, setFocusedRowIdx] = useState<number>(0);
@@ -313,44 +315,71 @@ function CustomerLedgerContent() {
     });
   }, [allInvoices, selectedParties, fromDate, toDate]);
 
+  const billwiseRows = useMemo(() => {
+    const allowedPartyIds = new Set(selectedParties.map((p) => p.id));
+    return buildBillwiseBalanceRows({
+      invoices: allInvoices,
+      parties,
+      allowedPartyIds,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+      voucherScope,
+    });
+  }, [allInvoices, parties, selectedParties, fromDate, toDate, voucherScope]);
+
   const isDeletableMemoRow = useCallback((row?: CustomerLedgerTxRow | null): boolean => {
     return Boolean(row && row.invoiceId && row.voucherType === 'ESTIMATE_MEMO' && !row.isConvertedMemo);
   }, []);
 
-  const deletableMemoIds = useMemo(
-    () => statement.rows.filter(isDeletableMemoRow).map((r) => r.invoiceId as string),
-    [statement.rows, isDeletableMemoRow]
-  );
+  const deletableMemoIds = useMemo(() => {
+    if (billwiseMode) {
+      return billwiseRows.filter((r) => r.isMemo).map((r) => r.invoiceId);
+    }
+    return statement.rows.filter(isDeletableMemoRow).map((r) => r.invoiceId as string);
+  }, [billwiseMode, billwiseRows, statement.rows, isDeletableMemoRow]);
 
   useEffect(() => {
     setSelectedMemoIds(new Set());
     setFocusedRowIdx(0);
-  }, [selectedParty?.id, voucherScope, fromDate, toDate]);
+  }, [selectedParty?.id, voucherScope, fromDate, toDate, billwiseMode]);
 
   useEffect(() => {
-    if (!selectedParty || deletePinOpen) return;
+    if (deletePinOpen) return;
+    if (!billwiseMode && !selectedParty) return;
+    const activeRowCount = billwiseMode ? billwiseRows.length : statement.rows.length;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (statement.rows.length === 0) return;
+      if (activeRowCount === 0) return;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setFocusedRowIdx((prev) => Math.min(statement.rows.length - 1, prev + 1));
+        setFocusedRowIdx((prev) => Math.min(activeRowCount - 1, prev + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setFocusedRowIdx((prev) => Math.max(0, prev - 1));
       } else if (e.key === 'F3') {
         e.preventDefault();
         e.stopPropagation();
-        const row = statement.rows[focusedRowIdx];
-        if (!isDeletableMemoRow(row) || !row?.invoiceId) return;
-        setSelectedMemoIds((prev) => {
-          const next = new Set(prev);
-          if (next.has(row.invoiceId!)) next.delete(row.invoiceId!);
-          else next.add(row.invoiceId!);
-          return next;
-        });
+        if (billwiseMode) {
+          const row = billwiseRows[focusedRowIdx];
+          if (!row?.isMemo) return;
+          setSelectedMemoIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(row.invoiceId)) next.delete(row.invoiceId);
+            else next.add(row.invoiceId);
+            return next;
+          });
+        } else {
+          const row = statement.rows[focusedRowIdx];
+          if (!isDeletableMemoRow(row) || !row?.invoiceId) return;
+          setSelectedMemoIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(row.invoiceId!)) next.delete(row.invoiceId!);
+            else next.add(row.invoiceId!);
+            return next;
+          });
+        }
       } else if (e.key === 'F1') {
         e.preventDefault();
         e.stopPropagation();
@@ -367,6 +396,8 @@ function CustomerLedgerContent() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     selectedParty,
+    billwiseMode,
+    billwiseRows,
     deletePinOpen,
     statement.rows,
     focusedRowIdx,
@@ -484,11 +515,97 @@ function CustomerLedgerContent() {
         credit_paise: r.creditPaise,
         running_balance_paise: r.runningBalancePaise,
       })),
-      pendingBills: [],
+      pendingBills: billwiseRows.map((r) => ({
+        docNumber: r.refNo,
+        billDate: r.dateDDMMYY,
+        docType: r.isMemo ? 'Estimate Memo' : 'Tax Invoice',
+        totalPaise: r.billAmtPaise,
+        paidPaise: r.paidPaise,
+        balanceDuePaise: r.pendingBalancePaise,
+      })),
+    };
+  };
+
+  const buildBillwiseExportConfig = (): LedgerReportExportConfig => {
+    const filterDesc =
+      selectedPartyIds.length === 0
+        ? `All Customers (${selectedParties.length})`
+        : selectedParties.map((p) => p.name).join(', ');
+    const totalBilled = billwiseRows.reduce((s, r) => s + r.billAmtPaise, 0);
+    const totalPaid = billwiseRows.reduce((s, r) => s + r.paidPaise, 0);
+    const totalPending = billwiseRows.reduce((s, r) => s + r.pendingBalancePaise, 0);
+    const includePartyCol = !selectedParty;
+    return {
+      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+      title: selectedParty ? `Billwise Balance — ${selectedParty.name}` : 'Billwise Balance Report',
+      subtitle: `Pending Bills Only | Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()}`,
+      filterSummary: `${filterDesc} | Tax Pending: ${formatINR(pendingSplit.taxInvoicePendingPaise)} | Memo Pending: ${formatINR(pendingSplit.estimateMemoPendingPaise)}`,
+      filename: `Billwise_Balance_${selectedParty ? selectedParty.name.replace(/[^A-Za-z0-9_-]/g, '_') : 'All'}_${getTodayISO()}`,
+      columns: includePartyCol
+        ? [
+            { label: 'RefNo', widthPct: 14, align: 'LEFT' },
+            { label: 'Date', widthPct: 11, align: 'LEFT' },
+            { label: 'Type', widthPct: 12, align: 'LEFT' },
+            { label: 'Customer', widthPct: 24, align: 'LEFT' },
+            { label: 'Bill Amt', widthPct: 13, align: 'RIGHT' },
+            { label: 'Paid', widthPct: 13, align: 'RIGHT' },
+            { label: 'Pending', widthPct: 13, align: 'RIGHT' },
+          ]
+        : [
+            { label: 'RefNo', widthPct: 18, align: 'LEFT' },
+            { label: 'Date', widthPct: 14, align: 'LEFT' },
+            { label: 'Type', widthPct: 17, align: 'LEFT' },
+            { label: 'Bill Amt', widthPct: 17, align: 'RIGHT' },
+            { label: 'Paid', widthPct: 17, align: 'RIGHT' },
+            { label: 'Pending', widthPct: 17, align: 'RIGHT' },
+          ],
+      rows: billwiseRows.map((r) =>
+        includePartyCol
+          ? [
+              r.refNo,
+              r.dateDDMMYY,
+              r.isMemo ? 'Memo' : 'Tax Inv',
+              r.partyName,
+              formatINR(r.billAmtPaise),
+              formatINR(r.paidPaise),
+              formatINR(r.pendingBalancePaise),
+            ]
+          : [
+              r.refNo,
+              r.dateDDMMYY,
+              r.isMemo ? 'Memo' : 'Tax Inv',
+              formatINR(r.billAmtPaise),
+              formatINR(r.paidPaise),
+              formatINR(r.pendingBalancePaise),
+            ]
+      ),
+      totalsRow: includePartyCol
+        ? [
+            `TOTAL (${billwiseRows.length})`,
+            '',
+            '',
+            '',
+            formatINR(totalBilled),
+            formatINR(totalPaid),
+            formatINR(totalPending),
+          ]
+        : [
+            `TOTAL (${billwiseRows.length})`,
+            '',
+            '',
+            formatINR(totalBilled),
+            formatINR(totalPaid),
+            formatINR(totalPending),
+          ],
     };
   };
 
   const handlePrintStatement = async () => {
+    if (billwiseMode) {
+      const res = await printLedgerOrReportTable(buildBillwiseExportConfig(), 'A5');
+      if (!res.ok) showBanner(res.error || 'Could not print billwise balance.', 'error');
+      return;
+    }
     if (selectedParty) {
       const res = await printCustomerLedgerStatement(buildSingleLedgerPdfInput(), { format: 'A5' });
       if (!res.ok) showBanner(res.error || 'Could not print customer statement.', 'error');
@@ -499,6 +616,11 @@ function CustomerLedgerContent() {
   };
 
   const handleExportPdf = () => {
+    if (billwiseMode) {
+      exportLedgerOrReportPdf(buildBillwiseExportConfig());
+      showBanner(`Downloaded Billwise Balance PDF (${billwiseRows.length} pending bills).`);
+      return;
+    }
     if (selectedParty) {
       const blob = generateLedgerPdfBlob(buildSingleLedgerPdfInput(), 'A4');
       downloadPdfBlob(blob, `Ledger_${selectedParty.name.replace(/[^A-Za-z0-9_-]/g, '_')}_${getTodayISO()}`);
@@ -655,8 +777,8 @@ function CustomerLedgerContent() {
 
       {/* Filter Toolbar */}
       <div className="bg-amber-100 border-2 border-amber-300 rounded-xl p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-6 space-y-1">
-          <label className="block text-[14px] font-bold text-slate-900">
+        <div className="md:col-span-5 space-y-1">
+          <label className="block text-[15px] font-bold text-slate-900">
             Select Customers ({parties.length} Total)
           </label>
           <MultiSelectFilter
@@ -670,7 +792,7 @@ function CustomerLedgerContent() {
         </div>
 
         <div className="md:col-span-3 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+          <label className="block text-[13px] font-bold uppercase tracking-wider text-[#475569]">
             Voucher Scope
           </label>
           <div className="inline-flex w-full rounded-[6px] border border-[#CBD5E1] bg-[#F8FAFC] p-0.5">
@@ -683,7 +805,7 @@ function CustomerLedgerContent() {
                 key={opt.id}
                 type="button"
                 onClick={() => setVoucherScope(opt.id)}
-                className={`flex-1 h-[34px] px-2 rounded-[4px] text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex-1 h-[38px] px-2 rounded-[4px] text-[13px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
                   voucherScope === opt.id
                     ? opt.id === 'PAKKA_GST'
                       ? 'bg-[#2563EB] text-white'
@@ -764,6 +886,18 @@ function CustomerLedgerContent() {
               className="h-7 px-2.5 rounded border bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9] text-[11px] font-semibold cursor-pointer"
             >
               Last 30 Days
+            </button>
+            <button
+              type="button"
+              onClick={() => setBillwiseMode((prev) => !prev)}
+              className={`h-8 px-3.5 rounded-[6px] border-2 text-[13px] font-bold transition-colors cursor-pointer ml-2 ${
+                billwiseMode
+                  ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                  : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
+              }`}
+              title="Show only pending Tax Invoices and Estimate Memos with Balance Due > 0"
+            >
+              {billwiseMode ? '✓ Billwise Balance (Pending Only)' : 'Billwise Balance'}
             </button>
           </div>
 
@@ -846,29 +980,158 @@ function CustomerLedgerContent() {
         </div>
 
         <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
-          <div className="text-[14px] font-bold uppercase tracking-wider text-blue-950">
-            Tax Invoice Pending
+          <div className="text-[15px] font-bold uppercase tracking-wider text-blue-950">
+            Tax Invoice Totals
           </div>
-          <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
+          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-blue-950 mt-1">
             {formatINR(pendingSplit.taxInvoicePendingPaise)}
+            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-blue-900 font-mono tabular-nums">
+            <span>Billed: {formatINR(pendingSplit.taxInvoiceBilledPaise)}</span>
+            <span>Paid: {formatINR(pendingSplit.taxInvoicePaidPaise)}</span>
           </div>
         </div>
 
         <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
-          <div className="text-[14px] font-bold uppercase tracking-wider text-amber-950">
-            Estimate Memo Pending
+          <div className="text-[15px] font-bold uppercase tracking-wider text-amber-950">
+            Estimate Memo Totals
           </div>
-          <div className="text-2xl font-extrabold font-mono tabular-nums text-amber-950 mt-1">
+          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-amber-950 mt-1">
             {formatINR(pendingSplit.estimateMemoPendingPaise)}
+            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-amber-900 font-mono tabular-nums">
+            <span>Billed: {formatINR(pendingSplit.estimateMemoBilledPaise)}</span>
+            <span>Paid: {formatINR(pendingSplit.estimateMemoPaidPaise)}</span>
           </div>
         </div>
       </div>
 
-      {/* Statement Ledger Table (1 customer = itemized statement; 0/All or >=2 = multi-customer ledger summary) */}
+      {/* Statement Ledger Table (Billwise Balance OR 1 customer itemized statement OR multi-customer summary) */}
       <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
         {isLoading ? (
           <div className="p-4">
             <SkeletonLoader rows={6} variant="table" />
+          </div>
+        ) : billwiseMode ? (
+          <div className="overflow-x-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-indigo-50 border-b border-indigo-200 text-xs">
+              <div className="text-indigo-950 font-semibold text-[14px]">
+                Billwise Balance — Pending Invoices &amp; Memos ({billwiseRows.length}) &bull;{' '}
+                <span className="text-xs font-medium text-indigo-800">
+                  ↑/↓ Navigate &bull; F3 Toggle Memo &bull; F1 Select All Memos &bull; Del Delete Selected
+                </span>
+              </div>
+              {selectedMemoIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setDeletePinOpen(true)}
+                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Selected ({selectedMemoIds.size})</span>
+                </button>
+              )}
+            </div>
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
+                  <th className="py-2.5 px-2 w-10 text-center">Sel</th>
+                  <th className="py-2.5 px-3 w-36">RefNo</th>
+                  <th className="py-2.5 px-3 w-28">Date</th>
+                  <th className="py-2.5 px-3 w-36">Type</th>
+                  {!selectedParty && <th className="py-2.5 px-3">Customer</th>}
+                  <th className="py-2.5 px-3 text-right w-36">Bill Amt (₹)</th>
+                  <th className="py-2.5 px-3 text-right w-36">Paid / Adjusted (₹)</th>
+                  <th className="py-2.5 px-3 text-right w-40">Pending Balance (₹)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0] text-[16px]">
+                {billwiseRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={selectedParty ? 7 : 8} className="py-8 text-center text-[16px] font-medium text-[#64748B]">
+                      No pending Tax Invoices or Estimate Memos matched your filter.
+                    </td>
+                  </tr>
+                ) : (
+                  billwiseRows.map((row, rowIdx) => {
+                    const isSelected = row.isMemo && selectedMemoIds.has(row.invoiceId);
+                    const isFocused = rowIdx === focusedRowIdx;
+                    return (
+                      <tr
+                        key={row.invoiceId}
+                        onClick={() => setFocusedRowIdx(rowIdx)}
+                        className={`transition-colors font-semibold ${
+                          isSelected
+                            ? 'bg-rose-100'
+                            : !row.isMemo
+                              ? 'bg-blue-100/70 hover:bg-blue-100'
+                              : 'bg-white hover:bg-amber-50/70'
+                        } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
+                      >
+                        <td className="py-2.5 px-2 text-center">
+                          {row.isMemo ? (
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => {
+                                setFocusedRowIdx(rowIdx);
+                                setSelectedMemoIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(row.invoiceId)) next.delete(row.invoiceId);
+                                  else next.add(row.invoiceId);
+                                  return next;
+                                });
+                              }}
+                              className="w-4 h-4 accent-[#DC2626] cursor-pointer"
+                            />
+                          ) : (
+                            <span className="text-xs text-[#CBD5E1]">—</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold text-[#0F172A]">
+                          <button
+                            type="button"
+                            onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
+                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
+                          >
+                            <span>{row.refNo}</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[15px] text-[#475569]">
+                          {row.dateDDMMYY}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
+                              row.isMemo
+                                ? 'bg-amber-200 text-amber-950'
+                                : 'bg-blue-200 text-blue-950'
+                            }`}
+                          >
+                            {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
+                          </span>
+                        </td>
+                        {!selectedParty && (
+                          <td className="py-2.5 px-3 text-[#0F172A]">{row.partyName}</td>
+                        )}
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
+                          {formatINR(row.billAmtPaise)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
+                          {formatINR(row.paidPaise)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-extrabold text-[#B45309]">
+                          {formatINR(row.pendingBalancePaise)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
           </div>
         ) : !selectedParty ? (
           <div className="overflow-x-auto">
@@ -1131,7 +1394,13 @@ function CustomerLedgerContent() {
           let deletedCount = 0;
 
           for (const invId of idsToDelete) {
-            const matchedRow = statement.rows.find((r) => r.invoiceId === invId);
+            const matchedRow =
+              statement.rows.find((r) => r.invoiceId === invId) ||
+              billwiseRows.find((r) => r.invoiceId === invId);
+            const matchedDocNo =
+              matchedRow && 'docNumber' in matchedRow
+                ? matchedRow.docNumber
+                : matchedRow?.refNo;
             if (isOnline && isSupabaseConfigured() && supabase) {
               const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
                 p_store_id: storeId,
@@ -1151,7 +1420,7 @@ function CustomerLedgerContent() {
               await applyOfflineMemoDelete({
                 storeId,
                 invoiceId: invId,
-                invoiceNumber: matchedRow?.docNumber,
+                invoiceNumber: matchedDocNo,
                 reason: 'Deleted from Customer Ledger (Offline)',
                 deletePinHash: pinHash,
               });

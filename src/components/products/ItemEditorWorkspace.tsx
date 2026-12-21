@@ -31,6 +31,7 @@ import {
   calculateMrpSalePriceRupeesString,
   clampMrpDiscountPercent,
 } from '@/lib/mrp-pricing';
+import { sortVariantsNaturally } from '@/lib/natural-sort';
 import { itemSchema, formatZodError } from '@/lib/validators';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useProfileConfig } from '@/hooks/useProfileConfig';
@@ -119,7 +120,7 @@ export default function ItemEditorWorkspace({
   onClose,
 }: ItemEditorWorkspaceProps) {
   const { activeStore, isReadOnlyLicense } = useTenantConfig();
-  const { enable_extended_pricing } = useProfileConfig();
+  const { enable_extended_pricing, show_mrp_discount_in_items } = useProfileConfig();
   const { categories: liveCategories } = useMasterData();
   const workspaceRootRef = useRef<HTMLDivElement>(null);
   const [saveToast, setSaveToast] = useState<string | null>(null);
@@ -171,7 +172,8 @@ export default function ItemEditorWorkspace({
       const fallbackGst = initialProduct.gst_rate ?? 18;
 
       if (initialProduct.variants && initialProduct.variants.length > 0) {
-        return initialProduct.variants.map((v, idx) => {
+        const sortedVariants = sortVariantsNaturally(initialProduct.variants);
+        const mapped = sortedVariants.map((v, idx) => {
           const rowMrpPaise = v.mrp_paise ?? fallbackMrp;
           const rowDisc = v.mrp_discount_percent ?? fallbackMrpDisc;
           return {
@@ -196,6 +198,21 @@ export default function ItemEditorWorkspace({
             is_hidden: Boolean(v.is_hidden),
           };
         });
+        const matchedCat = liveCategories.find(
+          (c) => c.name.trim().toLowerCase() === initialCategoryName.trim().toLowerCase()
+        );
+        const defaultDiscStr = String(
+          clampMrpDiscountPercent(matchedCat?.default_mrp_discount_percent ?? fallbackMrpDisc ?? 0)
+        );
+        return [
+          ...mapped,
+          buildBlankRow(itemCode, mapped.length, {
+            uom: fallbackUom,
+            hsn_code: fallbackHsn,
+            gst_rate: fallbackGst,
+            mrp_discount_str: defaultDiscStr,
+          }),
+        ];
       }
 
       return [
@@ -1053,35 +1070,39 @@ export default function ItemEditorWorkspace({
                       className="w-full h-[48px] px-2.5 text-[16px] font-mono font-bold text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
                     />
                   </div>
-                  <div>
-                    <label className="block mas-label mb-1">6. MRP (₹)</label>
-                    <input
-                      data-enter-cell="true"
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={row.mrp_str}
-                      onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
-                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
-                      placeholder="0.00"
-                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mas-label mb-1">7. Disc on MRP %</label>
-                    <input
-                      data-enter-cell="true"
-                      type="number"
-                      step="any"
-                      min="0"
-                      max="100"
-                      value={row.mrp_discount_str}
-                      onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
-                      onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
-                      placeholder="0"
-                      className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-lg mas-focus-ring"
-                    />
-                  </div>
+                  {show_mrp_discount_in_items && (
+                    <>
+                      <div>
+                        <label className="block mas-label mb-1">6. MRP (₹)</label>
+                        <input
+                          data-enter-cell="true"
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={row.mrp_str}
+                          onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
+                          onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
+                          placeholder="0.00"
+                          className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                        />
+                      </div>
+                      <div>
+                        <label className="block mas-label mb-1">7. Disc on MRP %</label>
+                        <input
+                          data-enter-cell="true"
+                          type="number"
+                          step="any"
+                          min="0"
+                          max="100"
+                          value={row.mrp_discount_str}
+                          onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
+                          onKeyDown={(e) => handleMatrixCellKeyDown(e, 'mobile', rIdx)}
+                          placeholder="0"
+                          className="w-full h-[48px] px-3 text-[16px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-lg mas-focus-ring"
+                        />
+                      </div>
+                    </>
+                  )}
                   {enable_extended_pricing && (
                     <div>
                       <label className="block mas-label mb-1">List Price ₹</label>
@@ -1176,12 +1197,16 @@ export default function ItemEditorWorkspace({
                   <th className="py-3 px-2 w-24 border-r border-[#E2E8F0]">3. Unit</th>
                   <th className="py-3 px-2 w-24 border-r border-[#E2E8F0]">4. HSN / SAC</th>
                   <th className="py-3 px-2 w-24 border-r border-[#E2E8F0]">5. GST %</th>
-                  <th className="py-3 px-2.5 w-28 text-right border-r border-[#E2E8F0]">
-                    MRP (₹)
-                  </th>
-                  <th className="py-3 px-2.5 w-24 text-right border-r border-[#E2E8F0] text-[#2563EB]">
-                    Disc %
-                  </th>
+                  {show_mrp_discount_in_items && (
+                    <>
+                      <th className="py-3 px-2.5 w-28 text-right border-r border-[#E2E8F0]">
+                        MRP (₹)
+                      </th>
+                      <th className="py-3 px-2.5 w-24 text-right border-r border-[#E2E8F0] text-[#2563EB]">
+                        Disc %
+                      </th>
+                    </>
+                  )}
                   {enable_extended_pricing && (
                     <th className="py-3 px-2.5 w-28 text-right border-r border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]">
                       List Price ₹
@@ -1330,36 +1355,40 @@ export default function ItemEditorWorkspace({
                       />
                     </td>
 
-                    {/* MRP (₹) */}
-                    <td className="p-1.5 border-r border-[#E2E8F0]">
-                      <input
-                        data-enter-cell="true"
-                        type="number"
-                        step="any"
-                        min="0"
-                        value={row.mrp_str}
-                        onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
-                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
-                        placeholder="0.00"
-                        className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
-                      />
-                    </td>
+                    {show_mrp_discount_in_items && (
+                      <>
+                        {/* MRP (₹) */}
+                        <td className="p-1.5 border-r border-[#E2E8F0]">
+                          <input
+                            data-enter-cell="true"
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={row.mrp_str}
+                            onChange={(e) => updateRowField(rIdx, 'mrp_str', e.target.value)}
+                            onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
+                            placeholder="0.00"
+                            className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#0F172A] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                          />
+                        </td>
 
-                    {/* Discount on MRP (%) */}
-                    <td className="p-1.5 border-r border-[#E2E8F0]">
-                      <input
-                        data-enter-cell="true"
-                        type="number"
-                        step="any"
-                        min="0"
-                        max="100"
-                        value={row.mrp_discount_str}
-                        onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
-                        onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
-                        placeholder="0"
-                        className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-md mas-focus-ring"
-                      />
-                    </td>
+                        {/* Discount on MRP (%) */}
+                        <td className="p-1.5 border-r border-[#E2E8F0]">
+                          <input
+                            data-enter-cell="true"
+                            type="number"
+                            step="any"
+                            min="0"
+                            max="100"
+                            value={row.mrp_discount_str}
+                            onChange={(e) => updateRowField(rIdx, 'mrp_discount_str', e.target.value)}
+                            onKeyDown={(e) => handleMatrixCellKeyDown(e, 'desktop', rIdx)}
+                            placeholder="0"
+                            className="w-full h-10 px-2 text-[15px] font-mono font-bold text-right tabular-nums text-[#2563EB] bg-white border border-slate-300 rounded-md mas-focus-ring"
+                          />
+                        </td>
+                      </>
+                    )}
 
                     {/* List Price (Extended Pricing Only) */}
                     {enable_extended_pricing && (

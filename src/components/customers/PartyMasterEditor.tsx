@@ -1664,7 +1664,11 @@ export default function PartyMasterEditor({
             <span>New</span>
           </button>
 
-          {!isNew && party && onDeleted && (
+          {!isNew && party && ((party as any).is_system_cash || (party as any).is_cash_counter || party.name?.trim().toUpperCase() === 'CASH') ? (
+            <span className="min-h-[38px] px-3 bg-sky-100 border border-sky-300 text-sky-900 rounded-[6px] font-bold text-xs inline-flex items-center">
+              Built-in
+            </span>
+          ) : !isNew && party && onDeleted ? (
             <button
               type="button"
               tabIndex={-1}
@@ -1676,7 +1680,7 @@ export default function PartyMasterEditor({
               <Trash2 className="w-4 h-4" />
               <span>Delete</span>
             </button>
-          )}
+          ) : null}
 
           <button
             type="button"

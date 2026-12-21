@@ -66,7 +66,9 @@ export const INITIAL_MOCK_CATEGORIES: CachedProductCategory[] = [
 export const COUNTER_CASH_PARTY: CachedParty = {
   id: 'f0000000-0000-0000-0000-000000000003',
   code: 'CUST-CASH',
-  name: 'Counter Cash Customer',
+  name: 'CASH',
+  is_system_cash: true,
+  is_cash_counter: true,
   trade_name: 'Walk-in Sale',
   party_type: 'CUSTOMER',
   phone: '9000000000',

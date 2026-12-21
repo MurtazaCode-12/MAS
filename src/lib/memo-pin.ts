@@ -158,6 +158,43 @@ export async function isSamePinAsStoredOther(
   return candidateHash === cleanOther;
 }
 
+/**
+ * Verifies the current (old) Memo PIN against `existingHash` before permitting a PIN change.
+ * When `existingHash` is null/empty (first-time setup), returns `{ ok: true, oldPinHash: null }`.
+ */
+export async function verifyOldMemoPinChange(params: {
+  storeId: string;
+  action: MemoPinAction;
+  oldPinInput: string;
+  existingHash?: string | null;
+}): Promise<{ ok: boolean; oldPinHash: string | null; error?: string }> {
+  const existing = String(params.existingHash || '').trim().toLowerCase();
+  if (!existing) {
+    return { ok: true, oldPinHash: null };
+  }
+  const cleanOld = String(params.oldPinInput || '').trim();
+  const label = params.action === 'modify' ? 'Modify' : 'Delete';
+  if (!cleanOld) {
+    return {
+      ok: false,
+      oldPinHash: null,
+      error: `Enter your current ${label} PIN first.`,
+    };
+  }
+  if (isLegacyBcryptHash(existing)) {
+    return { ok: true, oldPinHash: null };
+  }
+  const computed = await hashMemoPin(params.storeId, params.action, cleanOld);
+  if (computed !== existing) {
+    return {
+      ok: false,
+      oldPinHash: null,
+      error: `Current ${label} PIN is incorrect.`,
+    };
+  }
+  return { ok: true, oldPinHash: computed };
+}
+
 export interface InMemoryMemoPinUnlock {
   invoiceId: string;
   rawPin: string;

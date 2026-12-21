@@ -94,23 +94,25 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     `OFFLINE-${Date.now()}`;
 
   const partyName =
-    String(raw.customer_name || raw.party_name || '').trim() || 'Counter Cash Customer';
+    String(raw.customer_name || raw.party_name || '').trim() || 'CASH';
 
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
   const sanitizedItems = rawItems.map((it: Record<string, any>) => {
     const unitCode = String(it?.unit || it?.uom_code || it?.uom || 'PCS').trim().toUpperCase() || 'PCS';
-    const qty = Math.max(0, toFiniteNum(it?.quantity_billed ?? it?.quantity ?? it?.qty, 1)) || 1;
+    const rawQty = toFiniteNum(it?.quantity_billed ?? it?.quantity ?? it?.qty, 1);
+    const qty = rawQty === 0 ? 1 : rawQty;
     const multiplier = Math.max(0.0001, toFiniteNum(it?.conversion_multiplier, 1));
     const unitRatePaise = toFiniteInt(
       it?.unit_rate_paise ?? it?.rate_paise ?? it?.taxable_rate_paise,
       0
     );
-    const isReturn = unitRatePaise < 0;
+    const isReturn = qty < 0 || unitRatePaise < 0;
     const grossLine = Math.round(qty * unitRatePaise);
-    const discPaise = isReturn
-      ? 0
-      : Math.max(0, toFiniteInt(it?.discount_amount_paise ?? it?.discount_paise, 0));
-    const fallbackLineNet = isReturn ? grossLine : Math.max(0, grossLine - discPaise);
+    const discPct = Math.max(0, toFiniteNum(it?.discount_percent ?? it?.discount_value, 0));
+    const discPaise = Math.max(0, toFiniteInt(it?.discount_amount_paise ?? it?.discount_paise, 0));
+    const fallbackLineNet = isReturn
+      ? -(Math.max(0, Math.abs(grossLine) - discPaise))
+      : Math.max(0, grossLine - discPaise);
     const lineTotalPaise = toFiniteInt(
       it?.total_item_paise ?? it?.line_total_paise ?? it?.total_paise,
       fallbackLineNet
@@ -124,7 +126,6 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     const sgst = isTax ? Math.max(0, toFiniteInt(it?.sgst_paise, 0)) : 0;
     const igst = isTax ? Math.max(0, toFiniteInt(it?.igst_paise, 0)) : 0;
     const discVal = Math.max(0, toFiniteNum(it?.discount_value ?? it?.discount_percent, 0));
-    const discPct = Math.max(0, toFiniteNum(it?.discount_percent ?? it?.discount_value, 0));
     const desc =
       String(it?.description || it?.product_name || '').trim() || 'Billed Item';
 

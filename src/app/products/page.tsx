@@ -79,6 +79,12 @@ import { MOCK_WAREHOUSES } from '@/lib/mock-data';
 import { formatINR, toRupees, toPaise, computePercentagePaise, paiseToDecimalString } from '@/lib/money';
 import { calculateMrpSalePricePaise, clampMrpDiscountPercent } from '@/lib/mrp-pricing';
 import {
+  matchesNormalizedItemSearch,
+  sortProductsNaturally,
+  compareNatural,
+} from '@/lib/natural-sort';
+import { useProfileConfig } from '@/hooks/useProfileConfig';
+import {
   parseDocumentText,
   parseSpreadsheetBuffer,
   ExtractedProductItem,
@@ -129,8 +135,10 @@ function StockPageContent() {
   const urlAction = searchParams.get('action');
   const { products, categories, setProductsState: setProducts } = useMasterData();
   const { isStockTrackingEnabled, activeStore, isReadOnlyLicense } = useTenantConfig();
+  const { show_mrp_discount_in_items } = useProfileConfig();
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
+  const [activeRowIdx, setActiveRowIdx] = useState<number>(0);
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [filterLowStock, setFilterLowStock] = useState(false);
   const [showHiddenTypes, setShowHiddenTypes] = useState(false);
@@ -440,37 +448,65 @@ function StockPageContent() {
   };
 
   const filtered = useMemo(() => {
-    const q = deferredSearch.trim().toLowerCase();
+    const q = deferredSearch.trim();
     const matchedCatObj =
       selectedCategory !== 'All'
         ? categories.find((c) => c.name.trim().toLowerCase() === selectedCategory.trim().toLowerCase())
         : undefined;
-    return products.filter((p) => {
+
+    const scored: Array<{ prod: typeof products[number]; score: number }> = [];
+    for (const p of products) {
       const code = p.item_code || p.sku || '';
-      const matchesSearch =
-        !q ||
-        p.name.toLowerCase().includes(q) ||
-        code.toLowerCase().includes(q) ||
-        (p.category_name && p.category_name.toLowerCase().includes(q)) ||
-        (p.variants &&
-          p.variants.some(
-            (v) =>
-              v.variant_type.toLowerCase().includes(q) ||
-              v.size.toLowerCase().includes(q) ||
-              (v.variant_code && v.variant_code.toLowerCase().includes(q)) ||
-              (v.hsn_code && v.hsn_code.includes(q))
-          ));
+      const allVariants = (p.variants && p.variants.length > 0 ? p.variants : p.sizes) || [];
+
       const matchesCategory =
         selectedCategory === 'All'
           ? true
           : (matchedCatObj && p.category_id === matchedCatObj.id) ||
             (p.category_name || '').trim().toLowerCase() === selectedCategory.trim().toLowerCase();
+      if (!matchesCategory) continue;
+
       const matchesLowStock = isStockTrackingEnabled && filterLowStock ? p.current_stock_base_qty < 50 : true;
-      const allVariants = (p.variants && p.variants.length > 0 ? p.variants : p.sizes) || [];
+      if (!matchesLowStock) continue;
+
       const hasOnlyHiddenVariants = allVariants.length > 0 && allVariants.every((v) => v.is_hidden);
       const matchesHiddenFilter = showHiddenTypes ? true : !hasOnlyHiddenVariants;
-      return matchesSearch && matchesCategory && matchesLowStock && matchesHiddenFilter;
-    });
+      if (!matchesHiddenFilter) continue;
+
+      if (!q) {
+        scored.push({ prod: p, score: 0 });
+        continue;
+      }
+
+      const variantFields = allVariants.flatMap((v: any) => [
+        formatFullItemName(p.name, v.variant_type, v.size),
+        v.variant_type,
+        v.size,
+        v.variant_code,
+        v.sku,
+        v.hsn_code,
+      ]);
+      const { matched, score } = matchesNormalizedItemSearch(q, [
+        p.name,
+        code,
+        p.hsn_code,
+        p.category_name,
+        ...variantFields,
+      ]);
+      if (matched) {
+        scored.push({ prod: p, score });
+      }
+    }
+
+    if (q) {
+      scored.sort((a, b) => {
+        if (a.score !== b.score) return a.score - b.score;
+        return compareNatural(a.prod.name, b.prod.name);
+      });
+      return scored.map((s) => s.prod);
+    }
+
+    return sortProductsNaturally(scored.map((s) => s.prod));
   }, [products, categories, deferredSearch, selectedCategory, filterLowStock, showHiddenTypes, isStockTrackingEnabled]);
 
   const hiddenVariantProductCount = useMemo(
@@ -1684,9 +1720,47 @@ function StockPageContent() {
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search items by name, ITM code, or HSN..."
-            className="w-full h-[44px] lg:h-10 pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] lg:text-xs text-[#0F172A] mas-focus-ring"
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setActiveRowIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (filtered.length === 0) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveRowIdx((prev) => {
+                  const next = Math.min(filtered.length - 1, prev + 1);
+                  if (tableContainerRef.current) {
+                    const rowTop = next * 44;
+                    const viewBottom = tableContainerRef.current.scrollTop + tableContainerRef.current.clientHeight;
+                    if (rowTop + 44 > viewBottom) {
+                      tableContainerRef.current.scrollTop = rowTop + 44 - tableContainerRef.current.clientHeight;
+                    }
+                  }
+                  return next;
+                });
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveRowIdx((prev) => {
+                  const next = Math.max(0, prev - 1);
+                  if (tableContainerRef.current) {
+                    const rowTop = next * 44;
+                    if (rowTop < tableContainerRef.current.scrollTop) {
+                      tableContainerRef.current.scrollTop = rowTop;
+                    }
+                  }
+                  return next;
+                });
+              } else if (e.key === 'Enter') {
+                const target = filtered[activeRowIdx] || filtered[0];
+                if (target) {
+                  e.preventDefault();
+                  handleOpenQuickEdit(target);
+                }
+              }
+            }}
+            placeholder="Search items by name, type, size, code, or HSN (↑/↓ + Enter to edit)..."
+            className="w-full h-[44px] lg:h-10 pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] text-[#0F172A] mas-focus-ring"
           />
         </div>
 
@@ -1703,7 +1777,7 @@ function StockPageContent() {
               const disc = Number(rec?.default_mrp_discount_percent || 0);
               return (
                 <option key={c} value={c}>
-                  {disc > 0 ? `${c} (${disc}% MRP Disc)` : c}
+                  {show_mrp_discount_in_items && disc > 0 ? `${c} (${disc}% MRP Disc)` : c}
                 </option>
               );
             })}
@@ -1953,9 +2027,12 @@ function StockPageContent() {
                   return (
                     <tr
                       key={prod.id}
+                      onMouseEnter={() => setActiveRowIdx(idx)}
                       className={`h-[44px] transition-colors ${
                         isQtySaved || isPriceSaved
                           ? 'bg-[#ECFDF5]'
+                          : idx === activeRowIdx
+                          ? 'bg-orange-100 ring-2 ring-inset ring-orange-400'
                           : isEditingQty || isEditingPrice
                           ? 'bg-[#EFF6FF]/60'
                           : 'hover:bg-[#F1F5F9]'

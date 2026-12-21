@@ -1,4 +1,9 @@
 import { formatBillingItemLabel } from './item-display';
+import {
+  compareNatural,
+  normalizeItemSearchText,
+  matchesNormalizedItemSearch,
+} from './natural-sort';
 
 /**
  * Pure, zero-dependency catalog record builder and A-Z / multi-word search filter helpers.
@@ -86,17 +91,25 @@ export function buildCatalogEntriesFromProducts<T extends CatalogItemLike = Cata
     );
     const productCode = p.item_code || p.sku || '';
 
-    const hasAnyVariants = Boolean(p.variants && p.variants.length > 0);
+    const rawVariantList =
+      p.variants && p.variants.length > 0
+        ? p.variants
+        : p.sizes && p.sizes.length > 0
+        ? p.sizes
+        : [];
+    const hasAnyVariants = rawVariantList.length > 0;
 
     if (hasAnyVariants) {
-      const visibleVariants = (p.variants || []).filter(
+      const visibleVariants = rawVariantList.filter(
         (v: any) => v && v.is_hidden !== true && v.is_active !== false && !v.deleted_at
       );
       for (const v of visibleVariants) {
         const fullName = formatBillingItemLabel(p.name, v.variant_type, v.size);
         const varCode = v.variant_code || v.sku || productCode;
         const hsn = v.hsn_code || p.hsn_code || '';
-        const searchKey = `${fullName} ${p.name} ${v.variant_type || ''} ${v.size || ''} ${productCode} ${varCode} ${hsn} ${p.category_name || ''}`.toLowerCase();
+        const searchKey = normalizeItemSearchText(
+          `${fullName} ${p.name} ${v.variant_type || ''} ${v.size || ''} ${productCode} ${varCode} ${hsn} ${p.category_name || ''}`
+        );
         records.push({
           id: v.id,
           product_id: p.id,
@@ -223,17 +236,15 @@ export function groupCatalogEntriesByParent<T extends CatalogItemLike = CatalogI
     if (variantsRaw.length === 0) return;
 
     const visibleVariants = [...variantsRaw].sort((a, b) => {
-      const ta = (a.variant_type || 'Standard').toLowerCase();
-      const tb = (b.variant_type || 'Standard').toLowerCase();
-      if (ta !== tb) return ta.localeCompare(tb, undefined, { sensitivity: 'base' });
-      const sa = (a.size_name || 'Standard').toLowerCase();
-      const sb = (b.size_name || 'Standard').toLowerCase();
-      if (sa !== sb) return sa.localeCompare(sb, undefined, { sensitivity: 'base' });
-      return (a.variant_code || a.sku || a.name).localeCompare(
-        b.variant_code || b.sku || b.name,
-        undefined,
-        { sensitivity: 'base' }
-      );
+      const ta = (a.variant_type || 'Standard').trim();
+      const tb = (b.variant_type || 'Standard').trim();
+      const tCmp = compareNatural(ta, tb);
+      if (tCmp !== 0) return tCmp;
+      const sa = (a.size_name || 'Standard').trim();
+      const sb = (b.size_name || 'Standard').trim();
+      const sCmp = compareNatural(sa, sb);
+      if (sCmp !== 0) return sCmp;
+      return compareNatural(a.variant_code || a.sku || a.name, b.variant_code || b.sku || b.name);
     });
 
     const first = visibleVariants[0];
@@ -286,9 +297,7 @@ export function groupCatalogEntriesByParent<T extends CatalogItemLike = CatalogI
       );
     }
 
-    const distinctTypes = Array.from(typeSet).sort((a, b) =>
-      a.localeCompare(b, undefined, { sensitivity: 'base' })
-    );
+    const distinctTypes = Array.from(typeSet).sort((a, b) => compareNatural(a, b));
 
     groups.push({
       id: productId,
@@ -307,15 +316,15 @@ export function groupCatalogEntriesByParent<T extends CatalogItemLike = CatalogI
       memo_max_paise: Number.isFinite(memoMax) ? memoMax : 0,
       visibleVariants,
       distinctTypes,
-      searchKey: searchParts.join(' ').toLowerCase(),
+      searchKey: normalizeItemSearchText(searchParts.join(' ')),
       rawProduct,
     });
   });
 
   return groups.sort((a, b) => {
-    const cmp = a.product_name.localeCompare(b.product_name, undefined, { sensitivity: 'base' });
+    const cmp = compareNatural(a.product_name, b.product_name);
     if (cmp !== 0) return cmp;
-    return a.item_code.localeCompare(b.item_code, undefined, { sensitivity: 'base' });
+    return compareNatural(a.item_code, b.item_code);
   });
 }
 
@@ -421,31 +430,65 @@ export function filterCatalogOverlayEntries<
     type = 'ITEM',
   } = params;
 
-  const trimmedQuery = searchQuery.trim().toLowerCase();
+  const trimmedQuery = normalizeItemSearchText(searchQuery);
   // Typing in search automatically overrides any letter filter back to ALL
   const effectiveLetter = trimmedQuery.length > 0 ? 'ALL' : activeLetter || 'ALL';
-  const tokens = trimmedQuery ? trimmedQuery.split(/\s+/).filter(Boolean) : [];
 
-  return entries.filter((entry) => {
+  const matchedWithScore: Array<{ entry: T; score: number }> = [];
+  for (const entry of entries) {
     if (type === 'ITEM' && selectedCategory && selectedCategory !== 'ALL') {
       const cat = (entry.category_name || 'General').trim() || 'General';
-      if (cat !== selectedCategory) return false;
+      if (cat !== selectedCategory) continue;
     }
 
     if (effectiveLetter !== 'ALL') {
       const targetName = entry.product_name || entry.name;
-      if (getLetterKey(targetName) !== effectiveLetter) return false;
+      if (getLetterKey(targetName) !== effectiveLetter) continue;
     }
 
-    if (tokens.length > 0) {
-      const haystack =
-        entry.searchKey ||
-        `${entry.name} ${entry.product_name || ''} ${entry.item_code || ''} ${entry.variant_code || ''} ${entry.sku || ''} ${entry.hsn_code || ''} ${entry.phone || ''}`.toLowerCase();
-      for (const tok of tokens) {
-        if (!haystack.includes(tok)) return false;
-      }
+    if (trimmedQuery) {
+      const { matched, score } = matchesNormalizedItemSearch(trimmedQuery, [
+        entry.product_name || entry.name,
+        entry.name,
+        entry.item_code,
+        entry.variant_code,
+        entry.sku,
+        entry.hsn_code,
+        entry.phone,
+        entry.searchKey,
+      ]);
+      if (!matched) continue;
+      matchedWithScore.push({ entry, score });
+    } else {
+      matchedWithScore.push({ entry, score: 0 });
     }
+  }
 
-    return true;
-  });
+  if (trimmedQuery) {
+    matchedWithScore.sort((a, b) => {
+      if (a.score !== b.score) return a.score - b.score;
+      return compareNatural(a.entry.product_name || a.entry.name, b.entry.product_name || b.entry.name);
+    });
+  }
+
+  return matchedWithScore.map((m) => m.entry);
+}
+
+/**
+ * Computes a centered window [start, end) around `targetIndex` so large catalogs (1,500+ items)
+ * render and highlight `lastAddedItemId` even when it is far past the initial 40 items.
+ */
+export function computeCenteredOverlayWindow(
+  totalLength: number,
+  targetIndex: number,
+  batchSize: number = 60
+): { start: number; end: number } {
+  if (totalLength <= 0) return { start: 0, end: 0 };
+  if (targetIndex < 0 || targetIndex >= totalLength) {
+    return { start: 0, end: Math.min(totalLength, batchSize) };
+  }
+  const before = Math.min(15, Math.floor(batchSize / 4));
+  const start = Math.max(0, targetIndex - before);
+  const end = Math.min(totalLength, start + batchSize);
+  return { start, end };
 }

@@ -28,7 +28,9 @@ export default function MultiSelectFilter({
 }: MultiSelectFilterProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [highlightIdx, setHighlightIdx] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -51,10 +53,24 @@ export default function MultiSelectFilter({
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
-    return options.filter(
-      (o) => o.label.toLowerCase().includes(q) || (o.sublabel && o.sublabel.toLowerCase().includes(q))
-    );
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return options.filter((o) => {
+      const hay = `${o.label} ${o.sublabel || ''}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    });
   }, [options, query]);
+
+  const visibleOptions = useMemo(() => filteredOptions.slice(0, 120), [filteredOptions]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [query, open]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const activeEl = listRef.current.querySelector(`[data-ms-idx="${highlightIdx}"]`) as HTMLElement | null;
+    if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+  }, [highlightIdx, open]);
 
   const selectedSet = useMemo(() => new Set(selectedValues), [selectedValues]);
 
@@ -76,10 +92,10 @@ export default function MultiSelectFilter({
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        className="w-full min-h-[38px] px-3 py-1.5 bg-white border border-[#CBD5E1] rounded-[6px] text-left flex items-center justify-between gap-2 text-xs hover:bg-[#F8FAFC] cursor-pointer"
+        className="w-full min-h-[42px] px-3 py-1.5 bg-white border border-[#CBD5E1] rounded-[6px] text-left flex items-center justify-between gap-2 text-[15px] hover:bg-[#F8FAFC] cursor-pointer"
       >
         <div className="min-w-0 flex-1 truncate">
-          <span className="text-[#64748B] mr-1.5">{label}:</span>
+          <span className="text-[#64748B] font-semibold mr-1.5">{label}:</span>
           {selectedOptions.length === 0 ? (
             <strong className="text-[#0F172A]">{allLabel}</strong>
           ) : selectedOptions.length === 1 ? (
@@ -125,47 +141,81 @@ export default function MultiSelectFilter({
       )}
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1 z-40 bg-white border border-[#CBD5E1] rounded-[6px] shadow-xl overflow-hidden min-w-[240px]">
-          <div className="p-2 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center gap-1.5">
-            <Search className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+        <div className="absolute left-0 right-0 mt-1 z-40 bg-white border border-[#CBD5E1] rounded-[6px] shadow-xl overflow-hidden min-w-[280px]">
+          <div className="p-2.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center gap-2">
+            <Search className="w-4 h-4 text-[#64748B] shrink-0" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setHighlightIdx((i) => Math.min(Math.max(0, visibleOptions.length - 1), i + 1));
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setHighlightIdx((i) => Math.max(0, i - 1));
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const target = visibleOptions[highlightIdx] || visibleOptions[0];
+                  if (target) {
+                    toggleValue(target.value);
+                  }
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setOpen(false);
+                }
+              }}
               placeholder={placeholder}
-              className="w-full text-xs bg-transparent focus:outline-none text-[#0F172A]"
+              className="w-full text-[15px] font-semibold bg-transparent focus:outline-none text-[#0F172A]"
               autoFocus
             />
           </div>
-          <div className="px-2 py-1.5 border-b border-[#E2E8F0] flex items-center justify-between text-[11px]">
+          <div className="px-2.5 py-1.5 border-b border-[#E2E8F0] flex items-center justify-between text-[13px]">
             <button
               type="button"
-              onClick={() => onChange(filteredOptions.map((o) => o.value))}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onChange(filteredOptions.map((o) => o.value));
+              }}
               className="font-semibold text-[#2563EB] hover:underline cursor-pointer"
             >
               Select All ({filteredOptions.length})
             </button>
             <button
               type="button"
-              onClick={() => onChange([])}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                onChange([]);
+              }}
               className="font-semibold text-[#64748B] hover:text-[#B91C1C] cursor-pointer"
             >
               Clear
             </button>
           </div>
-          <div className="max-h-56 overflow-y-auto divide-y divide-[#F1F5F9]">
-            {filteredOptions.length === 0 ? (
-              <div className="p-3 text-xs text-center text-[#64748B]">No matching items</div>
+          <div ref={listRef} className="max-h-64 overflow-y-auto divide-y divide-[#F1F5F9]">
+            {visibleOptions.length === 0 ? (
+              <div className="p-3 text-[15px] text-center text-[#64748B]">No matching items</div>
             ) : (
-              filteredOptions.slice(0, 120).map((opt) => {
+              visibleOptions.map((opt, idx) => {
                 const checked = selectedSet.has(opt.value);
+                const isHighlighted = idx === highlightIdx;
                 return (
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => toggleValue(opt.value)}
-                    className={`w-full text-left px-3 py-2 flex items-center gap-2 text-xs hover:bg-[#EFF6FF] cursor-pointer ${
-                      checked ? 'bg-[#EFF6FF]/60 font-semibold text-[#1D4ED8]' : 'text-[#0F172A]'
+                    data-ms-idx={idx}
+                    onMouseEnter={() => setHighlightIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      toggleValue(opt.value);
+                    }}
+                    className={`w-full text-left px-3 py-2.5 flex items-center gap-2.5 text-[16px] font-bold cursor-pointer ${
+                      isHighlighted
+                        ? 'bg-[#DBEAFE] text-[#1E3A8A]'
+                        : checked
+                          ? 'bg-[#EFF6FF]/60 text-[#1D4ED8]'
+                          : 'text-[#0F172A] hover:bg-[#EFF6FF]'
                     }`}
                   >
                     <span
@@ -179,7 +229,7 @@ export default function MultiSelectFilter({
                     </span>
                     <span className="min-w-0 flex-1 truncate">{opt.label}</span>
                     {opt.sublabel && (
-                      <span className="text-[11px] text-[#64748B] shrink-0">{opt.sublabel}</span>
+                      <span className="text-[13px] font-medium text-[#64748B] shrink-0">{opt.sublabel}</span>
                     )}
                   </button>
                 );

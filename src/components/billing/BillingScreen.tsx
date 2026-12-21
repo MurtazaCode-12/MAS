@@ -40,6 +40,7 @@ import {
   Save,
   Download,
   BookOpen,
+  Lock,
 } from 'lucide-react';
 import { 
   toPaise, 
@@ -131,7 +132,7 @@ import CheckoutBillModal from '@/components/modals/CheckoutBillModal';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
 import KacchaReceiptModal from '@/components/modals/KacchaReceiptModal';
 import LoadSalesOrderModal, { SalesOrderSummary } from '@/components/modals/LoadSalesOrderModal';
-import DailyCashPulse from '@/components/dashboard/DailyCashPulse';
+import { isSystemCashParty } from '@/lib/offline-store';
 import QuickCreateProductModal from '@/components/modals/QuickCreateProductModal';
 import SaveConfirmModal from '@/components/modals/SaveConfirmModal';
 import DiscardConfirmModal from '@/components/modals/DiscardConfirmModal';
@@ -193,6 +194,7 @@ interface BillingLineRowProps {
   item: BilledLineItem;
   index: number;
   isTaxInvoice: boolean;
+  isLocked?: boolean;
   showExtendedDiscount?: boolean;
   onRemove: (index: number) => void;
   onUpdateRate?: (index: number, newRatePaise: number) => void;
@@ -206,6 +208,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
   item,
   index,
   isTaxInvoice,
+  isLocked = false,
   showExtendedDiscount = false,
   onRemove,
   onUpdateRate,
@@ -215,12 +218,28 @@ export const BillingLineRow = React.memo(function BillingLineRow({
   onFocusCell,
 }: BillingLineRowProps) {
   const itemTaxPaise = (item.cgstPaise || 0) + (item.sgstPaise || 0) + (item.igstPaise || 0);
-  const isReturnRow = item.unitRatePaise < 0;
+  const isReturnRow = item.quantity < 0 || item.unitRatePaise < 0;
   const fullItemName = formatFullItemName(
     item.productName,
     item.variantType,
     item.variantSize || item.sizeName
   );
+  const [qtyDraft, setQtyDraft] = useState<string>(String(item.quantity));
+  const [isEditingQty, setIsEditingQty] = useState(false);
+  const [rateDraft, setRateDraft] = useState<string>((Number(item.unitRatePaise || 0) / 100).toFixed(2));
+  const [isEditingRate, setIsEditingRate] = useState(false);
+
+  useEffect(() => {
+    if (!isEditingQty) {
+      setQtyDraft(String(item.quantity));
+    }
+  }, [item.quantity, isEditingQty]);
+
+  useEffect(() => {
+    if (!isEditingRate) {
+      setRateDraft((Number(item.unitRatePaise || 0) / 100).toFixed(2));
+    }
+  }, [item.unitRatePaise, isEditingRate]);
 
   return (
     <tr
@@ -262,15 +281,33 @@ export const BillingLineRow = React.memo(function BillingLineRow({
         </span>
       </td>
       <td className="py-1 px-1.5 num-align font-bold font-mono text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
-        {onUpdateQty ? (
+        {onUpdateQty && !isLocked ? (
           <input
             ref={(el) => registerCellRef?.(index, 'qty', el)}
-            type="number"
-            step="any"
-            min="0.001"
-            value={item.quantity}
-            onChange={(e) => onUpdateQty(index, parseFloat(e.target.value) || 0)}
-            onFocus={(e) => e.target.select()}
+            type="text"
+            inputMode="decimal"
+            value={isEditingQty ? qtyDraft : String(item.quantity)}
+            onChange={(e) => {
+              const raw = e.target.value;
+              if (raw !== '' && raw !== '-' && !/^-?\d*\.?\d*$/.test(raw)) return;
+              setQtyDraft(raw);
+              const parsed = parseFloat(raw);
+              if (Number.isFinite(parsed) && parsed !== 0) {
+                onUpdateQty(index, parsed);
+              }
+            }}
+            onFocus={(e) => {
+              setIsEditingQty(true);
+              setQtyDraft(String(item.quantity));
+              e.currentTarget.select();
+            }}
+            onBlur={() => {
+              setIsEditingQty(false);
+              const parsed = parseFloat(qtyDraft);
+              if (!Number.isFinite(parsed) || parsed === 0) {
+                setQtyDraft(String(item.quantity));
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
@@ -290,14 +327,27 @@ export const BillingLineRow = React.memo(function BillingLineRow({
         )}
       </td>
       <td className="py-1 px-1.5 num-align font-mono font-bold text-[#0F172A] text-[16px] tabular-nums text-right border-r border-[#E2E8F0]">
-        {onUpdateRate ? (
+        {onUpdateRate && !isLocked ? (
           <input
             ref={(el) => registerCellRef?.(index, 'rate', el)}
-            type="number"
-            step="any"
-            value={toRupees(item.unitRatePaise)}
-            onChange={(e) => onUpdateRate(index, toPaise(e.target.value))}
-            onFocus={(e) => e.target.select()}
+            type="text"
+            inputMode="decimal"
+            value={isEditingRate ? rateDraft : (Number(item.unitRatePaise || 0) / 100).toFixed(2)}
+            onChange={(e) => {
+              const raw = e.target.value;
+              if (raw !== '' && !/^\d*\.?\d*$/.test(raw)) return;
+              setRateDraft(raw);
+              onUpdateRate(index, Math.max(0, toPaise(raw || '0')));
+            }}
+            onFocus={(e) => {
+              setIsEditingRate(true);
+              setRateDraft((Number(item.unitRatePaise || 0) / 100).toFixed(2));
+              requestAnimationFrame(() => e.currentTarget.select());
+            }}
+            onBlur={() => {
+              setIsEditingRate(false);
+              setRateDraft((Number(item.unitRatePaise || 0) / 100).toFixed(2));
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
@@ -398,7 +448,7 @@ const MobileLineItemCard = React.memo(function MobileLineItemCard({
     item.variantSize || item.sizeName
   );
 
-  const isReturn = Number(item.unitRatePaise || 0) < 0;
+  const isReturn = item.quantity < 0 || Number(item.unitRatePaise || 0) < 0;
 
   return (
     <div
@@ -595,10 +645,19 @@ export default function BillingScreen() {
   const [selectedTierLevel, setSelectedTierLevel] = useState<number>(1);
   const [entryQty, setEntryQty] = useState<string>('1');
   const [entryRatePaise, setEntryRatePaise] = useState<number>(0);
+  const [entryRateStr, setEntryRateStr] = useState<string>('0.00');
+  const [isEditingEntryRate, setIsEditingEntryRate] = useState<boolean>(false);
   const [isEntryRateManuallyEdited, setIsEntryRateManuallyEdited] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!isEditingEntryRate) {
+      setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
+    }
+  }, [entryRatePaise, isEditingEntryRate]);
   const [entryDiscType, setEntryDiscType] = useState<'PERCENT' | 'FLAT'>('PERCENT');
   const [entryDiscValue, setEntryDiscValue] = useState<string>('0');
   const [entryDiscPct, setEntryDiscPct] = useState<string>('0');
+  const [lastAddedItem, setLastAddedItem] = useState<{ productId: string; variantId?: string | null } | null>(null);
   const [showProductDropdown, setShowProductDropdown] = useState(false);
   const [dropdownIndex, setDropdownIndex] = useState(0);
 
@@ -619,7 +678,16 @@ export default function BillingScreen() {
   const [editingInvoiceStatus, setEditingInvoiceStatus] = useState<string>('ACTIVE');
   const [editingInvoiceIsConverted, setEditingInvoiceIsConverted] = useState<boolean>(false);
   const [isSavedOnScreen, setIsSavedOnScreen] = useState<boolean>(false);
+  const [showPrintPromptModal, setShowPrintPromptModal] = useState<boolean>(false);
+  const [pendingPromptPrintData, setPendingPromptPrintData] = useState<BillPrintData | null>(null);
   const [savedCycleTick, setSavedCycleTick] = useState<number>(0);
+  const newButtonRef = useRef<HTMLButtonElement>(null);
+  const printPromptYesRef = useRef<HTMLButtonElement>(null);
+  const focusNewButton = useCallback(() => {
+    requestAnimationFrame(() => {
+      newButtonRef.current?.focus();
+    });
+  }, []);
   const [showBillSearchModal, setShowBillSearchModal] = useState<boolean>(false);
   const [showPinDeleteModal, setShowPinDeleteModal] = useState<boolean>(false);
   const [billSearchDeleteTarget, setBillSearchDeleteTarget] =
@@ -685,13 +753,14 @@ export default function BillingScreen() {
 
   const isCounterCashParty = useMemo(() => {
     if (!selectedParty) return true;
-    if ((selectedParty as any)?.is_cash_counter) return true;
+    if ((selectedParty as any)?.is_system_cash || (selectedParty as any)?.is_cash_counter) return true;
     const code = (selectedParty.ac_code || selectedParty.code || '').trim();
     const name = (selectedParty.name || '').trim();
     return (
       selectedParty.id === 'party-cash' ||
       selectedParty.id === 'f0000000-0000-0000-0000-000000000003' ||
-      /^(CASH|COUNTER)$/i.test(code) ||
+      /^(CASH|COUNTER|CASH-COUNTER|CUST-CASH)$/i.test(code) ||
+      /^cash$/i.test(name) ||
       /counter\s*cash/i.test(name)
     );
   }, [selectedParty]);
@@ -702,8 +771,10 @@ export default function BillingScreen() {
     const match = parties.find(
       (p) =>
         (!p.store_id || p.store_id === activeStoreId) &&
-        ((p as any).is_cash_counter ||
+        ((p as any).is_system_cash ||
+          (p as any).is_cash_counter ||
           /^(CASH-COUNTER|CUST-CASH)$/i.test((p.code || '').trim()) ||
+          /^cash$/i.test((p.name || '').trim()) ||
           /^counter\s+cash(\s+customer)?$/i.test((p.name || '').trim()) ||
           /^walk-?in\s+counter\s+customer$/i.test((p.name || '').trim()))
     );
@@ -1862,7 +1933,9 @@ export default function BillingScreen() {
         showScanBillModal ||
         showOwnerPinModal ||
         showBillSearchModal ||
-        showPinDeleteModal
+        showPinDeleteModal ||
+        showPrintPromptModal ||
+        isSavedOnScreen
       ) {
         return;
       }
@@ -2172,7 +2245,7 @@ export default function BillingScreen() {
   }, [invoiceType, selectedParty, activeStore?.state_code, hasPermission]);
 
   const handleUpdateItemQty = useCallback((index: number, newQty: number) => {
-    const cleanQty = Number.isFinite(newQty) && newQty > 0 ? newQty : 1;
+    const cleanQty = Number.isFinite(newQty) && newQty !== 0 ? newQty : 1;
     setItems((prev) => {
       const target = prev[index];
       if (!target) return prev;
@@ -2434,12 +2507,12 @@ export default function BillingScreen() {
       return;
     }
     const qtyNum = parseFloat(entryQty);
-    if (isNaN(qtyNum) || qtyNum <= 0) {
+    if (isNaN(qtyNum) || qtyNum === 0) {
       refQty.current?.focus();
       refQty.current?.select();
       return;
     }
-    const ratePaise = entryRatePaise ?? 0;
+    const ratePaise = Math.max(0, entryRatePaise ?? 0);
     if (isNaN(ratePaise)) {
       refRate.current?.focus();
       refRate.current?.select();
@@ -2467,7 +2540,7 @@ export default function BillingScreen() {
       const availableStock = selectedSize
         ? selectedSize.current_stock_base_qty
         : (selectedVariant ? selectedVariant.current_stock_base_qty : matchedProduct.current_stock_base_qty);
-      if (isStockTrackingEnabled && baseQuantityDeducted > availableStock) {
+      if (isStockTrackingEnabled && baseQuantityDeducted > 0 && baseQuantityDeducted > availableStock) {
         setAlertMessage(
           `Warning: Insufficient stock for ${
             selectedSize
@@ -2543,6 +2616,10 @@ export default function BillingScreen() {
       };
 
       setItems((prev) => [...prev, newItem]);
+      setLastAddedItem({
+        productId: matchedProduct.id,
+        variantId: selectedVariant?.id || selectedSize?.id || null,
+      });
 
       // Clear active line and reset focus straight back to Search Item
       setSearchQuery('');
@@ -3135,6 +3212,7 @@ export default function BillingScreen() {
     setLastSavedBillData(null);
     setLastSavedBillMeta(null);
     setItems([]);
+    setLastAddedItem(null);
     setSearchQuery('');
     setMatchedProduct(null);
     setSelectedSize(null);
@@ -4148,7 +4226,8 @@ export default function BillingScreen() {
         setTimeout(() => setAlertMessage(null), 4000);
 
         if (options?.openPreviewAfterSave) {
-          setShowPakkaModal(true);
+          setPendingPromptPrintData(printData);
+          setShowPrintPromptModal(true);
         }
 
         if (!options?.skipPrint) {
@@ -4226,7 +4305,8 @@ export default function BillingScreen() {
       setTimeout(() => setAlertMessage(null), 4000);
 
       if (options?.openPreviewAfterSave) {
-        setShowPakkaModal(true);
+        setPendingPromptPrintData(printData);
+        setShowPrintPromptModal(true);
       }
 
       if (!options?.skipPrint) {
@@ -4413,7 +4493,8 @@ export default function BillingScreen() {
     setShowRestoredDraftBanner(false);
 
     if (options?.openPreviewAfterSave) {
-      setShowPakkaModal(true);
+      setPendingPromptPrintData(printData);
+      setShowPrintPromptModal(true);
     }
 
     if (options?.skipPrint) {
@@ -4795,9 +4876,6 @@ export default function BillingScreen() {
       }}
       className="flex-1 min-h-0 flex flex-col overflow-hidden bg-sky-50 text-slate-900 w-full max-w-full text-[15px]"
     >
-      {/* Executive Daily Pulse Bar */}
-      <DailyCashPulse />
-
       {/* Auto-Draft Restored Banner */}
       {showRestoredDraftBanner && (
         <div className="bg-amber-500 text-slate-900 px-4 py-2 flex items-center justify-between text-xs font-bold shadow-sm select-none border-b border-amber-600">
@@ -4931,16 +5009,16 @@ export default function BillingScreen() {
             {/* Status Badge + High-Contrast Customer Selection Bar */}
             <div className="min-w-0 flex-1 w-full lg:w-auto flex items-center gap-2">
               {isSavedOnScreen ? (
-                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[14px] font-bold bg-emerald-200 border border-emerald-400 text-emerald-950 shrink-0 whitespace-nowrap">
-                  <CheckCircle2 className="w-4 h-4" />
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[14px] font-bold bg-emerald-200 border border-emerald-400 text-emerald-950 shrink-0 whitespace-nowrap">
+                  <Lock className="w-3.5 h-3.5" />
                   <span>
-                    Saved &bull; {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Memo'} #{invoiceNumber}
+                    Saved &bull; Locked &bull; {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Memo'} #{invoiceNumber}
                   </span>
                 </span>
               ) : editingInvoiceId ? (
                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[14px] font-bold bg-amber-200 border border-amber-400 text-amber-950 shrink-0 whitespace-nowrap">
                   <Pencil className="w-3.5 h-3.5" />
-                  <span>Editing: {invoiceNumber}</span>
+                  <span>Modifying &bull; #{invoiceNumber}</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center px-3 py-1 rounded-full text-[14px] font-bold bg-slate-200 border border-slate-300 text-slate-900 shrink-0">
@@ -4960,12 +5038,16 @@ export default function BillingScreen() {
                 <input
                   ref={refCustomer}
                   type="text"
+                  disabled={isSavedOnScreen}
                   aria-label="Customer Selector"
                   value={customerSearchQuery}
                   onChange={(e) => setCustomerSearchQuery(e.target.value)}
-                  onClick={() => setShowCustomerOverlay(true)}
+                  onClick={() => {
+                    if (!isSavedOnScreen) setShowCustomerOverlay(true);
+                  }}
                   onFocus={() => refCustomer.current?.select()}
                   onKeyDown={(e) => {
+                    if (isSavedOnScreen) return;
                     if (e.key === 'Enter' || e.key === 'ArrowDown') {
                       e.preventDefault();
                       e.stopPropagation();
@@ -4978,7 +5060,7 @@ export default function BillingScreen() {
                       .filter(Boolean)
                       .join(' • ') || 'Select Customer'
                   }
-                  className="bg-transparent text-[17px] font-bold text-[#0F172A] w-full min-w-0 focus:outline-none !shadow-none !border-none leading-tight cursor-pointer truncate"
+                  className="bg-transparent text-[17px] font-bold text-[#0F172A] w-full min-w-0 focus:outline-none !shadow-none !border-none leading-tight cursor-pointer disabled:cursor-not-allowed disabled:text-slate-600 truncate"
                 />
                 <button
                   type="button"
@@ -5003,9 +5085,10 @@ export default function BillingScreen() {
                   type="button"
                   tabIndex={-1}
                   data-enter-skip="true"
+                  disabled={isSavedOnScreen}
                   onClick={() => handleOpenQuickCreateCustomer(customerSearchQuery)}
                   title="Quick Add Customer (+)"
-                  className="h-[44px] w-9 text-[#475569] hover:text-[#047857] hover:bg-[#ECFDF5] border-l border-[#CBD5E1] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+                  className="h-[44px] w-9 text-[#475569] hover:text-[#047857] hover:bg-[#ECFDF5] disabled:opacity-45 disabled:cursor-not-allowed border-l border-[#CBD5E1] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
                 </button>
@@ -5013,9 +5096,10 @@ export default function BillingScreen() {
                   type="button"
                   tabIndex={-1}
                   data-enter-skip="true"
+                  disabled={isSavedOnScreen}
                   onClick={() => setShowCustomerOverlay(true)}
                   title="Open Full Customer Directory"
-                  className="h-[44px] px-2.5 text-[#334155] hover:text-[#1D4ED8] border-l border-[#CBD5E1] text-xs font-semibold flex items-center justify-center hover:bg-[#F1F5F9] transition-colors shrink-0 cursor-pointer rounded-r-[6px]"
+                  className="h-[44px] px-2.5 text-[#334155] hover:text-[#1D4ED8] disabled:opacity-45 disabled:cursor-not-allowed border-l border-[#CBD5E1] text-xs font-semibold flex items-center justify-center hover:bg-[#F1F5F9] transition-colors shrink-0 cursor-pointer rounded-r-[6px]"
                 >
                   List
                 </button>
@@ -5182,17 +5266,19 @@ export default function BillingScreen() {
               {/* Doc # */}
               <input
                 type="text"
+                disabled={isSavedOnScreen}
                 aria-label="Document Number"
                 value={invoiceNumber}
                 onChange={(e) => setInvoiceNumber(e.target.value)}
                 title="Document Number"
-                className="min-h-[42px] w-24 xl:w-28 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 font-mono font-bold text-[#0F172A] text-[15px] mas-focus-ring shrink-0"
+                className="min-h-[42px] w-24 xl:w-28 bg-white border border-[#CBD5E1] rounded-[6px] px-2.5 font-mono font-bold text-[#0F172A] text-[15px] disabled:bg-slate-100 disabled:text-slate-600 mas-focus-ring shrink-0"
               />
 
               {/* Date */}
               <input
                 ref={refDate}
                 type="date"
+                disabled={isSavedOnScreen}
                 aria-label="Invoice Date"
                 value={invoiceDate}
                 onChange={(e) => {
@@ -5338,6 +5424,7 @@ export default function BillingScreen() {
                     item={item}
                     index={idx}
                     isTaxInvoice={invoiceType === 'PAKKA_GST'}
+                    isLocked={isSavedOnScreen}
                     showExtendedDiscount={profileConfig.enable_extended_pricing}
                     onRemove={handleRemoveItem}
                     onUpdateRate={handleUpdateItemRate}
@@ -5360,6 +5447,7 @@ export default function BillingScreen() {
                         <input
                           ref={!isMobileViewport ? refSearch : undefined}
                           type="text"
+                          disabled={isSavedOnScreen}
                           value={searchQuery}
                           onChange={(e) => {
                             const nextVal = e.target.value;
@@ -5515,12 +5603,16 @@ export default function BillingScreen() {
                   <td className="py-1 px-1.5 border-r border-[#E2E8F0]">
                     <input
                       ref={!isMobileViewport ? refQty : undefined}
-                      type="number"
-                      step="any"
-                      min="0.001"
+                      type="text"
+                      inputMode="decimal"
+                      disabled={isSavedOnScreen}
                       value={entryQty}
-                      onChange={(e) => setEntryQty(e.target.value)}
-                      onFocus={(e) => e.target.select()}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw !== '' && raw !== '-' && !/^-?\d*\.?\d*$/.test(raw)) return;
+                        setEntryQty(raw);
+                      }}
+                      onFocus={(e) => e.currentTarget.select()}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
@@ -5540,7 +5632,7 @@ export default function BillingScreen() {
                         }
                       }}
                       aria-label="Entry Quantity"
-                      className="w-full h-10 px-2 bg-white border border-[#94A3B8] rounded-[6px] text-[16px] font-mono tabular-nums font-bold text-right text-[#0F172A] mas-focus-ring"
+                      className="w-full h-10 px-2 bg-white border border-[#94A3B8] rounded-[6px] text-[16px] font-mono tabular-nums font-bold text-right text-[#0F172A] disabled:bg-slate-100 disabled:text-slate-500 mas-focus-ring"
                     />
                   </td>
 
@@ -5548,14 +5640,26 @@ export default function BillingScreen() {
                     <div className="flex flex-col items-end gap-0.5">
                       <input
                         ref={!isMobileViewport ? refRate : undefined}
-                        type="number"
-                        step="any"
-                        value={toRupees(entryRatePaise)}
+                        type="text"
+                        inputMode="decimal"
+                        disabled={isSavedOnScreen}
+                        value={entryRateStr}
                         onChange={(e) => {
-                          setEntryRatePaise(toPaise(e.target.value));
+                          const raw = e.target.value;
+                          if (raw !== '' && !/^\d*\.?\d*$/.test(raw)) return;
+                          setEntryRateStr(raw);
+                          setEntryRatePaise(Math.max(0, toPaise(raw || '0')));
                           setIsEntryRateManuallyEdited(true);
                         }}
-                        onFocus={(e) => e.target.select()}
+                        onFocus={(e) => {
+                          setIsEditingEntryRate(true);
+                          setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
+                          requestAnimationFrame(() => e.currentTarget.select());
+                        }}
+                        onBlur={() => {
+                          setIsEditingEntryRate(false);
+                          setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
                             e.preventDefault();
@@ -5567,7 +5671,7 @@ export default function BillingScreen() {
                               refDisc.current?.focus();
                               refDisc.current?.select();
                             }
-                          } else if (e.key === 'Backspace' && (entryRatePaise === 0 || !entryRatePaise)) {
+                          } else if (e.key === 'Backspace' && entryRateStr === '') {
                             e.preventDefault();
                             e.stopPropagation();
                             refQty.current?.focus();
@@ -5575,7 +5679,7 @@ export default function BillingScreen() {
                           }
                         }}
                         aria-label="Entry Unit Rate"
-                        className="w-full h-9 px-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono tabular-nums font-semibold text-right text-[#0F172A] mas-focus-ring"
+                        className="w-full h-9 px-2 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono tabular-nums font-semibold text-right text-[#0F172A] disabled:bg-slate-100 disabled:text-slate-500 mas-focus-ring"
                       />
                       {activePrevRateInfo && (
                         <button
@@ -5762,12 +5866,16 @@ export default function BillingScreen() {
                   <label className="block mas-label mb-1">Qty</label>
                   <input
                     ref={isMobileViewport ? refQty : undefined}
-                    type="number"
-                    step="any"
-                    min="0.001"
+                    type="text"
+                    inputMode="decimal"
+                    disabled={isSavedOnScreen}
                     value={entryQty}
-                    onChange={(e) => setEntryQty(e.target.value)}
-                    onFocus={(e) => e.target.select()}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw !== '' && raw !== '-' && !/^-?\d*\.?\d*$/.test(raw)) return;
+                      setEntryQty(raw);
+                    }}
+                    onFocus={(e) => e.currentTarget.select()}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
@@ -5776,21 +5884,33 @@ export default function BillingScreen() {
                         refRate.current?.select();
                       }
                     }}
-                    className="w-full min-h-[44px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-mono tabular-nums font-semibold text-right text-[#0F172A]"
+                    className="w-full min-h-[44px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-mono tabular-nums font-semibold text-right text-[#0F172A] disabled:bg-slate-100 disabled:text-slate-500"
                   />
                 </div>
                 <div>
                   <label className="block mas-label mb-1">Rate (₹)</label>
                   <input
                     ref={isMobileViewport ? refRate : undefined}
-                    type="number"
-                    step="any"
-                    value={toRupees(entryRatePaise)}
+                    type="text"
+                    inputMode="decimal"
+                    disabled={isSavedOnScreen}
+                    value={entryRateStr}
                     onChange={(e) => {
-                      setEntryRatePaise(toPaise(e.target.value));
+                      const raw = e.target.value;
+                      if (raw !== '' && !/^\d*\.?\d*$/.test(raw)) return;
+                      setEntryRateStr(raw);
+                      setEntryRatePaise(Math.max(0, toPaise(raw || '0')));
                       setIsEntryRateManuallyEdited(true);
                     }}
-                    onFocus={(e) => e.target.select()}
+                    onFocus={(e) => {
+                      setIsEditingEntryRate(true);
+                      setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
+                      requestAnimationFrame(() => e.currentTarget.select());
+                    }}
+                    onBlur={() => {
+                      setIsEditingEntryRate(false);
+                      setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
@@ -5799,7 +5919,7 @@ export default function BillingScreen() {
                         refDisc.current?.select();
                       }
                     }}
-                    className="w-full min-h-[44px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-mono tabular-nums font-semibold text-right text-[#0F172A]"
+                    className="w-full min-h-[44px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] font-mono tabular-nums font-semibold text-right text-[#0F172A] disabled:bg-slate-100 disabled:text-slate-500"
                   />
                   {activePrevRateInfo && (
                     <button
@@ -6054,7 +6174,8 @@ export default function BillingScreen() {
                 placeholder="Packed By..."
                 title="Packed By"
                 containerClassName="w-full min-w-0"
-                className="w-full min-w-0 h-10 bg-white border border-teal-300 rounded-lg px-2.5 text-[15px] font-semibold text-slate-900 mas-focus-ring truncate"
+                disabled={isSavedOnScreen}
+                className="w-full min-w-0 h-10 bg-white border border-teal-300 rounded-lg px-2.5 text-[15px] font-semibold text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 mas-focus-ring truncate"
                 onChange={(val) => setPackedBy(val)}
                 onSelectAndAdvance={() => {
                   requestAnimationFrame(() => {
@@ -6077,6 +6198,7 @@ export default function BillingScreen() {
                 ref={!isMobileViewport ? refTransporterName : undefined}
                 data-bill-summary="transporter"
                 type="text"
+                disabled={isSavedOnScreen}
                 aria-label="Transport Name"
                 data-enter-skip="true"
                 data-enter-ignore="true"
@@ -6106,6 +6228,7 @@ export default function BillingScreen() {
               <input
                 id="billing-summary-remarks"
                 type="text"
+                disabled={isSavedOnScreen}
                 aria-label="Remarks"
                 data-enter-skip="true"
                 data-enter-ignore="true"
@@ -6170,6 +6293,7 @@ export default function BillingScreen() {
                       step="any"
                       min="0"
                       max="100"
+                      disabled={isSavedOnScreen}
                       value={discountPercentText}
                       onChange={(e) => handleDiscountPercentChange(e.target.value)}
                       onFocus={(e) => e.target.select()}
@@ -6208,6 +6332,7 @@ export default function BillingScreen() {
                       type="number"
                       step="any"
                       min="0"
+                      disabled={isSavedOnScreen}
                       value={discountRupeesText}
                       onChange={(e) => handleDiscountRupeesChange(e.target.value)}
                       onFocus={(e) => e.target.select()}
@@ -6281,6 +6406,7 @@ export default function BillingScreen() {
                   type="number"
                   step="any"
                   min="0"
+                  disabled={isSavedOnScreen}
                   value={freightChargesRupees}
                   onChange={(e) => setFreightChargesRupees(e.target.value)}
                   onFocus={(e) => e.target.select()}
@@ -6389,7 +6515,7 @@ export default function BillingScreen() {
                     {invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
                   </span>
                 </div>
-                <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-950 leading-tight mt-0.5 whitespace-nowrap">
+                <div className="text-[26px] font-extrabold font-mono tabular-nums text-emerald-950 leading-tight mt-0.5 whitespace-nowrap">
                   {formatINR(roundedTotalPaise)}
                 </div>
               </div>
@@ -6442,16 +6568,37 @@ export default function BillingScreen() {
               </button>
 
               <button
+                ref={newButtonRef}
                 type="button"
                 tabIndex={-1}
                 data-enter-skip="true"
                 onClick={() => void handleResetBill()}
-                className="px-2.5 xl:px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg inline-flex items-center gap-1 text-[15px] cursor-pointer whitespace-nowrap shrink-0"
+                className="px-2.5 xl:px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg inline-flex items-center gap-1 text-[15px] cursor-pointer whitespace-nowrap shrink-0 focus:outline-none focus:ring-4 focus:ring-slate-900 focus:ring-offset-2"
                 title="Reset Screen for a New Bill"
               >
                 <PlusCircle className="w-4 h-4" />
                 <span>New</span>
               </button>
+
+              {editingInvoiceId && !isSavedOnScreen && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-enter-skip="true"
+                  onClick={() => {
+                    setIsSavedOnScreen(true);
+                    setModifyPinUnlock(null);
+                    setPendingUpdateAfterPin(null);
+                    setAlertMessage(`Locked Memo #${invoiceNumber} (edit cancelled).`);
+                    setTimeout(() => setAlertMessage(null), 3000);
+                  }}
+                  className="px-2.5 xl:px-3 py-2 bg-amber-100 hover:bg-amber-200 border border-amber-400 text-amber-950 font-bold rounded-lg inline-flex items-center gap-1 text-[14px] cursor-pointer whitespace-nowrap shrink-0"
+                  title="Cancel Edit & Re-Lock Read-Only Mode"
+                >
+                  <X className="w-4 h-4" />
+                  <span>Cancel Edit</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -6589,11 +6736,30 @@ export default function BillingScreen() {
                 data-enter-skip="true"
                 disabled={!editingInvoiceId || editingInvoiceIsConverted || editingInvoiceStatus !== 'ACTIVE' || isReadOnlyLicense}
                 onClick={() => setShowPinDeleteModal(true)}
-                className="ml-auto px-2.5 xl:px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg text-[15px] font-bold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                className="ml-auto px-2 xl:px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg text-[14px] xl:text-[15px] font-bold text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                 title="Delete Saved Document (Requires Owner Approval PIN)"
               >
                 <Trash2 className="w-4 h-4" />
                 <span>Delete</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                data-enter-skip="true"
+                onClick={() => {
+                  if (!isSavedOnScreen && items.length > 0) {
+                    if (!window.confirm('Discard unsaved bill changes and close?')) {
+                      return;
+                    }
+                  }
+                  router.push('/');
+                }}
+                className="px-2 xl:px-3 py-1.5 bg-white hover:bg-rose-50 border-2 border-slate-400 hover:border-rose-400 text-slate-900 hover:text-rose-900 rounded-lg text-[14px] xl:text-[15px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                title="Close Billing and return to MAS home"
+              >
+                <X className="w-4 h-4" />
+                <span>Close</span>
               </button>
             </div>
           </div>
@@ -6710,6 +6876,100 @@ export default function BillingScreen() {
           </div>
         </div>
       </div>
+
+      {/* Compact Post-Save "Print Memo?" Prompt -> Auto-Focuses New Button */}
+      {showPrintPromptModal && pendingPromptPrintData && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/55 p-4"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setShowPrintPromptModal(false);
+              setPendingPromptPrintData(null);
+              focusNewButton();
+            } else if (e.key === 'Enter') {
+              e.preventDefault();
+              e.stopPropagation();
+              const dataToPrint = pendingPromptPrintData;
+              const cfg = loadWorkstationPrinterConfig();
+              const defaultTarget: PrintPaperFormat =
+                dataToPrint.invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
+              setShowPrintPromptModal(false);
+              setPendingPromptPrintData(null);
+              void dispatchBillPrint(dataToPrint, defaultTarget).finally(() => {
+                focusNewButton();
+              });
+              if (typeof window !== 'undefined') {
+                const refocusOnReturn = () => {
+                  focusNewButton();
+                  window.removeEventListener('focus', refocusOnReturn);
+                  window.removeEventListener('afterprint', refocusOnReturn);
+                };
+                window.addEventListener('focus', refocusOnReturn, { once: true });
+                window.addEventListener('afterprint', refocusOnReturn, { once: true });
+              }
+            }
+          }}
+        >
+          <div className="bg-white border-2 border-sky-300 rounded-xl shadow-2xl w-full max-w-sm overflow-hidden">
+            <div className="bg-sky-100 border-b-2 border-sky-200 px-4 py-3 flex items-center gap-2 text-slate-900">
+              <Printer className="w-5 h-5 text-blue-700 shrink-0" />
+              <h2 className="text-[17px] font-extrabold leading-tight">
+                {pendingPromptPrintData.invoiceType === 'PAKKA_GST' ? 'Print Tax Invoice?' : 'Print Memo?'}
+              </h2>
+            </div>
+            <div className="p-4 space-y-4">
+              <p className="text-[15px] font-semibold text-slate-800">
+                #{pendingPromptPrintData.invoiceNumber} saved &amp; locked for{' '}
+                <span className="font-bold text-slate-950">{pendingPromptPrintData.customerName}</span>.
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPrintPromptModal(false);
+                    setPendingPromptPrintData(null);
+                    focusNewButton();
+                  }}
+                  className="h-10 px-4 rounded-lg border-2 border-slate-300 bg-white hover:bg-slate-100 text-[15px] font-bold text-slate-800 cursor-pointer"
+                >
+                  No (Esc)
+                </button>
+                <button
+                  ref={printPromptYesRef}
+                  type="button"
+                  autoFocus
+                  onClick={() => {
+                    const dataToPrint = pendingPromptPrintData;
+                    const cfg = loadWorkstationPrinterConfig();
+                    const defaultTarget: PrintPaperFormat =
+                      dataToPrint.invoiceType === 'PAKKA_GST' ? cfg.taxInvoiceFormat : cfg.estimateMemoFormat;
+                    setShowPrintPromptModal(false);
+                    setPendingPromptPrintData(null);
+                    void dispatchBillPrint(dataToPrint, defaultTarget).finally(() => {
+                      focusNewButton();
+                    });
+                    if (typeof window !== 'undefined') {
+                      const refocusOnReturn = () => {
+                        focusNewButton();
+                        window.removeEventListener('focus', refocusOnReturn);
+                        window.removeEventListener('afterprint', refocusOnReturn);
+                      };
+                      window.addEventListener('focus', refocusOnReturn, { once: true });
+                      window.addEventListener('afterprint', refocusOnReturn, { once: true });
+                    }
+                  }}
+                  className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[15px] font-bold inline-flex items-center gap-1.5 cursor-pointer focus:outline-none focus:ring-2 focus:ring-emerald-900"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Yes (Enter)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Quick Create Customer Modal */}
       {showQuickCreateCustomerModal && (
@@ -7134,6 +7394,8 @@ export default function BillingScreen() {
         trackStock={isStockTrackingEnabled}
         items={itemOverlayRecords}
         partyLastRates={partyLastRates}
+        lastAddedProductId={lastAddedItem?.productId || null}
+        lastAddedVariantId={lastAddedItem?.variantId || null}
         onSelectItem={handleSelectItemFromOverlay}
         onCreateNew={() => {
           setShowItemOverlay(false);

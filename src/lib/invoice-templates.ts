@@ -496,7 +496,7 @@ export function buildEstimateMemoHtml(
   const memoDateDisplay = escapeHtml(formatDateDDMMYY(data.invoiceDate) || data.invoiceDate);
   const memoTimeDisplay = escapeHtml(formatTime12Hour(data.invoiceTime) || formatTime12Hour(new Date().toISOString()) || '');
 
-  const customerName = cleanHtmlText(data.customerName || 'Counter Cash Customer');
+  const customerName = cleanHtmlText(data.customerName || 'CASH');
   const customerAddress = cleanHtmlText(data.customerAddress || '');
   const customerArea = cleanHtmlText(data.customerArea || '');
   const phoneList = extractCleanPhoneStrings(data);
@@ -526,7 +526,7 @@ export function buildEstimateMemoHtml(
   const itemRowsHtml = data.items
     .map((it, idx) => {
       const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name, it.variantType, it.variantSize));
-      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const isReturn = Number(it.qty || 0) < 0 || Number(it.unitRatePaise || 0) < 0;
       const returnBadge = isReturn
         ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
         : '';
@@ -609,30 +609,43 @@ export function buildEstimateMemoHtml(
   .bold { font-weight: 800; }
   .c { text-align: center; }
   .r { text-align: right; }
-  .top-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 6px;
+  .top-head-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
     border-bottom: 2px solid #000000;
-    padding-bottom: 5px;
     margin-bottom: 5px;
   }
+  .top-head-table td {
+    border: none !important;
+    padding: 0 0 5px 0;
+    vertical-align: top;
+  }
+  .top-head-left {
+    width: 62%;
+    padding-right: 6px !important;
+  }
+  .top-head-right {
+    width: 38%;
+    text-align: right;
+    white-space: nowrap;
+  }
   .store-name {
-    font-size: 19px;
+    font-size: 18.5px;
     font-weight: 800;
     color: #000000;
     text-transform: uppercase;
     letter-spacing: 0.02em;
-    line-height: 1.1;
+    line-height: 1.15;
+    word-break: break-word;
   }
   .doc-meta {
     text-align: right;
-    flex-shrink: 0;
     font-size: 11px;
     font-weight: 700;
     color: #000000;
     line-height: 1.25;
+    white-space: nowrap;
   }
   .doc-no {
     font-size: 13px;
@@ -648,14 +661,19 @@ export function buildEstimateMemoHtml(
     -webkit-print-color-adjust: exact !important;
     print-color-adjust: exact !important;
   }
-  .party-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 8px;
+  .party-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin-bottom: 0;
   }
-  .party-left { min-width: 0; flex: 1; }
-  .party-right { text-align: right; flex-shrink: 0; max-width: 44%; }
+  .party-table td {
+    border: none !important;
+    padding: 0;
+    vertical-align: top;
+  }
+  .party-left { width: 58%; padding-right: 6px !important; }
+  .party-right { width: 42%; text-align: right; }
   .party-name {
     font-size: 13px;
     font-weight: 800;
@@ -747,28 +765,36 @@ export function buildEstimateMemoHtml(
   <div class="memo-page">
     <div class="memo-body">
       ${data.isDuplicate ? '<div style="border:1px solid #000;text-align:center;font-weight:800;font-size:10px;padding:2px;margin-bottom:4px;">DUPLICATE COPY</div>' : ''}
-      <div class="top-head">
-        <div class="store-name">${storeName}</div>
-        <div class="doc-meta mono">
-          <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
-          <div>Date: ${memoDateDisplay}</div>
-          ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
-        </div>
-      </div>
+      <table class="top-head-table">
+        <tr>
+          <td class="top-head-left">
+            <div class="store-name">${storeName}</div>
+          </td>
+          <td class="top-head-right">
+            <div class="doc-meta mono">
+              <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
+              <div>Date: ${memoDateDisplay}</div>
+              ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
+            </div>
+          </td>
+        </tr>
+      </table>
 
       <div class="party-box">
-        <div class="party-row">
-          <div class="party-left">
-            <div class="party-name">${customerName}</div>
-            ${customerAddress ? `<div class="party-addr">${customerAddress}</div>` : ''}
-            ${phonesDisplay ? `<div class="meta-line mono">Ph: ${phonesDisplay}</div>` : ''}
-          </div>
-          <div class="party-right">
-            ${customerArea ? `<div class="party-area">Area: ${customerArea}</div>` : ''}
-            ${transportDisplay ? `<div class="meta-line">Transport: ${transportDisplay}</div>` : ''}
-            ${packedByDisplay ? `<div class="meta-line">Packed By: ${packedByDisplay}</div>` : ''}
-          </div>
-        </div>
+        <table class="party-table">
+          <tr>
+            <td class="party-left">
+              <div class="party-name">${customerName}</div>
+              ${customerAddress ? `<div class="party-addr">${customerAddress}</div>` : ''}
+              ${phonesDisplay ? `<div class="meta-line mono">Ph: ${phonesDisplay}</div>` : ''}
+            </td>
+            <td class="party-right">
+              ${customerArea ? `<div class="party-area">Area: ${customerArea}</div>` : ''}
+              ${transportDisplay ? `<div class="meta-line">Transport: ${transportDisplay}</div>` : ''}
+              ${packedByDisplay ? `<div class="meta-line">Packed By: ${packedByDisplay}</div>` : ''}
+            </td>
+          </tr>
+        </table>
       </div>
 
       <table>
@@ -827,7 +853,7 @@ export function buildA5MemoHtml(
   const storeAddress = escapeHtml(storeInfo.address);
   const storePhone = escapeHtml(storeInfo.phone);
 
-  const customerName = cleanHtmlText(data.customerName || 'Counter Cash Customer');
+  const customerName = cleanHtmlText(data.customerName || 'CASH');
   const customerArea = cleanHtmlText(data.customerArea || '');
   const phoneList = extractCleanPhoneStrings(data);
   const phonesDisplay = cleanHtmlText(phoneList.join(' / '));
@@ -863,7 +889,7 @@ export function buildA5MemoHtml(
         it.variantSize && it.variantSize !== 'Standard' ? it.variantSize : '',
       ].filter(Boolean);
       const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name));
-      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const isReturn = Number(it.qty || 0) < 0 || Number(it.unitRatePaise || 0) < 0;
       const returnBadge = isReturn
         ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
         : '';
@@ -1201,7 +1227,7 @@ export function buildA4InvoiceHtml(
   const itemRowsHtml = data.items
     .map((it, idx) => {
       const itemLabel = cleanHtmlText(formatBillingItemLabel(it.name, it.variantType, it.variantSize));
-      const isReturn = Number(it.unitRatePaise || 0) < 0;
+      const isReturn = Number(it.qty || 0) < 0 || Number(it.unitRatePaise || 0) < 0;
       const returnBadge = isReturn
         ? '<span style="display:inline-block;margin-left:4px;padding:0 4px;font-size:9px;font-weight:700;border:1px solid #B91C1C;color:#B91C1C;border-radius:2px;">RETURNED</span>'
         : '';

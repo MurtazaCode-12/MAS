@@ -112,7 +112,7 @@ function CashEntryWorkspace() {
   const partyOptions: AutoCompleteOption[] = useMemo(() => {
     return [...parties]
       .filter((p) => {
-        if ((p as any).is_cash_counter) return false;
+        if ((p as any).is_system_cash || (p as any).is_cash_counter || p.name?.trim().toUpperCase() === 'CASH') return false;
         const code = String(p.code || '').trim().toUpperCase();
         return code !== 'CASH-COUNTER' && code !== 'CUST-CASH';
       })

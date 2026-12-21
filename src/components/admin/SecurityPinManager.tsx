@@ -23,6 +23,7 @@ import {
   validateMemoPinFormat,
   hashMemoPin,
   isSamePinAsStoredOther,
+  verifyOldMemoPinChange,
 } from '@/lib/memo-pin';
 import { enqueueStoreMemoPinsSync } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
@@ -60,6 +61,8 @@ export default function SecurityPinManager() {
   });
   const [isLoadingStatus, setIsLoadingStatus] = useState(true);
 
+  const [oldModifyPin, setOldModifyPin] = useState('');
+  const [oldDeletePin, setOldDeletePin] = useState('');
   const [modifyPin, setModifyPin] = useState('');
   const [deletePin, setDeletePin] = useState('');
   const [showModifyPin, setShowModifyPin] = useState(false);
@@ -242,6 +245,37 @@ export default function SecurityPinManager() {
     const storeId = activeStore.id;
     setIsSubmitting(true);
     try {
+      let oldModHash: string | null = null;
+      let oldDelHash: string | null = null;
+
+      if (cleanMod && (pinStatus.has_modify_pin || activeStore.memo_modify_pin_hash)) {
+        const oldCheck = await verifyOldMemoPinChange({
+          storeId,
+          action: 'modify',
+          oldPinInput: oldModifyPin,
+          existingHash: activeStore.memo_modify_pin_hash,
+        });
+        if (!oldCheck.ok) {
+          setFormMsg({ text: oldCheck.error || 'Current Modify PIN is incorrect', isError: true });
+          return;
+        }
+        oldModHash = oldCheck.oldPinHash;
+      }
+
+      if (cleanDel && (pinStatus.has_delete_pin || activeStore.memo_delete_pin_hash)) {
+        const oldCheck = await verifyOldMemoPinChange({
+          storeId,
+          action: 'delete',
+          oldPinInput: oldDeletePin,
+          existingHash: activeStore.memo_delete_pin_hash,
+        });
+        if (!oldCheck.ok) {
+          setFormMsg({ text: oldCheck.error || 'Current Delete PIN is incorrect', isError: true });
+          return;
+        }
+        oldDelHash = oldCheck.oldPinHash;
+      }
+
       if (cleanMod && !cleanDel && activeStore.memo_delete_pin_hash) {
         const collides = await isSamePinAsStoredOther(
           storeId,
@@ -296,6 +330,8 @@ export default function SecurityPinManager() {
         has_delete_pin: Boolean(delHash) || prev.has_delete_pin,
         is_legacy_delete_bcrypt: delHash ? false : prev.is_legacy_delete_bcrypt,
       }));
+      setOldModifyPin('');
+      setOldDeletePin('');
       setModifyPin('');
       setDeletePin('');
       setFormMsg({
@@ -316,6 +352,8 @@ export default function SecurityPinManager() {
               storeId,
               memo_modify_pin_hash: modHash,
               memo_delete_pin_hash: delHash,
+              old_modify_pin_hash: oldModHash,
+              old_delete_pin_hash: oldDelHash,
             });
             setFormMsg({
               text: 'PINs saved locally on this device — will sync to cloud automatically when connection stabilizes.',
@@ -337,6 +375,8 @@ export default function SecurityPinManager() {
               p_delete_pin: null,
               p_modify_pin_hash: modHash,
               p_delete_pin_hash: delHash,
+              p_old_modify_pin_hash: oldModHash,
+              p_old_delete_pin_hash: oldDelHash,
             })
             .abortSignal(controller.signal);
 
@@ -361,6 +401,8 @@ export default function SecurityPinManager() {
               storeId,
               memo_modify_pin_hash: modHash,
               memo_delete_pin_hash: delHash,
+              old_modify_pin_hash: oldModHash,
+              old_delete_pin_hash: oldDelHash,
             });
           } catch (qErr) {
             console.error('[PIN Cloud Sync Error]', qErr);
@@ -533,6 +575,22 @@ export default function SecurityPinManager() {
                     {pinStatus.has_modify_pin ? 'Set' : 'Not Set'}
                   </span>
                 </div>
+                {pinStatus.has_modify_pin && (
+                  <div className="mb-2">
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Current (Old) Modify PIN *
+                    </label>
+                    <input
+                      type={showModifyPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={oldModifyPin}
+                      onChange={(e) => setOldModifyPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="Enter current Modify PIN"
+                      className="w-full bg-amber-50/70 border border-amber-300 rounded p-2 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                )}
                 <div className="relative">
                   <input
                     type={showModifyPin ? 'text' : 'password'}
@@ -571,6 +629,22 @@ export default function SecurityPinManager() {
                     {pinStatus.has_delete_pin ? 'Set' : 'Not Set'}
                   </span>
                 </div>
+                {pinStatus.has_delete_pin && (
+                  <div className="mb-2">
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Current (Old) Delete PIN *
+                    </label>
+                    <input
+                      type={showDeletePin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={oldDeletePin}
+                      onChange={(e) => setOldDeletePin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="Enter current Delete PIN"
+                      className="w-full bg-amber-50/70 border border-amber-300 rounded p-2 text-xs font-mono font-bold tracking-widest text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                )}
                 <div className="relative">
                   <input
                     type={showDeletePin ? 'text' : 'password'}
