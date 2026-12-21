@@ -1473,7 +1473,7 @@ function StockPageContent() {
   }
 
   return (
-    <div className="w-full flex-1 bg-slate-50 p-4 sm:p-5 flex flex-col overflow-y-auto text-xs select-none">
+    <div className="w-full flex-1 bg-orange-50/50 p-4 sm:p-5 flex flex-col overflow-y-auto text-[15px] select-none">
       {/* Hidden File Inputs */}
       <input
         ref={universalFileInputRef}
@@ -1521,27 +1521,27 @@ function StockPageContent() {
       )}
 
       {/* Top Header Bar */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[6px] px-4 py-3 mb-3 flex flex-wrap justify-between items-center gap-3">
+      <div className="bg-orange-100 border-2 border-orange-300 rounded-xl px-4 py-3 mb-3 flex flex-wrap justify-between items-center gap-3">
         <div>
           <div className="flex items-center space-x-2">
-            <Package className="w-5 h-5 text-[#2563EB]" />
-            <h1 className="text-[15px] font-semibold text-[#0F172A]">
+            <Package className="w-5 h-5 text-orange-800" />
+            <h1 className="text-[18px] font-bold text-slate-900">
               Stock &amp; Item Master Matrix
             </h1>
           </div>
-          <p className="text-[#475569] mt-0.5 text-[11px]">
+          <p className="text-slate-700 mt-0.5 text-[14px] font-medium">
             Auto-coded ITM registry &amp; Type/Size variants. Supported uploads: Excel (.xlsx/.xls), CSV, and PDF only.
           </p>
         </div>
 
-        {/* Action Controls (Uniform 40px Desktop / 44px Mobile) */}
+        {/* Action Controls */}
         <div className="flex items-center gap-2 flex-wrap">
           <button
             onClick={() => {
               setEditingProduct(null);
               setShowAddModal(true);
             }}
-            className="min-h-[44px] lg:h-10 flex items-center space-x-1.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white px-3.5 rounded-[6px] font-semibold text-xs transition-colors cursor-pointer"
+            className="min-h-[44px] flex items-center space-x-1.5 bg-blue-600 hover:bg-blue-700 text-white px-4 rounded-lg font-bold text-[15px] transition-colors cursor-pointer"
             title="Add a new product with optional types & sizes (Alt+A)"
           >
             <Plus className="w-4 h-4 text-white" />
@@ -1866,10 +1866,10 @@ function StockPageContent() {
         )}
       </div>
 
-      <div className="hidden md:flex bg-white border border-[#E2E8F0] rounded-[6px] overflow-hidden flex-1 flex-col">
+      <div className="hidden md:flex bg-white border-2 border-orange-300 rounded-xl overflow-hidden flex-1 flex-col">
         <div ref={tableContainerRef} className="overflow-x-auto overflow-y-auto flex-1 max-h-[calc(100vh-270px)]">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold text-[#475569] sticky top-0 select-none z-10">
+          <table className="w-full text-left border-collapse text-[15px]">
+            <thead className="bg-orange-200/70 border-b-2 border-orange-300 text-[15px] font-bold text-slate-900 sticky top-0 select-none z-10">
               <tr>
                 <th className="py-2 px-2 w-8 text-center">
                   <input

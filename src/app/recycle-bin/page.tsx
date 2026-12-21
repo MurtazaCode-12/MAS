@@ -165,7 +165,7 @@ function RecycleBinPageContent() {
   });
 
   return (
-    <div className="flex-1 flex flex-col bg-slate-50 text-slate-800 text-xs overflow-hidden">
+    <div className="flex-1 flex flex-col bg-slate-100 text-slate-900 text-[15px] overflow-hidden">
       {flashNotice && (
         <div className="bg-emerald-600 text-white px-4 py-2 font-bold flex items-center justify-between select-none shadow-sm">
           <span>{flashNotice}</span>

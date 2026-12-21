@@ -27,24 +27,31 @@ export function formatBillingItemLabel(
   };
 
   const baseLower = base.toLowerCase();
-  const endsWithToken = (token: string): boolean => {
-    const tokLower = token.toLowerCase();
-    return (
+  const containsToken = (token: string): boolean => {
+    const tokLower = token.toLowerCase().trim();
+    if (!tokLower) return false;
+    if (
+      baseLower === tokLower ||
       baseLower.endsWith(tokLower) ||
       baseLower.endsWith(`(${tokLower})`) ||
       baseLower.endsWith(`- ${tokLower}`) ||
       baseLower.endsWith(`— ${tokLower}`)
-    );
+    ) {
+      return true;
+    }
+    const escaped = tokLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const sepPattern = new RegExp(`(?:^|[\\s—\\-/(])${escaped}(?:$|[\\s—\\-/),])`, 'i');
+    return sepPattern.test(baseLower);
   };
 
   const cleanType = isMeaningful(variantType) ? variantType.trim() : '';
   const cleanSize = isMeaningful(variantSize) ? variantSize.trim() : '';
 
-  const includeType = cleanType && !endsWithToken(cleanType) ? cleanType : '';
+  const includeType = cleanType && !containsToken(cleanType) ? cleanType : '';
   const includeSize =
     cleanSize &&
     cleanSize.toLowerCase() !== cleanType.toLowerCase() &&
-    !endsWithToken(cleanSize)
+    !containsToken(cleanSize)
       ? cleanSize
       : '';
 

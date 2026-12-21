@@ -48,6 +48,29 @@ function validateStrongPassword(password: string): string | null {
   return null;
 }
 
+function normalizeUsername(raw: string): string {
+  const cleaned = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!/^[a-z0-9._-]{3,32}$/.test(cleaned)) {
+    throw new Error('Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.');
+  }
+  return cleaned;
+}
+
+function validateStaffPinOrPassword(raw: string): { valid: boolean; reason?: string; trimmed: string } {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length < 4) {
+    return { valid: false, reason: 'PIN or Password must be at least 4 characters long.', trimmed };
+  }
+  if (trimmed.length > 64) {
+    return { valid: false, reason: 'PIN or Password cannot exceed 64 characters.', trimmed };
+  }
+  return { valid: true, trimmed };
+}
+
+function toSupabaseStaffPassword(raw: string): string {
+  return `MasStaff1!#${String(raw ?? '').trim()}`;
+}
+
 function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -97,19 +120,43 @@ serve(async (req: Request) => {
     const body = await req.json();
     const companyName = String(body.company_name ?? body.name ?? '').trim();
     const ownerName = String(body.owner_name ?? '').trim();
-    const ownerEmail = String(body.owner_email ?? '').trim().toLowerCase();
+    const rawUsername = String(body.owner_username ?? body.username ?? '').trim();
+    let cleanUsername: string | null = null;
+    if (rawUsername) {
+      try {
+        cleanUsername = normalizeUsername(rawUsername);
+      } catch (uErr: unknown) {
+        return jsonResponse({ error: uErr instanceof Error ? uErr.message : 'Invalid username.' }, 400);
+      }
+    }
+    let ownerEmail = String(body.owner_email ?? '').trim().toLowerCase();
+    if (!ownerEmail && cleanUsername) {
+      ownerEmail = `${cleanUsername}@users.mas.local`;
+    }
     const ownerPassword = String(body.owner_password ?? '');
     const ownerPhone = String(body.owner_phone ?? body.phone ?? '').trim() || null;
+    const isSimpleAuth =
+      String(body.auth_mode ?? '').toUpperCase() === 'STAFF_SIMPLE' || Boolean(cleanUsername);
 
     if (!companyName) {
       return jsonResponse({ error: 'Company Name is required.' }, 400);
     }
     if (!ownerEmail || !ownerEmail.includes('@')) {
-      return jsonResponse({ error: 'Valid Owner Email is required.' }, 400);
+      return jsonResponse({ error: 'Valid Owner Username or Email is required.' }, 400);
     }
-    const pwErr = validateStrongPassword(ownerPassword);
-    if (pwErr) {
-      return jsonResponse({ error: pwErr }, 400);
+
+    let authPasswordForSupabase = ownerPassword;
+    if (isSimpleAuth) {
+      const pinCheck = validateStaffPinOrPassword(ownerPassword);
+      if (!pinCheck.valid) {
+        return jsonResponse({ error: pinCheck.reason || 'PIN or Password must be at least 4 characters.' }, 400);
+      }
+      authPasswordForSupabase = toSupabaseStaffPassword(pinCheck.trimmed);
+    } else {
+      const pwErr = validateStrongPassword(ownerPassword);
+      if (pwErr) {
+        return jsonResponse({ error: pwErr }, 400);
+      }
     }
 
     const planCode = ['STARTER', 'STANDARD', 'PRO', 'ENTERPRISE'].includes(String(body.plan_code || '').toUpperCase())
@@ -148,9 +195,13 @@ serve(async (req: Request) => {
 
     const { data: createdUserRes, error: createUserErr } = await supabaseAdmin.auth.admin.createUser({
       email: ownerEmail,
-      password: ownerPassword || crypto.randomUUID(),
+      password: authPasswordForSupabase || crypto.randomUUID(),
       email_confirm: true,
-      user_metadata: { full_name: ownerName || companyName },
+      user_metadata: {
+        full_name: ownerName || companyName,
+        ...(cleanUsername ? { username: cleanUsername } : {}),
+        ...(isSimpleAuth ? { auth_mode: 'STAFF_SIMPLE' } : {}),
+      },
     });
 
     if (createdUserRes?.user) {
@@ -199,6 +250,8 @@ serve(async (req: Request) => {
           email: ownerEmail,
           full_name: ownerName || companyName,
           phone: ownerPhone,
+          ...(cleanUsername ? { username: cleanUsername } : {}),
+          auth_mode: isSimpleAuth ? 'STAFF_SIMPLE' : 'STANDARD',
           onboarding_completed: licenseStatus === 'ACTIVE',
         },
         { onConflict: 'id' }

@@ -288,6 +288,7 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     eway_bill_no: String(raw.eway_bill_no || raw.eway_bill_number || '').trim() || null,
     terms_conditions: String(raw.terms_conditions || '').trim() || null,
     show_stamp_signature: typeof raw.show_stamp_signature === 'boolean' ? raw.show_stamp_signature : true,
+    show_bank_details: typeof raw.show_bank_details === 'boolean' ? raw.show_bank_details : true,
     customer_po_no: String(raw.customer_po_no || '').trim() || null,
     customer_po_date: String(raw.customer_po_date || '').trim().slice(0, 10) || null,
     source_b2b_document_id: isValidPgUuid(raw.source_b2b_document_id)

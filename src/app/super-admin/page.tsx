@@ -62,7 +62,12 @@ import {
   StoreEntitlementOverride,
 } from '@/lib/rbac';
 import { fetchGstinDetails, getStateFromGstin } from '@/lib/gstin-utils';
-import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import {
+  normalizeUsername,
+  sanitizeUsernameInput,
+  STAFF_PIN_POLICY_HINT,
+  validateStaffPinOrPassword,
+} from '@/lib/staff-auth';
 
 type OverrideMode = 'INHERIT' | 'FORCE_ENABLED' | 'FORCE_DISABLED';
 
@@ -185,6 +190,7 @@ function SuperAdminConsoleContent() {
   const [createdCredentials, setCreatedCredentials] = useState<{
     companyName: string;
     storeCode?: string;
+    username?: string;
     email: string;
     password: string;
   } | null>(null);
@@ -231,6 +237,7 @@ function SuperAdminConsoleContent() {
     city: 'Mumbai',
     full_address: '',
     owner_name: '',
+    owner_username: '',
     owner_email: '',
     owner_password: '',
     owner_phone: '',
@@ -631,15 +638,24 @@ function SuperAdminConsoleContent() {
       showFlash(msg, 'error');
       return;
     }
-    if (!onboardForm.owner_email.trim() || !onboardForm.owner_password) {
-      const msg = 'Owner email and temporary password are required.';
+    if (!onboardForm.owner_username.trim() || !onboardForm.owner_password) {
+      const msg = 'Username and PIN / Password are required.';
       setOnboardError(msg);
       showFlash(msg, 'error');
       return;
     }
-    const pwCheck = validateStrongPassword(onboardForm.owner_password);
-    if (!pwCheck.valid) {
-      const msg = pwCheck.reason || PASSWORD_POLICY_HINT;
+    let cleanUsername = '';
+    try {
+      cleanUsername = normalizeUsername(onboardForm.owner_username);
+    } catch (uErr: unknown) {
+      const msg = uErr instanceof Error ? uErr.message : 'Invalid username.';
+      setOnboardError(msg);
+      showFlash(msg, 'error');
+      return;
+    }
+    const pinCheck = validateStaffPinOrPassword(onboardForm.owner_password);
+    if (!pinCheck.valid) {
+      const msg = pinCheck.reason || STAFF_PIN_POLICY_HINT;
       setOnboardError(msg);
       showFlash(msg, 'error');
       return;
@@ -652,17 +668,20 @@ function SuperAdminConsoleContent() {
       const maxUsers = Math.max(1, parseInt(onboardForm.max_users || '5', 10) || 5);
 
       if (isSupabaseConfigured() && supabase) {
-        const cleanEmail = onboardForm.owner_email.trim().toLowerCase();
-        const plainPassword = onboardForm.owner_password;
+        const cleanEmail =
+          onboardForm.owner_email.trim().toLowerCase() || `${cleanUsername}@users.mas.local`;
+        const plainPassword = pinCheck.trimmed;
         const cleanCompanyName = onboardForm.company_name.trim();
 
         const { data, error } = await supabase.functions.invoke('admin-provision-tenant', {
           body: {
             company_name: cleanCompanyName,
             legal_name: onboardForm.legal_name.trim() || cleanCompanyName,
-            owner_name: onboardForm.owner_name.trim() || 'Company Owner',
+            owner_name: onboardForm.owner_name.trim() || cleanCompanyName,
+            owner_username: cleanUsername,
             owner_email: cleanEmail,
             owner_password: plainPassword,
+            auth_mode: 'STAFF_SIMPLE',
             owner_phone: onboardForm.owner_phone.trim(),
             gstin: onboardForm.gstin.trim().toUpperCase() || null,
             state_code: onboardForm.state_code.trim() || '27',
@@ -690,6 +709,7 @@ function SuperAdminConsoleContent() {
         setCreatedCredentials({
           companyName: cleanCompanyName,
           storeCode: data?.store?.code || undefined,
+          username: cleanUsername,
           email: cleanEmail,
           password: plainPassword,
         });
@@ -709,6 +729,7 @@ function SuperAdminConsoleContent() {
         gstin: '',
         full_address: '',
         owner_name: '',
+        owner_username: '',
         owner_email: '',
         owner_password: '',
         owner_phone: '',
@@ -886,8 +907,8 @@ function SuperAdminConsoleContent() {
     if (!createdCredentials) return;
     const text = [
       `Company Name: ${createdCredentials.companyName}${createdCredentials.storeCode ? ` (${createdCredentials.storeCode})` : ''}`,
-      `Login Email: ${createdCredentials.email}`,
-      `Password: ${createdCredentials.password}`,
+      `Login Username: ${createdCredentials.username || createdCredentials.email}`,
+      `PIN / Password: ${createdCredentials.password}`,
       `Portal URL: https://mas.mcodes.tech`,
     ].join('\n');
     try {
@@ -1102,7 +1123,7 @@ function SuperAdminConsoleContent() {
   }
 
   return (
-    <div className="flex-1 flex flex-col bg-[#F8FAFC] min-h-0 select-none text-[12px]">
+    <div className="flex-1 flex flex-col bg-slate-100 min-h-0 select-none text-[15px]">
       {/* Flash Notice */}
       {flash && (
         <div
@@ -1139,10 +1160,10 @@ function SuperAdminConsoleContent() {
       )}
 
       {/* Flat Hairline Header */}
-      <div className="bg-white border-b border-[#E2E8F0] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-slate-200/80 border-b-2 border-slate-300 px-5 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-[8px] border border-[#E2E8F0] bg-[#EFF6FF] flex items-center justify-center">
-            <ShieldCheck className="w-5 h-5 text-[#2563EB]" />
+          <div className="w-10 h-10 rounded-xl border border-slate-300 bg-white flex items-center justify-center">
+            <ShieldCheck className="w-5 h-5 text-slate-900" />
           </div>
           <div>
             <div className="flex items-center gap-2">
@@ -1321,7 +1342,7 @@ function SuperAdminConsoleContent() {
       {/* Tenants Ledger Table */}
       <div className="flex-1 overflow-auto bg-white">
         <table className="w-full text-left border-collapse">
-          <thead className="bg-[#F8FAFC] text-[#475569] font-semibold sticky top-0 z-10 border-b border-[#E2E8F0] text-[11px] uppercase tracking-wider">
+          <thead className="bg-slate-200/80 text-slate-900 font-bold sticky top-0 z-10 border-b-2 border-slate-300 text-[15px]">
             <tr>
               <th className="py-2.5 px-4">Company &amp; Plan</th>
               <th className="py-2.5 px-3">Owner Contact</th>
@@ -1664,29 +1685,44 @@ function SuperAdminConsoleContent() {
                     />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <label className="block text-[11px] font-semibold text-[#334155] mb-1">Owner Email *</label>
-                    <input
-                      type="email"
-                      required
-                      value={onboardForm.owner_email}
-                      onChange={(e) => setOnboardForm({ ...onboardForm, owner_email: e.target.value })}
-                      placeholder="owner@company.com"
-                      className="w-full border border-[#CBD5E1] bg-white rounded-[6px] px-2.5 py-1.5 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#334155] mb-1">Temp Password * (min 10, strong)</label>
+                    <label className="block text-[13px] font-bold text-slate-800 mb-1">Username *</label>
                     <input
                       type="text"
                       required
-                      minLength={10}
+                      value={onboardForm.owner_username}
+                      onChange={(e) =>
+                        setOnboardForm({
+                          ...onboardForm,
+                          owner_username: sanitizeUsernameInput(e.target.value),
+                        })
+                      }
+                      placeholder="shree_traders"
+                      className="w-full font-mono border border-slate-300 bg-white rounded-lg px-3 py-2 text-[15px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[13px] font-bold text-slate-800 mb-1">PIN or Simple Password *</label>
+                    <input
+                      type="text"
+                      required
+                      minLength={4}
                       value={onboardForm.owner_password}
                       onChange={(e) => setOnboardForm({ ...onboardForm, owner_password: e.target.value })}
-                      placeholder="TempPass@2026"
-                      title={PASSWORD_POLICY_HINT}
-                      className="w-full font-mono border border-[#CBD5E1] bg-white rounded-[6px] px-2.5 py-1.5 text-xs"
+                      placeholder="1234 or shop1"
+                      title={STAFF_PIN_POLICY_HINT}
+                      className="w-full font-mono border border-slate-300 bg-white rounded-lg px-3 py-2 text-[15px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[13px] font-bold text-slate-800 mb-1">Email (Optional)</label>
+                    <input
+                      type="email"
+                      value={onboardForm.owner_email}
+                      onChange={(e) => setOnboardForm({ ...onboardForm, owner_email: e.target.value })}
+                      placeholder="Auto if blank"
+                      className="w-full border border-slate-300 bg-white rounded-lg px-3 py-2 text-[15px]"
                     />
                   </div>
                 </div>
@@ -2449,8 +2485,8 @@ function SuperAdminConsoleContent() {
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Login Username / Email</div>
-                  <div className="font-mono font-semibold text-[#0F172A] select-all">{createdCredentials.email}</div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Login Username</div>
+                  <div className="font-mono font-semibold text-[#0F172A] select-all">{createdCredentials.username || createdCredentials.email}</div>
                 </div>
                 <div>
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">Password</div>

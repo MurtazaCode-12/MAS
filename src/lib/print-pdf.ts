@@ -1508,7 +1508,7 @@ export function generateCustomMemoPdfBytes(
   const doc = new SimplePdfBuilder('MEMO_100x148');
   const m = doc.margin;
   const cw = doc.contentWidth;
-  const storeName = sanitizePdfText(storeMeta.name || 'MCODES ENTERPRISE').toUpperCase();
+  const storeName = sanitizePdfText(storeMeta.name || '').toUpperCase();
   const custName = sanitizePdfText(data.customerName || 'Walk-In Customer');
   const custAddress = sanitizePdfText(data.customerAddress || '');
   const custArea = sanitizePdfText(data.customerArea || '');

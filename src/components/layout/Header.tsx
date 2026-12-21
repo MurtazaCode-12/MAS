@@ -391,6 +391,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
         { label: 'Tally XML & Bank Reconciliation', href: '/banking#tally-export', featureKey: 'tally_export', permissionKey: 'exports.run' },
         { label: 'Company Admin', href: '/admin', companyAdminOnly: true },
         { label: 'Staff & PIN Access', href: '/staff', companyAdminOnly: true },
+        { label: 'Security & Memo PINs', href: '/admin?tab=PIN#memo-pins', companyAdminOnly: true },
         { label: 'Recycle Bin', href: '/recycle-bin', permissionKey: 'vouchers.delete' },
         { label: 'My Profile & Logout', href: '/settings/profile' },
         { label: 'Super Admin', href: '/super-admin', superAdminOnly: true },
@@ -431,38 +432,53 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     <>
       <header
         ref={headerRef}
-        className="w-full max-w-full h-14 min-h-[56px] bg-white text-[#0F172A] border-b border-[#E2E8F0] px-3 lg:px-5 flex items-center justify-between gap-3 sticky top-0 z-40 select-none no-print"
+        className="w-full max-w-full h-[60px] min-h-[60px] bg-slate-800 text-white border-b-2 border-slate-900 px-3 lg:px-5 flex items-center justify-between gap-3 sticky top-0 z-40 select-none no-print"
       >
-        {/* Left: Drawer Button (<1024px) + MAS Brand + 5 Top Dropdown Menus (>=1024px) */}
-        <div className="flex items-center gap-2 lg:gap-4 min-w-0">
+        {/* Left: Drawer Button (<1024px) + MAS Brand + Top Dropdown Menus (>=1024px) */}
+        <div className="flex items-center gap-2 lg:gap-3 min-w-0">
           <button
             type="button"
             onClick={onOpenSidebar}
             aria-label="Open Navigation Menu"
-            className="lg:hidden min-h-[42px] min-w-[42px] rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+            className="lg:hidden min-h-[42px] min-w-[42px] rounded-lg border border-slate-600 bg-slate-700 hover:bg-slate-600 text-white inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
           >
             <Menu className="w-5 h-5" />
           </button>
 
           <Link href="/" className="shrink-0 flex items-center">
             <span className="hidden sm:inline-flex">
-              <MasLogo variant="light" />
+              <MasLogo variant="dark" />
             </span>
             <span className="sm:hidden inline-flex">
               <MasLogo variant="compact" />
             </span>
           </Link>
 
-          <span className="lg:hidden text-[15px] font-semibold text-[#0F172A] truncate">
+          <span className="lg:hidden text-[15px] font-semibold text-white truncate">
             {activePageTitle}
           </span>
 
-          {/* Desktop 5-Group Horizontal Top Bar Dropdowns */}
+          {/* Desktop Horizontal Top Bar Dropdowns */}
           <nav aria-label="Primary Top Navigation" className="hidden lg:flex items-center gap-1 ml-1">
             {menuGroups.map((group) => {
               const Icon = group.icon;
               const isActive = group.matchPaths.includes(pathname);
               const isOpen = openMenuId === group.id;
+
+              const activePastelPill =
+                group.id === 'billing'
+                  ? pathname === '/cash-entry'
+                    ? 'bg-emerald-200 text-slate-900 font-bold border border-emerald-400'
+                    : pathname.startsWith('/documents/')
+                    ? 'bg-teal-200 text-slate-900 font-bold border border-teal-400'
+                    : 'bg-sky-200 text-slate-900 font-bold border border-sky-400'
+                  : group.id === 'parties'
+                  ? 'bg-violet-200 text-slate-900 font-bold border border-violet-400'
+                  : group.id === 'items'
+                  ? 'bg-orange-200 text-slate-900 font-bold border border-orange-400'
+                  : group.id === 'ledgers'
+                  ? 'bg-amber-200 text-slate-900 font-bold border border-amber-400'
+                  : 'bg-slate-200 text-slate-900 font-bold border border-slate-400';
 
               return (
                 <div
@@ -489,18 +505,20 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                       setUserMenuOpen(false);
                       setOpenMenuId((cur) => (cur === group.id ? null : group.id));
                     }}
-                    className={`h-10 px-3 rounded-[6px] inline-flex items-center gap-1.5 text-[14px] font-semibold transition-colors cursor-pointer ${
-                      isActive || isOpen
-                        ? 'bg-[#EFF6FF] text-[#2563EB]'
-                        : 'text-[#0F172A] hover:bg-[#F1F5F9]'
+                    className={`h-10 px-3 rounded-lg inline-flex items-center gap-1.5 text-[16px] transition-colors cursor-pointer whitespace-nowrap ${
+                      isActive
+                        ? activePastelPill
+                        : isOpen
+                        ? 'bg-slate-700 text-white font-semibold'
+                        : 'text-white font-semibold hover:bg-slate-700'
                     }`}
                   >
-                    <Icon className={`w-4 h-4 shrink-0 ${isActive || isOpen ? 'text-[#2563EB]' : 'text-[#475569]'}`} />
+                    <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-slate-900' : 'text-slate-200'}`} />
                     <span>{group.label}</span>
                     <ChevronDown
-                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                        isOpen ? 'rotate-180 text-[#2563EB]' : 'text-[#64748B]'
-                      }`}
+                      className={`w-4 h-4 transition-transform duration-150 ${
+                        isOpen ? 'rotate-180' : ''
+                      } ${isActive ? 'text-slate-900' : 'text-slate-300'}`}
                     />
                   </button>
 
@@ -508,9 +526,9 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                     <div
                       role="menu"
                       aria-label={`${group.label} Menu`}
-                      className="absolute left-0 top-full pt-1.5 w-64 z-[120]"
+                      className="absolute left-0 top-full pt-1.5 w-72 z-[120]"
                     >
-                      <div className="bg-white border border-[#E2E8F0] rounded-[8px] shadow-lg p-1.5 space-y-0.5">
+                      <div className="bg-white text-slate-900 border-2 border-slate-300 rounded-xl shadow-xl p-1.5 space-y-0.5">
                         {group.items.map((item) => {
                           if (item.action === 'scan-bill') {
                             return (
@@ -519,10 +537,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                                 type="button"
                                 role="menuitem"
                                 onClick={handleScanBillTrigger}
-                                className="w-full h-10 px-3 rounded-[6px] text-left text-[14px] font-medium text-[#0F172A] hover:bg-[#EFF6FF] hover:text-[#2563EB] flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                                className="w-full min-h-[42px] px-3 rounded-lg text-left text-[15px] font-semibold text-slate-900 hover:bg-sky-100 flex items-center justify-between gap-2 transition-colors cursor-pointer"
                               >
                                 <span>{item.label}</span>
-                                <Camera className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                                <Camera className="w-4 h-4 text-sky-700 shrink-0" />
                               </button>
                             );
                           }
@@ -536,16 +554,16 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                               href={item.href || '/'}
                               role="menuitem"
                               onClick={() => setOpenMenuId(null)}
-                              className={`w-full h-10 px-3 rounded-[6px] text-[14px] flex items-center justify-between gap-2 transition-colors ${
+                              className={`w-full min-h-[42px] px-3 rounded-lg text-[15px] flex items-center justify-between gap-2 transition-colors ${
                                 item.superAdminOnly
-                                  ? 'text-[#2563EB] bg-[#EFF6FF]/60 hover:bg-[#EFF6FF] font-semibold'
+                                  ? 'text-slate-900 bg-slate-100 hover:bg-slate-200 font-bold'
                                   : subActive
-                                  ? 'bg-[#EFF6FF] text-[#2563EB] font-semibold'
-                                  : 'text-[#0F172A] hover:bg-[#F1F5F9] font-medium'
+                                  ? 'bg-sky-100 text-slate-900 font-bold'
+                                  : 'text-slate-900 hover:bg-slate-100 font-medium'
                               }`}
                             >
                               <span className="truncate">{item.label}</span>
-                              {item.superAdminOnly && <ShieldAlert className="w-4 h-4 text-[#2563EB] shrink-0" />}
+                              {item.superAdminOnly && <ShieldAlert className="w-4 h-4 text-slate-800 shrink-0" />}
                             </Link>
                           );
                         })}
@@ -565,9 +583,9 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
               type="button"
               onClick={handleScanBillTrigger}
               title="Scan handwritten memo or printed GST invoice with AI"
-              className="hidden xl:inline-flex h-10 px-3 rounded-[6px] border border-[#CBD5E1] bg-white hover:bg-[#EFF6FF] hover:border-[#2563EB] text-[#0F172A] hover:text-[#2563EB] items-center gap-1.5 text-[13px] font-semibold cursor-pointer transition-colors"
+              className="hidden xl:inline-flex h-10 px-3 rounded-lg border border-sky-400 bg-sky-200 hover:bg-sky-300 text-slate-900 items-center gap-1.5 text-[15px] font-bold cursor-pointer transition-colors"
             >
-              <Camera className="w-4 h-4 text-[#2563EB]" />
+              <Camera className="w-4 h-4 text-slate-900" />
               <span>Scan Bill</span>
             </button>
           )}
@@ -576,32 +594,32 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
           <div className="relative">
             {(() => {
               let pillClass =
-                'bg-[#ECFDF5] text-[#047857] border border-emerald-200 hover:bg-emerald-100/70';
+                'bg-emerald-200 text-emerald-950 border border-emerald-400 hover:bg-emerald-300';
               let pillIcon = isSyncing ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <RefreshCw className="w-4 h-4 animate-spin" />
               ) : (
-                <CheckCircle2 className="w-3.5 h-3.5" />
+                <CheckCircle2 className="w-4 h-4" />
               );
               let pillLabel = isSyncing ? 'Syncing...' : 'Synced';
 
               if (masterFailedItems.length > 0) {
                 pillClass =
-                  'bg-[#FEF2F2] text-[#B91C1C] border border-red-200 hover:bg-red-100/70';
-                pillIcon = <AlertTriangle className="w-3.5 h-3.5" />;
+                  'bg-rose-200 text-rose-950 border border-rose-400 hover:bg-rose-300';
+                pillIcon = <AlertTriangle className="w-4 h-4" />;
                 pillLabel = `${masterFailedItems.length} Sync Failed`;
               } else if (!isOnline) {
                 pillClass =
-                  'bg-[#F1F5F9] text-[#475569] border border-[#CBD5E1] hover:bg-slate-200/70';
-                pillIcon = <WifiOff className="w-3.5 h-3.5" />;
+                  'bg-slate-200 text-slate-900 border border-slate-400 hover:bg-slate-300';
+                pillIcon = <WifiOff className="w-4 h-4" />;
                 pillLabel =
                   totalPendingCount > 0 ? `Offline Mode (${totalPendingCount})` : 'Offline Mode';
               } else if (totalPendingCount > 0) {
                 pillClass =
-                  'bg-[#FFFBEB] text-[#B45309] border border-amber-200 hover:bg-amber-100/70';
+                  'bg-amber-200 text-amber-950 border border-amber-400 hover:bg-amber-300';
                 pillIcon = isSyncing ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <RefreshCw className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Clock className="w-3.5 h-3.5" />
+                  <Clock className="w-4 h-4" />
                 );
                 pillLabel = `${totalPendingCount} Pending Sync`;
               }
@@ -616,7 +634,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                   }}
                   aria-expanded={syncPopoverOpen}
                   title="Cloud sync status & offline queue recovery"
-                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 h-9 rounded-[6px] text-[12px] font-semibold shrink-0 cursor-pointer transition-colors ${pillClass}`}
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-3 h-10 rounded-lg text-[14px] font-bold shrink-0 cursor-pointer transition-colors ${pillClass}`}
                 >
                   {pillIcon}
                   <span className="tabular-nums whitespace-nowrap">{pillLabel}</span>
@@ -627,7 +645,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             {syncPopoverOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 top-full mt-1.5 w-80 sm:w-96 bg-white border border-[#E2E8F0] rounded-[6px] shadow-lg p-3 z-[120] space-y-2.5 text-[12px]"
+                className="absolute right-0 top-full mt-1.5 w-80 sm:w-96 bg-white text-slate-900 border-2 border-slate-300 rounded-xl shadow-xl p-3 z-[120] space-y-2.5 text-[14px]"
               >
                 <div className="flex items-center justify-between pb-2 border-b border-[#E2E8F0]">
                   <div>
@@ -786,10 +804,10 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
             onClick={openCommandSearch}
             aria-label="Global Search (Ctrl+K)"
             title="Global Search (Ctrl+K)"
-            className="h-10 px-2.5 lg:px-3 rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#475569] hover:text-[#0F172A] flex items-center justify-center gap-2 text-[14px] cursor-pointer transition-colors"
+            className="h-10 px-2.5 lg:px-3 rounded-lg border border-slate-600 bg-slate-700 hover:bg-slate-600 text-white flex items-center justify-center gap-2 text-[14px] cursor-pointer transition-colors"
           >
-            <Search className="w-4 h-4 text-[#475569] shrink-0" />
-            <kbd className="hidden xl:inline bg-white border border-[#E2E8F0] px-1.5 py-0.5 rounded text-[11px] font-mono font-medium text-[#475569]">
+            <Search className="w-4 h-4 text-slate-200 shrink-0" />
+            <kbd className="hidden xl:inline bg-slate-800 border border-slate-600 px-1.5 py-0.5 rounded text-[13px] font-mono font-semibold text-slate-200">
               Ctrl+K
             </kbd>
           </button>
@@ -805,21 +823,21 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
               }}
               aria-expanded={userMenuOpen}
               aria-label="User Account Menu"
-              className="h-10 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] px-2 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              className="h-10 rounded-lg border border-slate-600 bg-slate-700 hover:bg-slate-600 text-white px-2.5 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
             >
-              <span className="w-6 h-6 rounded-[6px] bg-[#EFF6FF] text-[#2563EB] font-semibold text-[12px] flex items-center justify-center shrink-0">
+              <span className="w-7 h-7 rounded-md bg-sky-200 text-slate-900 font-bold text-[14px] flex items-center justify-center shrink-0">
                 {userInitial}
               </span>
-              <span className="hidden sm:inline text-[14px] font-medium text-[#0F172A] max-w-[96px] truncate">
+              <span className="hidden sm:inline text-[15px] font-semibold text-white max-w-[110px] truncate">
                 {userNameLabel}
               </span>
-              <ChevronDown className="hidden sm:inline w-3.5 h-3.5 text-[#475569]" />
+              <ChevronDown className="hidden sm:inline w-4 h-4 text-slate-300" />
             </button>
 
             {userMenuOpen && (
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="absolute right-0 top-full mt-1.5 w-64 bg-white border border-[#E2E8F0] rounded-[6px] shadow-lg p-2 z-[120] space-y-1.5 text-[14px] animate-in fade-in duration-150 ease-out"
+                className="absolute right-0 top-full mt-1.5 w-72 bg-white text-slate-900 border-2 border-slate-300 rounded-xl shadow-xl p-2 z-[120] space-y-1.5 text-[15px] animate-in fade-in duration-150 ease-out"
               >
                 <div className="px-2.5 py-2 border-b border-[#E2E8F0]">
                   <div className="font-semibold text-[#0F172A] truncate">

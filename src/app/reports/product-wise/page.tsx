@@ -165,16 +165,16 @@ function ProductWiseReportWorkspace() {
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#F8FAFC]">
+    <div className="flex-1 flex flex-col min-h-0 bg-amber-50/50 text-[15px]">
       {/* Header */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div className="bg-amber-100 border-b-2 border-amber-300 px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-[6px] bg-[#EFF6FF] border border-[#DBEAFE] flex items-center justify-center text-[#2563EB]">
+          <div className="w-10 h-10 rounded-xl bg-amber-200 border border-amber-400 flex items-center justify-center text-amber-950">
             <BarChart3 className="w-5 h-5" />
           </div>
           <div>
-            <h1 className="text-base font-bold text-[#0F172A]">Product-Wise Sales Report</h1>
-            <p className="text-xs text-[#64748B]">
+            <h1 className="text-[18px] font-bold text-slate-900">Product-Wise Sales Report</h1>
+            <p className="text-[14px] text-slate-700 font-medium">
               Billed quantities, taxable value, GST &amp; net sales grouped by product and variant (excludes cancelled &amp; converted drafts)
             </p>
           </div>
@@ -211,7 +211,7 @@ function ProductWiseReportWorkspace() {
       </div>
 
       {/* Filters */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 lg:px-6 py-3 grid grid-cols-1 md:grid-cols-12 gap-3 shrink-0">
+      <div className="bg-amber-100/80 border-b-2 border-amber-300 px-4 lg:px-6 py-3 grid grid-cols-1 md:grid-cols-12 gap-3 shrink-0">
         <div className="md:col-span-2">
           <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">Month (YYYY-MM)</label>
           <input
@@ -311,7 +311,7 @@ function ProductWiseReportWorkspace() {
           </div>
         ) : (
           <table className="w-full border-collapse text-left min-w-[900px]">
-            <thead className="sticky top-0 z-10 bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs font-semibold text-[#475569]">
+            <thead className="sticky top-0 z-10 bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
               <tr className="h-10">
                 <th className="py-2 px-3 border-r border-[#E2E8F0]">Product</th>
                 <th className="py-2 px-3 border-r border-[#E2E8F0]">Type / Size</th>

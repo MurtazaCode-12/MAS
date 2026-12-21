@@ -53,6 +53,13 @@ export async function syncAccountingState(
     ['reports', storeId],
     ['dashboard', storeId],
     ['party-last-rates', storeId],
+    ['customer-ledger'],
+    ['area-ledger'],
+    ['salesperson-ledger'],
+    ['cash-entry'],
+    ['receipt-vouchers'],
+    ['collections'],
+    ['billing-history'],
   ];
 
   if (opts?.partyId) {

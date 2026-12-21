@@ -28,7 +28,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const isStandaloneSuperAdminGate =
     pathname === '/super-admin' && (!isStrictSuperAdmin || (Boolean(mfaFactorId) && !isMfaVerified));
   const isAuthPage = AUTH_PAGES.includes(pathname) || isStandaloneSuperAdminGate;
-  const isBillingWorkspace = pathname === '/';
+  const isBillingWorkspace = pathname === '/billing' || pathname === '/';
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
 
   useEffect(() => {
@@ -60,7 +60,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <AuthGuard>
       <div
-        className={`w-full max-w-full flex flex-col bg-[#F8FAFC] text-[#0F172A] overflow-x-clip ${
+        className={`w-full max-w-full flex flex-col bg-slate-100 text-slate-900 overflow-x-clip ${
           isBillingWorkspace ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
         }`}
       >
@@ -84,7 +84,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <Sidebar tabletOpen={tabletDrawerOpen} onCloseTablet={handleCloseTablet} />
         <CommandPalette />
         <main
-          className={`w-full flex-1 flex flex-col min-w-0 max-w-full overflow-x-clip bg-[#F8FAFC] pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0 ${
+          className={`w-full flex-1 flex flex-col min-w-0 max-w-full overflow-x-clip bg-slate-100 pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0 ${
             isBillingWorkspace ? 'min-h-0 overflow-hidden' : ''
           }`}
         >

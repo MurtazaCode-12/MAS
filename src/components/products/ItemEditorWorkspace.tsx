@@ -769,31 +769,31 @@ export default function ItemEditorWorkspace({
     >
       <div className="w-full flex-1 min-h-0 flex flex-col bg-white">
         {/* Top Workspace Header */}
-        <div className="bg-white text-[#0F172A] px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0 border-b border-[#E2E8F0]">
+        <div className="bg-orange-100 text-slate-900 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0 border-b-2 border-orange-300">
           <div className="flex items-center space-x-3 min-w-0">
             <button
               type="button"
               tabIndex={-1}
               data-enter-skip="true"
               onClick={onClose}
-              className="min-h-[40px] px-3 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              className="min-h-[42px] px-3.5 rounded-lg border border-orange-300 bg-white hover:bg-orange-50 text-slate-900 font-bold text-[15px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
-              <ArrowLeft className="w-4 h-4 text-[#475569]" />
+              <ArrowLeft className="w-4 h-4 text-slate-700" />
               <span>All Items</span>
             </button>
-            <div className="bg-[#EFF6FF] p-2 rounded-[6px] border border-[#DBEAFE] shrink-0">
-              <Package className="w-5 h-5 text-[#2563EB]" />
+            <div className="bg-orange-200 p-2 rounded-lg border border-orange-300 shrink-0">
+              <Package className="w-5 h-5 text-orange-900" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center space-x-2.5 flex-wrap">
-                <h2 className="font-bold text-[17px] text-[#0F172A] tracking-tight">
+                <h2 className="font-bold text-[18px] text-slate-900 tracking-tight">
                   {mode === 'EDIT' ? 'Edit Item Master' : 'Create New Item Master'}
                 </h2>
-                <span className="bg-[#EFF6FF] text-[#2563EB] border border-[#DBEAFE] font-mono font-bold text-xs px-2.5 py-0.5 rounded-[4px]">
+                <span className="bg-white text-slate-900 border border-orange-300 font-mono font-bold text-[14px] px-2.5 py-0.5 rounded-md">
                   {itemCode}
                 </span>
               </div>
-              <p className="hidden sm:flex text-xs text-[#64748B] mt-0.5 items-center space-x-2">
+              <p className="hidden sm:flex text-[14px] text-slate-700 mt-0.5 items-center space-x-2 font-medium">
                 <span>
                   Item Master &amp; Type/Size Matrix &bull; Enter advances cleanly &bull; Ctrl+S to Save
                 </span>
@@ -1162,9 +1162,9 @@ export default function ItemEditorWorkspace({
           </div>
 
           {/* DESKTOP (>=1024px) & TABLET (768-1023px Sticky Type+Size Columns) MATRIX */}
-          <div className="hidden md:block flex-1 overflow-auto border border-[#E2E8F0] rounded-[6px]">
+          <div className="hidden md:block flex-1 overflow-auto border-2 border-orange-300 rounded-xl">
             <table ref={matrixTableRef} className="w-full text-left border-collapse min-w-[1340px]">
-              <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] sticky top-0 z-30 text-[12px] font-semibold text-[#475569]">
+              <thead className="bg-orange-200/70 border-b-2 border-orange-300 sticky top-0 z-30 text-[15px] font-bold text-slate-900">
                 <tr>
                   <th className="py-3 px-2.5 w-[150px] min-w-[150px] border-r border-[#E2E8F0] md:sticky md:left-0 lg:static md:z-30 bg-slate-50">
                     1. Type

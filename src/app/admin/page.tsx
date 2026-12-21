@@ -177,22 +177,22 @@ function AdminPageContent() {
   }
 
   return (
-    <div className="flex-1 bg-[#F8FAFC] p-6 flex flex-col overflow-y-auto text-xs">
+    <div className="flex-1 bg-slate-100 p-6 flex flex-col overflow-y-auto text-[15px]">
       {notice && (
-        <div className="mb-4 bg-[#ECFDF5] border border-emerald-200 text-emerald-900 px-4 py-2.5 rounded-[6px] font-semibold flex items-center space-x-2 text-xs">
-          <CheckCircle2 className="w-4 h-4 text-[#047857] flex-shrink-0" />
+        <div className="mb-4 bg-emerald-100 border border-emerald-300 text-emerald-950 px-4 py-2.5 rounded-lg font-bold flex items-center space-x-2 text-[15px]">
+          <CheckCircle2 className="w-4 h-4 text-emerald-800 flex-shrink-0" />
           <span>{notice}</span>
         </div>
       )}
 
       {/* Header */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[6px] p-4 mb-4 flex flex-col gap-3">
+      <div className="bg-slate-200/80 border-2 border-slate-300 rounded-xl p-4 mb-4 flex flex-col gap-3">
         <div>
           <div className="flex items-center space-x-2">
-            <Settings className="w-5 h-5 text-[#2563EB]" />
-            <h1 className="text-base font-bold text-[#0F172A]">Company Settings &amp; Administration</h1>
+            <Settings className="w-5 h-5 text-slate-900" />
+            <h1 className="text-[18px] font-bold text-slate-900">Company Settings &amp; Administration</h1>
           </div>
-          <p className="text-[#475569] mt-1">
+          <p className="text-slate-700 font-medium mt-1">
             Manage registered identity, staff logins &amp; roles, plan entitlements, activity audit logs, and printer/API settings.
           </p>
         </div>
@@ -718,7 +718,11 @@ function AdminPageContent() {
       {/* ========================================================================= */}
       {/* TAB 6: SECURITY & MANAGER APPROVAL PIN GATEWAY */}
       {/* ========================================================================= */}
-      {activeTab === 'PIN' && <SecurityPinManager />}
+      {activeTab === 'PIN' && (
+        <div id="memo-pins">
+          <SecurityPinManager />
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* TAB 7: FINANCIAL YEAR LOCK & BACKDATING GUARD */}

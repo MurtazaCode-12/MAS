@@ -5,6 +5,8 @@ export interface CollectionInvoiceLike {
   invoice_type: string;
   invoice_date: string;
   paid_amount_paise?: number | null;
+  status?: string | null;
+  is_converted?: boolean | null;
 }
 
 export interface CollectionBillPaymentLike {
@@ -115,6 +117,8 @@ export function aggregateCollectionsByPeriod(params: {
   // Historical fallback for invoices whose paid_amount_paise exceeds logged bill_payments
   for (const inv of invoices) {
     if (!inv) continue;
+    const invStatus = String(inv.status || 'ACTIVE').toUpperCase();
+    if (invStatus === 'VOIDED' || invStatus === 'CANCELLED' || inv.is_converted) continue;
     if (voucherTypeFilter !== 'ALL' && inv.invoice_type !== voucherTypeFilter) continue;
     const paid = Math.max(0, Math.trunc(Number(inv.paid_amount_paise || 0)));
     const logged = loggedByInvoice.get(inv.id) || 0;

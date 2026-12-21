@@ -271,7 +271,7 @@ function MyProfilePageContent() {
   };
 
   return (
-    <div className="flex-1 flex flex-col bg-slate-50 text-slate-800 text-xs overflow-y-auto select-none">
+    <div className="flex-1 flex flex-col bg-slate-100 text-slate-900 text-[15px] overflow-y-auto select-none">
       {/* Flash Alert */}
       {flash && (
         <div

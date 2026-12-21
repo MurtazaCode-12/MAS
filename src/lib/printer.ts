@@ -81,6 +81,7 @@ export interface BillPrintData {
   freightGstPaise?: number;
   termsConditions?: string;
   showStampSignature?: boolean;
+  showBankDetails?: boolean;
   customerPoNo?: string;
   customerPoDate?: string;
   profileConfig?: {

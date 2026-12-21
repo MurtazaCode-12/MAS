@@ -10,6 +10,11 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { pickOnboardingTargetStore } from '@/lib/onboarding-utils';
 import { PASSWORD_POLICY_HINT, validateStrongPassword } from '@/lib/validators';
+import {
+  STAFF_PIN_POLICY_HINT,
+  toSupabaseStaffPassword,
+  validateStaffPinOrPassword,
+} from '@/lib/staff-auth';
 import { 
   Building2, 
   User, 
@@ -240,11 +245,21 @@ export default function OnboardingPage() {
       setErrorMsg('Full Name is required.');
       return;
     }
+    const isSimpleOwner =
+      profile?.auth_mode === 'STAFF_SIMPLE' || user?.user_metadata?.auth_mode === 'STAFF_SIMPLE';
     if (newPassword.trim()) {
-      const pwCheck = validateStrongPassword(newPassword);
-      if (!pwCheck.valid) {
-        setErrorMsg(pwCheck.reason || PASSWORD_POLICY_HINT);
-        return;
+      if (isSimpleOwner) {
+        const pinCheck = validateStaffPinOrPassword(newPassword);
+        if (!pinCheck.valid) {
+          setErrorMsg(pinCheck.reason || STAFF_PIN_POLICY_HINT);
+          return;
+        }
+      } else {
+        const pwCheck = validateStrongPassword(newPassword);
+        if (!pwCheck.valid) {
+          setErrorMsg(pwCheck.reason || PASSWORD_POLICY_HINT);
+          return;
+        }
       }
     }
     setStep(2);
@@ -283,12 +298,22 @@ export default function OnboardingPage() {
       }
     }
 
+    const isSimpleOwner =
+      profile?.auth_mode === 'STAFF_SIMPLE' || user?.user_metadata?.auth_mode === 'STAFF_SIMPLE';
     const cleanPassword = newPassword.trim();
     if (cleanPassword) {
-      const pwCheck = validateStrongPassword(cleanPassword);
-      if (!pwCheck.valid) {
-        setErrorMsg(pwCheck.reason || PASSWORD_POLICY_HINT);
-        return;
+      if (isSimpleOwner) {
+        const pinCheck = validateStaffPinOrPassword(cleanPassword);
+        if (!pinCheck.valid) {
+          setErrorMsg(pinCheck.reason || STAFF_PIN_POLICY_HINT);
+          return;
+        }
+      } else {
+        const pwCheck = validateStrongPassword(cleanPassword);
+        if (!pwCheck.valid) {
+          setErrorMsg(pwCheck.reason || PASSWORD_POLICY_HINT);
+          return;
+        }
       }
     }
 
@@ -314,7 +339,7 @@ export default function OnboardingPage() {
       // 1. Optional password update ONLY when user entered a new password (silent refresh preserves wizard state)
       if (cleanPassword) {
         const { error: pwErr } = await supabase.auth.updateUser({
-          password: cleanPassword,
+          password: isSimpleOwner ? toSupabaseStaffPassword(cleanPassword) : cleanPassword,
         });
         if (pwErr) {
           throw new Error(pwErr.message || 'Failed to update password.');

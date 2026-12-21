@@ -181,17 +181,19 @@ export function resolveInvoiceSalespersonName(
 }
 
 export function resolvePartyAreaName(
-  party: Pick<LedgerPartyInput, 'area_id' | 'area_name' | 'district_name'> | undefined,
+  party: Pick<LedgerPartyInput, 'area_id' | 'area_name' | 'district_name'> & { name?: string | null } | undefined,
   areaNameById?: Map<string, string>
 ): string {
   if (!party) return 'Unassigned Area';
+  const isCounterCash = (party.name || '').toLowerCase().includes('counter cash');
   if (party.area_id && areaNameById?.has(party.area_id)) {
-    return (areaNameById.get(party.area_id) || '').trim() || 'Unassigned Area';
+    return (areaNameById.get(party.area_id) || '').trim() || (isCounterCash ? 'Counter Cash' : 'Unassigned Area');
   }
   const direct = (party.area_name || '').trim();
   if (direct) return direct;
   const dist = (party.district_name || '').trim();
-  return dist || 'Unassigned Area';
+  if (dist) return dist;
+  return isCounterCash ? 'Counter Cash' : 'Unassigned Area';
 }
 
 /**

@@ -1128,16 +1128,16 @@ function CustomersPageContent() {
       </div>
 
       {/* 200ms Debounced Search Input & Area Filter */}
-      <div className="p-2.5 border-b border-[#E2E8F0] bg-[#F8FAFC] space-y-2">
+      <div className="p-3 border-b-2 border-violet-300 bg-violet-100 space-y-2">
         <div className="relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#94A3B8]" />
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-600" />
           <input
             ref={searchInputRef}
             type="text"
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Search name, code, GSTIN, phone..."
-            className="w-full h-[44px] lg:h-10 pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] lg:text-xs font-medium text-[#0F172A] mas-focus-ring"
+            className="w-full h-[44px] pl-9 pr-3 bg-white border border-violet-300 rounded-lg text-[16px] font-medium text-slate-900 mas-focus-ring"
           />
         </div>
         <div className="flex gap-2">
@@ -1147,7 +1147,7 @@ function CustomersPageContent() {
               setSelectedMainAreaFilter(e.target.value);
               setSelectedAreaFilter('ALL');
             }}
-            className="w-1/2 h-[44px] lg:h-10 px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] cursor-pointer mas-focus-ring"
+            className="w-1/2 h-[44px] px-2.5 bg-white border border-violet-300 rounded-lg text-[15px] font-semibold text-slate-900 cursor-pointer mas-focus-ring"
           >
             <option value="ALL">All Routes</option>
             {routeFilterOptions.map((opt) => (
@@ -1238,10 +1238,10 @@ function CustomersPageContent() {
   const isFullScreenMaster = isCreatingNew || workspaceMode === 'MASTER';
 
   return (
-    <div className="w-full flex-1 min-h-0 bg-[#F8FAFC] flex overflow-hidden text-xs">
+    <div className="w-full flex-1 min-h-0 bg-violet-50/50 flex overflow-hidden text-[15px]">
       {/* DESKTOP (>=1024px) LEFT DIRECTORY SPLIT-PANE (Hidden in Full-Screen Create/Edit Party Master) */}
       {!isFullScreenMaster && (
-        <aside className="hidden lg:flex w-[300px] bg-white border-r border-[#E2E8F0] flex-col select-none no-print shrink-0">
+        <aside className="hidden lg:flex w-[320px] bg-white border-r-2 border-violet-300 flex-col select-none no-print shrink-0">
           {directoryPanelContent}
         </aside>
       )}
@@ -1926,7 +1926,7 @@ function CustomersPageContent() {
                     {/* Desktop & Tablet 48px Table */}
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full border-collapse text-left">
-                        <thead className="sticky top-0 bg-slate-50 border-b border-[#E2E8F0] text-[#475569] text-[12px] lg:text-[13px] font-semibold select-none">
+                        <thead className="sticky top-0 bg-violet-200/70 border-b-2 border-violet-300 text-slate-900 text-[15px] font-bold select-none">
                           <tr>
                             <th className="py-3 px-4 w-28">Date</th>
                             <th className="py-3 px-3 w-36">Voucher / Doc #</th>
@@ -2144,7 +2144,7 @@ function CustomersPageContent() {
                   <>
                     <div className="hidden md:block overflow-x-auto">
                       <table className="w-full border-collapse text-left">
-                        <thead className="sticky top-0 bg-slate-50 border-b border-[#E2E8F0] text-[#475569] text-[12px] lg:text-[13px] font-semibold select-none">
+                        <thead className="sticky top-0 bg-violet-200/70 border-b-2 border-violet-300 text-slate-900 text-[15px] font-bold select-none">
                           <tr>
                             <th className="py-3 px-4">Bill Date</th>
                             <th className="py-3 px-3">Doc #</th>

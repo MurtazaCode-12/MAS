@@ -152,8 +152,8 @@ function BackupsSettingsContent() {
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-[#E2E8F0] pb-4">
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-5 text-[15px]">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-slate-200/80 border-2 border-slate-300 rounded-xl p-4">
         <div>
           <h1 className="text-xl font-bold text-[#0F172A] flex items-center gap-2">
             <HardDrive className="w-5 h-5 text-[#2563EB]" />

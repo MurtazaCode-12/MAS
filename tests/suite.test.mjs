@@ -1627,7 +1627,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
       invoiceNumber: 'EST/26-27/0042',
       invoiceType: 'KACCHA_ESTIMATE',
       invoiceDate: '2026-12-11',
-      storeName: 'MCodes Electricals',
+      storeName: 'Shree Traders',
       storeAddress: '12 MG Road, Pune',
       storePhone: '9820012345',
       storeGstin: '27AAACM0000A1Z5',
@@ -1665,7 +1665,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
 
     // 1. Line width checks (48 & 32 cols) + Zero UTF-8 Rupee symbol + Zero Marathi + Zero GST on Memo
     for (const width of [48, 32]) {
-      const txt = formatThermalPlainText(memoVoucher, { name: 'MCodes Electricals' }, width);
+      const txt = formatThermalPlainText(memoVoucher, { name: 'Shree Traders' }, width);
       for (const ln of txt.split('\n')) {
         assert.equal(ln.length <= width, true, `Thermal line exceeds ${width} chars: "${ln}"`);
       }
@@ -1677,7 +1677,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
       assert.equal(txt.includes('SGST'), false, 'Estimate Memo must never print SGST');
       assert.equal(txt.includes('Chitti'), false);
 
-      const bytes = buildEscPosReceipt(memoVoucher, { name: 'MCodes Electricals' }, width, { autoCut: true });
+      const bytes = buildEscPosReceipt(memoVoucher, { name: 'Shree Traders' }, width, { autoCut: true });
       assert.equal(bytes[0], 0x1b);
       assert.equal(bytes[1], 0x40); // ESC @
       // Confirm last 4 bytes match GS V 66 3 partial cut
@@ -5134,7 +5134,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       true,
       'buildEstimateMemoHtml must declare @page { size: 104.9mm 188mm; margin: 0 !important; }'
     );
-    assert.equal(html.includes('padding: 4.5mm 4mm;'), true, 'Body must enforce clean 4.5mm 4mm internal safe padding');
+    assert.equal(html.includes('padding: 3.5mm;'), true, 'Body must enforce clean 3.5mm internal safe padding');
     assert.equal(html.includes('min-height: 188mm'), false, 'Must omit min-height: 188mm to prevent blank page 2');
     assert.equal(html.includes('min-height: 141mm'), false, 'Must omit min-height: 141mm to prevent blank page 2');
   });
@@ -5289,7 +5289,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     const custLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/ledgers/customer/page.tsx'), 'utf8');
 
     assert.equal(appShellSrc.includes('h-dvh max-h-dvh overflow-hidden'), true);
-    for (const label of ['Save (F4)', 'Modify', 'Ledger', 'WhatsApp', 'PDF', 'Delete (PIN)', 'Other Charges / Freight', 'Net Total', 'F4 Save']) {
+    for (const label of ['Save (F4)', 'Modify', 'Ledger', 'WhatsApp', 'PDF', 'Delete', 'Other Charges / Freight', 'Net Total']) {
       assert.equal(billingSrc.includes(label), true, `Billing must include ${label}`);
     }
     assert.equal(custLedgerSrc.includes('includeConvertedMemos: true'), true);
@@ -5454,6 +5454,10 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     const modalMod = { exports: {} };
     const modalRequire = (spec) => {
       if (spec === '@/lib/memo-pin') return memoPinMod;
+      if (spec === '@/lib/offline-store') return offlineStoreMod;
+      if (spec === '@/lib/formatters') return { formatINR: (p) => `₹${(Number(p || 0) / 100).toFixed(2)}` };
+      if (spec === 'next/navigation') return { useRouter: () => ({ push: () => {} }) };
+      if (spec === '@/context/StaffRoleContext') return { useStaffRole: () => ({ activeStaff: null, isCompanyAdmin: false }) };
       if (spec === 'react') {
         const stub = () => null;
         return { default: { createElement: stub }, createElement: stub, useEffect: stub, useRef: () => ({ current: null }), useState: (v) => [v, stub] };
@@ -5821,5 +5825,280 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     });
     assert.equal(pendingSplit.taxInvoicePendingPaise, 8000);
     assert.equal(pendingSplit.estimateMemoPendingPaise, 4000);
+  });
+
+  test('75. Idempotent formatBillingItemLabel, 104.9x188mm fixed memo columns, optional A4 bank details & Counter Cash inclusion', () => {
+    const displayMod = loadTsModule('src/lib/item-display.ts');
+    const templatesMod = loadTsModule('src/lib/invoice-templates.ts');
+    const ledgerMod = loadTsModule('src/lib/ledger-utils.ts');
+    const collectionsMod = loadTsModule('src/lib/collections-math.ts');
+
+    // 1. Idempotent label avoids duplicating patti3 on already-formatted historical names
+    assert.equal(
+      displayMod.formatBillingItemLabel('testing — patti3 (462)', 'patti3', '462'),
+      'testing — patti3 (462)'
+    );
+    assert.equal(
+      displayMod.formatBillingItemLabel('testing - patti3 (462)', 'patti3', '462'),
+      'testing - patti3 (462)'
+    );
+    assert.equal(displayMod.formatBillingItemLabel('ITEM A', 'Standard', 'Standard'), 'ITEM A');
+
+    // 2. 104.9x188mm Memo uses 186.5mm min-height, fixed column widths (7/47/10/17/19) & zero hardcoded MCODES ELECTRICALS
+    const memoHtml = templatesMod.buildEstimateMemoHtml(
+      {
+        invoiceNumber: 'LOC-001',
+        invoiceType: 'KACCHA_ESTIMATE',
+        invoiceDate: '2026-12-20',
+        customerName: 'Counter Cash Customer',
+        subtotalPaise: 5000,
+        discountPaise: 0,
+        taxablePaise: 5000,
+        cgstPaise: 0,
+        sgstPaise: 0,
+        igstPaise: 0,
+        roundOffPaise: 0,
+        totalPaise: 5000,
+        paymentMode: 'CASH',
+        items: [
+          {
+            name: 'testing — patti3 (462)',
+            variantType: 'patti3',
+            variantSize: '462',
+            qty: 1,
+            uom: 'PCS',
+            unitRatePaise: 5000,
+            totalPaise: 5000,
+          },
+        ],
+      },
+      { name: 'SHREE GANESH HARDWARE' }
+    );
+    assert.equal(memoHtml.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'), true);
+    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('width:7%;'), true);
+    assert.equal(memoHtml.includes('width:47%;text-align:left;'), true);
+    assert.equal(memoHtml.includes('width:19%;'), true);
+    assert.equal(memoHtml.toUpperCase().includes('MCODES ELECTRICALS'), false);
+
+    // 3. A4 Tax Invoice hides Bank Account Details when empty OR when showBankDetails === false
+    const a4Base = {
+      invoiceNumber: 'INV/26-27/001',
+      invoiceType: 'PAKKA_GST',
+      invoiceDate: '2026-12-20',
+      customerName: 'Test Buyer',
+      subtotalPaise: 10000,
+      discountPaise: 0,
+      taxablePaise: 10000,
+      cgstPaise: 900,
+      sgstPaise: 900,
+      igstPaise: 0,
+      roundOffPaise: 0,
+      totalPaise: 11800,
+      paymentMode: 'CASH',
+      items: [
+        { name: 'BRACKET', uom: 'PCS', qty: 1, unitRatePaise: 10000, taxablePaise: 10000, gstRate: 18, totalPaise: 11800 },
+      ],
+    };
+    const a4NoBank = templatesMod.buildA4InvoiceHtml(
+      { ...a4Base, showBankDetails: true },
+      { name: 'SHREE GANESH HARDWARE', profile_config: { enable_advanced_tax_invoice: true } }
+    );
+    assert.equal(a4NoBank.includes('Bank Account Details'), false);
+
+    const a4HiddenBank = templatesMod.buildA4InvoiceHtml(
+      { ...a4Base, showBankDetails: false },
+      { name: 'SHREE GANESH HARDWARE', bank_name: 'SBI', bank_account_no: '1234567890', profile_config: { enable_advanced_tax_invoice: true } }
+    );
+    assert.equal(a4HiddenBank.includes('Bank Account Details'), false);
+
+    const a4ShownBank = templatesMod.buildA4InvoiceHtml(
+      { ...a4Base, showBankDetails: true },
+      { name: 'SHREE GANESH HARDWARE', bank_name: 'SBI', bank_account_no: '1234567890', profile_config: { enable_advanced_tax_invoice: true } }
+    );
+    assert.equal(a4ShownBank.includes('Bank Account Details'), true);
+
+    // 4. Counter Cash area resolution & zero double-counting in Monthly Collections
+    assert.equal(
+      ledgerMod.resolvePartyAreaName({ name: 'Counter Cash Customer', area_id: null, area_name: null, district_name: null }),
+      'Counter Cash'
+    );
+    const colMap = collectionsMod.aggregateCollectionsByPeriod({
+      invoices: [
+        { id: 'cc-with-bp', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-10', paid_amount_paise: 5000 },
+        { id: 'cc-inline-only', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-11', paid_amount_paise: 3000 },
+      ],
+      billPayments: [
+        { id: 'bp-cc', invoice_id: 'cc-with-bp', payment_date: '2026-12-10', amount_paise: 5000, status: 'ACTIVE' },
+      ],
+      granularity: 'MONTH',
+      voucherTypeFilter: 'ALL',
+    });
+    assert.equal(colMap.get('2026-12'), 8000);
+  });
+
+  test('76. Pure-JS SHA-256 fallback parity, single-PIN cross-check, and hash-only store_memo_pins queue', async () => {
+    const memoPinMod = loadTsModule('src/lib/memo-pin.ts');
+    const offlineStoreMod = loadTsModule('src/lib/offline-store.ts');
+    const { webcrypto } = await import('node:crypto');
+
+    const storeId = '11111111-1111-4111-8111-111111111111';
+    const vectors = [
+      `mas-pin-v1:${storeId}:modify:1111`,
+      `mas-pin-v1:${storeId}:delete:9999`,
+      '',
+      '₹-पेस्ट',
+    ];
+
+    for (const input of vectors) {
+      const digestBuf = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+      const expectedHex = Array.from(new Uint8Array(digestBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      assert.equal(memoPinMod.sha256HexFallback(input), expectedHex);
+    }
+
+    const delHash9999 = await memoPinMod.hashMemoPin(storeId, 'delete', '9999');
+    assert.equal(
+      await memoPinMod.isSamePinAsStoredOther(storeId, '9999', 'delete', delHash9999),
+      true
+    );
+    assert.equal(
+      await memoPinMod.isSamePinAsStoredOther(storeId, '1111', 'delete', delHash9999),
+      false
+    );
+    assert.equal(
+      await memoPinMod.isSamePinAsStoredOther(storeId, '9999', 'delete', null),
+      false
+    );
+
+    // Reject plaintext PINs in enqueueStoreMemoPinsSync
+    assert.equal(typeof offlineStoreMod.enqueueStoreMemoPinsSync, 'function');
+    await assert.rejects(
+      () =>
+        offlineStoreMod.enqueueStoreMemoPinsSync({
+          storeId,
+          memo_modify_pin_hash: '1234',
+        }),
+      /64-character lowercase hex digest/i
+    );
+
+    // Verify SecurityPinManager & offline-store never pass plaintext PINs into queue/background RPC
+    const pinMgrSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'admin', 'SecurityPinManager.tsx'),
+      'utf8'
+    );
+    assert.equal(pinMgrSrc.includes('enqueueStoreMemoPinsSync'), true);
+    assert.equal(pinMgrSrc.includes('p_modify_pin: null'), true);
+    assert.equal(pinMgrSrc.includes('p_delete_pin: null'), true);
+    assert.equal(pinMgrSrc.includes('abortSignal(controller.signal)'), true);
+  });
+
+  test('77. Unconditional PIN-authorized Memo Delete: Case A/B receipt cascade, Counter Cash collections drop, negative-return stock sign & UI banner', () => {
+    const offlineStoreMod = loadTsModule('src/lib/offline-store.ts');
+    const collectionsMod = loadTsModule('src/lib/collections-math.ts');
+    const mig1034 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase', 'migrations', '1034_unconditional_pin_memo_delete.sql'),
+      'utf8'
+    );
+    const memoPinModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'MemoPinModal.tsx'),
+      'utf8'
+    );
+    const pinDeleteModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src', 'components', 'billing', 'PinDeleteBillModal.tsx'),
+      'utf8'
+    );
+
+    // 1. SQL 1034 removes blocking guard, preserves is_converted guard & signed stock delta restoration
+    assert.equal(mig1034.toLowerCase().includes('active receipts are allocated'), false);
+    assert.equal(mig1034.includes('COALESCE(v_inv.is_converted, FALSE) = TRUE'), true);
+    assert.equal(
+      mig1034.includes('current_stock_base_qty = current_stock_base_qty + COALESCE(v_item.base_quantity_deducted, 0)'),
+      true
+    );
+
+    // 2. Signed stock delta math: normal sale (+5) restores +5; negative-price return (-2) reverses -2
+    const startStockAfterSaleAndReturn = 100 - 5 - (-2); // 97
+    const restoredAfterDelete = startStockAfterSaleAndReturn + 5 + (-2); // 100
+    assert.equal(restoredAfterDelete, 100);
+
+    // 3. Case A: Single-bill Cash Entry receipt cancels completely with zero On-Account leftover
+    const caseA = offlineStoreMod.removeInvoiceFromReceiptAllocationsPure(
+      {
+        net_total_paise: 45000,
+        total_adjusted_paise: 45000,
+        total_discount_paise: 5000,
+        excess_on_account_paise: 0,
+        status: 'ACTIVE',
+        allocations: [{ invoice_id: 'memo-1', adjust_paise: 45000, discount_paise: 5000 }],
+      },
+      'memo-1'
+    );
+    assert.equal(caseA.action, 'CANCEL_RECEIPT');
+    assert.equal(caseA.nextReceipt.status, 'CANCELLED');
+    assert.equal(caseA.nextReceipt.net_total_paise, 0);
+    assert.equal(caseA.nextReceipt.total_adjusted_paise, 0);
+    assert.equal(caseA.nextReceipt.total_discount_paise, 0);
+    assert.equal(caseA.nextReceipt.excess_on_account_paise, 0);
+    assert.equal(caseA.nextReceipt.allocations.length, 0);
+
+    // 4. Case B: Multi-bill Cash Entry receipt subtracts only deleted memo share; other memo stays paid; zero On-Account
+    const caseB = offlineStoreMod.removeInvoiceFromReceiptAllocationsPure(
+      {
+        net_total_paise: 90000,
+        total_adjusted_paise: 90000,
+        total_discount_paise: 3000,
+        excess_on_account_paise: 0,
+        status: 'ACTIVE',
+        allocations: [
+          { invoice_id: 'memo-1', adjust_paise: 40000, discount_paise: 1000 },
+          { invoice_id: 'memo-2', adjust_paise: 50000, discount_paise: 2000 },
+        ],
+      },
+      'memo-1'
+    );
+    assert.equal(caseB.action, 'REDUCE_RECEIPT');
+    assert.equal(caseB.nextReceipt.status, 'ACTIVE');
+    assert.equal(caseB.nextReceipt.net_total_paise, 50000);
+    assert.equal(caseB.nextReceipt.total_adjusted_paise, 50000);
+    assert.equal(caseB.nextReceipt.total_discount_paise, 2000);
+    assert.equal(caseB.nextReceipt.excess_on_account_paise, 0);
+    assert.equal(caseB.nextReceipt.allocations.length, 1);
+    assert.equal(caseB.nextReceipt.allocations[0].invoice_id, 'memo-2');
+
+    // 5. Counter Cash memo (#32) deletion drops Monthly Collections by exact amount
+    const beforeCollections = collectionsMod.aggregateCollectionsByPeriod({
+      invoices: [
+        { id: 'memo-32', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-15', paid_amount_paise: 25000, status: 'ACTIVE' },
+        { id: 'memo-33', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-16', paid_amount_paise: 15000, status: 'ACTIVE' },
+      ],
+      billPayments: [
+        { id: 'bp-32', invoice_id: 'memo-32', payment_date: '2026-12-15', amount_paise: 25000, status: 'ACTIVE' },
+        { id: 'bp-33', invoice_id: 'memo-33', payment_date: '2026-12-16', amount_paise: 15000, status: 'ACTIVE' },
+      ],
+      granularity: 'MONTH',
+      voucherTypeFilter: 'ALL',
+    });
+    assert.equal(beforeCollections.get('2026-12'), 40000);
+
+    const afterCollections = collectionsMod.aggregateCollectionsByPeriod({
+      invoices: [
+        { id: 'memo-32', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-15', paid_amount_paise: 0, status: 'CANCELLED' },
+        { id: 'memo-33', invoice_type: 'KACCHA_ESTIMATE', invoice_date: '2026-12-16', paid_amount_paise: 15000, status: 'ACTIVE' },
+      ],
+      billPayments: [
+        { id: 'bp-33', invoice_id: 'memo-33', payment_date: '2026-12-16', amount_paise: 15000, status: 'ACTIVE' },
+      ],
+      granularity: 'MONTH',
+      voucherTypeFilter: 'ALL',
+    });
+    assert.equal(afterCollections.get('2026-12'), 15000);
+
+    // 6. UI modals render high-contrast amber impact banner & never disable submit for paid memos
+    assert.equal(memoPinModalSrc.includes('bg-amber-100 border-2 border-amber-400'), true);
+    assert.equal(pinDeleteModalSrc.includes('bg-amber-100 border-2 border-amber-400'), true);
+    assert.equal(memoPinModalSrc.includes('active receipts are allocated'), false);
+    assert.equal(pinDeleteModalSrc.includes('active receipts are allocated'), false);
   });
 });

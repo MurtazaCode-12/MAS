@@ -3,15 +3,16 @@
 @tailwind utilities;
 
 :root {
-  --background: #F8FAFC;
+  color-scheme: light;
+  --background: #F1F5F9;
   --foreground: #0F172A;
   --surface: #FFFFFF;
   --surface-hover: #F1F5F9;
-  --border-hairline: #E2E8F0;
+  --border-hairline: #CBD5E1;
   --cobalt-primary: #2563EB;
   --cobalt-hover: #1D4ED8;
-  --electric-focus: #2563EB;
-  --focus-halo: rgba(37, 99, 235, 0.2);
+  --electric-focus: #0F172A;
+  --focus-halo: rgba(15, 23, 42, 0.2);
 }
 
 html,
@@ -69,20 +70,20 @@ body {
 }
 
 .mas-label {
-  font-size: 12px;
+  font-size: 15px;
   line-height: 1.35;
-  font-weight: 500;
-  color: #475569;
+  font-weight: 600;
+  color: #334155;
   text-align: left;
 }
 
-/* Uniform Control Geometry: 40px height (44px touch <1024px), 6px radius, 15px-16px legibility */
+/* Uniform Control Geometry: 44px height, 8px radius, 15px-16px legibility */
 .mas-control,
 .mas-input {
   height: 44px;
   min-height: 44px;
-  border-radius: 6px;
-  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  border: 1px solid #CBD5E1;
   background-color: #FFFFFF;
   color: #0F172A;
   font-size: 16px;
@@ -92,8 +93,8 @@ body {
 @media (min-width: 1024px) {
   .mas-control,
   .mas-input {
-    height: 42px;
-    min-height: 42px;
+    height: 44px;
+    min-height: 44px;
     font-size: 15px;
   }
 }
@@ -147,14 +148,9 @@ body {
 }
 
 .mas-editor-surface th {
-  font-size: 12px;
-  font-weight: 600;
-  color: #475569;
-}
-@media (min-width: 1024px) {
-  .mas-editor-surface th {
-    font-size: 13px;
-  }
+  font-size: 15px;
+  font-weight: 700;
+  color: #0F172A;
 }
 
 .mas-editor-surface td {
@@ -199,7 +195,7 @@ body {
   background-color: #F1F5F9;
 }
 
-/* 2% Royal Cobalt Active Keyboard Focus Ring */
+/* Unmistakable Slate-900 Active Keyboard Focus Ring */
 .mas-focus-ring:focus,
 .mas-focus-ring:focus-within,
 input:focus,
@@ -207,8 +203,8 @@ select:focus,
 textarea:focus,
 button:focus-visible {
   outline: none;
-  border-color: #2563EB !important;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  border-color: #0F172A !important;
+  box-shadow: 0 0 0 2px #0F172A;
 }
 
 /* Tablet & Mobile Touch Compliance */
@@ -219,26 +215,29 @@ button:focus-visible {
   }
 }
 
-/* Small Read-Only Status Badges ONLY (rounded-full reserved exclusively for status badges) */
+/* High-Contrast Pastel Status Badges */
 .mas-pill-paid {
-  color: #047857;
-  background-color: #ECFDF5;
-  font-size: 11px;
-  font-weight: 600;
+  color: #064E3B;
+  background-color: #A7F3D0;
+  border: 1px solid #34D399;
+  font-size: 13px;
+  font-weight: 700;
   border-radius: 9999px;
 }
 .mas-pill-partial {
-  color: #B45309;
-  background-color: #FFFBEB;
-  font-size: 11px;
-  font-weight: 600;
+  color: #451A03;
+  background-color: #FDE68A;
+  border: 1px solid #FBBF24;
+  font-size: 13px;
+  font-weight: 700;
   border-radius: 9999px;
 }
 .mas-pill-overdue {
-  color: #B91C1C;
-  background-color: #FEF2F2;
-  font-size: 11px;
-  font-weight: 600;
+  color: #4C0519;
+  background-color: #FECDD3;
+  border: 1px solid #FB7185;
+  font-size: 13px;
+  font-weight: 700;
   border-radius: 9999px;
 }
 

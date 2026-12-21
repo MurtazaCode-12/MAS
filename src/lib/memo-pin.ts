@@ -23,11 +23,18 @@ export function isLegacyBcryptHash(hash?: string | null): boolean {
  * Compact pure-JS SHA-256 fallback for environments where `crypto.subtle`
  * is unavailable (e.g., plain HTTP LAN IP sessions). Produces lowercase hex.
  */
-function sha256HexFallback(input: string): string {
-  const utf8 = unescape(encodeURIComponent(input));
+export function sha256HexFallback(input: string): string {
   const bytes: number[] = [];
-  for (let i = 0; i < utf8.length; i++) {
-    bytes.push(utf8.charCodeAt(i) & 0xff);
+  if (typeof TextEncoder !== 'undefined') {
+    const encoded = new TextEncoder().encode(input);
+    for (let i = 0; i < encoded.length; i++) {
+      bytes.push(encoded[i]);
+    }
+  } else {
+    const utf8 = unescape(encodeURIComponent(input));
+    for (let i = 0; i < utf8.length; i++) {
+      bytes.push(utf8.charCodeAt(i) & 0xff);
+    }
   }
 
   const K = [
@@ -133,6 +140,22 @@ export async function hashMemoPin(
   }
 
   return sha256HexFallback(payload);
+}
+
+/**
+ * Checks whether `enteredPin` matches an already-stored hash for the OTHER Memo PIN domain
+ * (blocking setting Modify PIN and Delete PIN to the same digits even when updating one at a time).
+ */
+export async function isSamePinAsStoredOther(
+  storeId: string,
+  enteredPin: string,
+  otherAction: MemoPinAction,
+  otherStoredHash?: string | null
+): Promise<boolean> {
+  const cleanOther = String(otherStoredHash ?? '').trim().toLowerCase();
+  if (!cleanOther || !/^[0-9a-f]{64}$/.test(cleanOther)) return false;
+  const candidateHash = await hashMemoPin(storeId, otherAction, enteredPin);
+  return candidateHash === cleanOther;
 }
 
 export interface InMemoryMemoPinUnlock {

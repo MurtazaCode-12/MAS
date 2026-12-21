@@ -340,9 +340,9 @@ function ReportsPageContent() {
   }
 
   return (
-    <div className="flex-1 bg-slate-50 p-6 flex flex-col overflow-y-auto text-xs">
+    <div className="flex-1 bg-amber-50/50 p-6 flex flex-col overflow-y-auto text-[15px]">
       {/* Header */}
-      <div className="bg-white border border-slate-300 rounded-lg p-4 mb-4 shadow-flat-sm flex flex-wrap justify-between items-center gap-4">
+      <div className="bg-amber-100 border-2 border-amber-300 rounded-xl p-4 mb-4 flex flex-wrap justify-between items-center gap-4">
         <div>
           <div className="flex items-center space-x-2">
             <PieChart className="w-5 h-5 text-blue-600" />

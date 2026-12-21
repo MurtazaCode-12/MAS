@@ -402,7 +402,8 @@ export type SyncQueueEntityType =
   | 'invoice_update'
   | 'invoice_delete'
   | 'receipt_voucher'
-  | 'b2b_document';
+  | 'b2b_document'
+  | 'store_memo_pins';
 
 export type SyncQueueStatus = 'pending' | 'failed';
 
@@ -681,6 +682,7 @@ export const SYNC_DEPENDENCY_ORDER: Record<SyncQueueEntityType, number> = {
   invoice_delete: 7,
   receipt_voucher: 8,
   b2b_document: 9,
+  store_memo_pins: 10,
 };
 
 export const OFFLINE_AUTH_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
@@ -2262,7 +2264,7 @@ export async function generateNextOfflineInvoiceNumber(
   voucherType: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'TAX' | 'MEMO' = 'KACCHA_ESTIMATE'
 ): Promise<string> {
   const isTax = voucherType === 'PAKKA_GST' || voucherType === 'TAX';
-  const prefix = isTax ? 'OFFLINE-INV-' : 'OFFLINE-MEMO-';
+  const prefix = isTax ? 'OFFLINE-INV-' : 'LOC-';
   const targetStoreId = getActiveStoreIdFallback(explicitStoreId || undefined);
 
   let maxNum = 0;
@@ -2621,6 +2623,13 @@ async function upsertQueueItemToSupabase(
       if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
         throw new Error((data as any).message || 'Failed syncing deleted memo.');
       }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('mas-financial-invalidated', {
+            detail: { source: 'SYNC_INVOICE_DELETE', timestamp: Date.now() },
+          })
+        );
+      }
       return {
         local_id: item.entity_id,
         idempotency_key: item.entity_id,
@@ -2642,6 +2651,33 @@ async function upsertQueueItemToSupabase(
       if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
         throw new Error((data as any).message || 'Failed syncing receipt voucher.');
       }
+      return;
+    }
+
+    if (item.entity_type === 'store_memo_pins') {
+      const modHash =
+        typeof item.payload?.memo_modify_pin_hash === 'string' &&
+        /^[0-9a-f]{64}$/i.test(item.payload.memo_modify_pin_hash)
+          ? item.payload.memo_modify_pin_hash.toLowerCase()
+          : null;
+      const delHash =
+        typeof item.payload?.memo_delete_pin_hash === 'string' &&
+        /^[0-9a-f]{64}$/i.test(item.payload.memo_delete_pin_hash)
+          ? item.payload.memo_delete_pin_hash.toLowerCase()
+          : null;
+      if (!modHash && !delHash) {
+        return;
+      }
+      const { error } = await supabase
+        .rpc('set_store_memo_pins', {
+          p_store_id: item.store_id,
+          p_modify_pin: null,
+          p_delete_pin: null,
+          p_modify_pin_hash: modHash,
+          p_delete_pin_hash: delHash,
+        })
+        .abortSignal(timeout.signal);
+      if (error) throw error;
       return;
     }
 
@@ -4772,9 +4808,256 @@ export async function applyOfflineMemoUpdate(params: {
   }
 }
 
+export interface LinkedReceiptImpact {
+  count: number;
+  totalPaymentPaise: number;
+  totalDiscountPaise: number;
+  hasMultiBillReceipt: boolean;
+}
+
+export interface ReceiptAllocationRemovalResult {
+  action: 'UNCHANGED' | 'CANCEL_RECEIPT' | 'REDUCE_RECEIPT';
+  removedAdjustPaise: number;
+  removedDiscountPaise: number;
+  nextReceipt: {
+    net_total_paise: number;
+    total_adjusted_paise: number;
+    total_discount_paise: number;
+    excess_on_account_paise: number;
+    status: string;
+    allocations: Array<Record<string, any>>;
+  };
+}
+
 /**
- * Applies a PIN-verified Estimate Memo deletion locally in IndexedDB and queues
- * `invoice_delete` for server sync upon reconnect (never storing plaintext PINs).
+ * Pure helper mirroring Case A (cancel single-bill receipt) & Case B (reduce multi-bill receipt
+ * without moving adjust_paise into excess_on_account_paise) for offline deletion and unit tests.
+ */
+export function removeInvoiceFromReceiptAllocationsPure(
+  receipt: {
+    net_total_paise?: number | null;
+    total_adjusted_paise?: number | null;
+    total_discount_paise?: number | null;
+    excess_on_account_paise?: number | null;
+    status?: string | null;
+    allocations?: Array<Record<string, any>> | null;
+  },
+  targetInvoiceId: string
+): ReceiptAllocationRemovalResult {
+  const allAllocs = Array.isArray(receipt.allocations) ? receipt.allocations : [];
+  const matching = allAllocs.filter((a) => String(a?.invoice_id || '') === targetInvoiceId);
+  if (matching.length === 0) {
+    return {
+      action: 'UNCHANGED',
+      removedAdjustPaise: 0,
+      removedDiscountPaise: 0,
+      nextReceipt: {
+        net_total_paise: Math.max(0, Number(receipt.net_total_paise || 0)),
+        total_adjusted_paise: Math.max(0, Number(receipt.total_adjusted_paise || 0)),
+        total_discount_paise: Math.max(0, Number(receipt.total_discount_paise || 0)),
+        excess_on_account_paise: Math.max(0, Number(receipt.excess_on_account_paise || 0)),
+        status: String(receipt.status || 'ACTIVE'),
+        allocations: allAllocs,
+      },
+    };
+  }
+
+  const removedAdjustPaise = matching.reduce(
+    (sum, a) => sum + Math.max(0, Number(a?.adjust_paise || 0)),
+    0
+  );
+  const removedDiscountPaise = matching.reduce(
+    (sum, a) => sum + Math.max(0, Number(a?.discount_paise || 0)),
+    0
+  );
+  const remainingAllocs = allAllocs.filter((a) => String(a?.invoice_id || '') !== targetInvoiceId);
+  const excessPaise = Math.max(0, Number(receipt.excess_on_account_paise || 0));
+
+  if (remainingAllocs.length === 0 && excessPaise === 0) {
+    return {
+      action: 'CANCEL_RECEIPT',
+      removedAdjustPaise,
+      removedDiscountPaise,
+      nextReceipt: {
+        net_total_paise: 0,
+        total_adjusted_paise: 0,
+        total_discount_paise: 0,
+        excess_on_account_paise: 0,
+        status: 'CANCELLED',
+        allocations: [],
+      },
+    };
+  }
+
+  return {
+    action: 'REDUCE_RECEIPT',
+    removedAdjustPaise,
+    removedDiscountPaise,
+    nextReceipt: {
+      net_total_paise: Math.max(0, Number(receipt.net_total_paise || 0) - removedAdjustPaise),
+      total_adjusted_paise: Math.max(0, Number(receipt.total_adjusted_paise || 0) - removedAdjustPaise),
+      total_discount_paise: Math.max(0, Number(receipt.total_discount_paise || 0) - removedDiscountPaise),
+      excess_on_account_paise: excessPaise,
+      status: String(receipt.status || 'ACTIVE'),
+      allocations: remainingAllocs,
+    },
+  };
+}
+
+/**
+ * Lightweight read-only helper returning linked receipt/payment impact for one or more invoice IDs.
+ * Works both online (Supabase) and offline (IndexedDB fallback).
+ */
+export async function getLinkedReceiptImpact(
+  storeId: string,
+  invoiceIds: string[]
+): Promise<LinkedReceiptImpact> {
+  const cleanIds = Array.from(new Set((invoiceIds || []).map((id) => String(id || '').trim()).filter(Boolean)));
+  if (!storeId || cleanIds.length === 0) {
+    return { count: 0, totalPaymentPaise: 0, totalDiscountPaise: 0, hasMultiBillReceipt: false };
+  }
+
+  const isOnline =
+    (typeof navigator === 'undefined' || navigator.onLine) &&
+    isSupabaseConfigured() &&
+    Boolean(supabase);
+
+  if (isOnline && supabase) {
+    try {
+      const [{ data: allocRows, error: allocErr }, { data: bpRows, error: bpErr }] = await Promise.all([
+        supabase
+          .from('receipt_allocations')
+          .select('receipt_id, invoice_id, adjust_paise, discount_paise, receipt_vouchers!inner(id, status, excess_on_account_paise)')
+          .eq('store_id', storeId)
+          .in('invoice_id', cleanIds),
+        supabase
+          .from('bill_payments')
+          .select('id, invoice_id, receipt_id, amount_paise, discount_paise, status')
+          .eq('store_id', storeId)
+          .in('invoice_id', cleanIds)
+          .is('receipt_id', null),
+      ]);
+
+      if (!allocErr && !bpErr) {
+        const activeAllocs = (allocRows || []).filter((r: any) => {
+          const st = String(r?.receipt_vouchers?.status || 'ACTIVE').toUpperCase();
+          return st !== 'CANCELLED' && st !== 'VOIDED' && st !== 'DELETED';
+        });
+
+        const receiptIds = Array.from(
+          new Set(activeAllocs.map((r: any) => String(r.receipt_id || '')).filter(Boolean))
+        );
+
+        let hasMultiBillReceipt = activeAllocs.some(
+          (r: any) => Number(r?.receipt_vouchers?.excess_on_account_paise || 0) > 0
+        );
+
+        if (receiptIds.length > 0 && !hasMultiBillReceipt) {
+          const { data: siblingAllocs } = await supabase
+            .from('receipt_allocations')
+            .select('receipt_id, invoice_id')
+            .eq('store_id', storeId)
+            .in('receipt_id', receiptIds);
+          const targetSet = new Set(cleanIds);
+          hasMultiBillReceipt = (siblingAllocs || []).some(
+            (s: any) => !targetSet.has(String(s.invoice_id || ''))
+          );
+        }
+
+        const activeStandaloneBps = (bpRows || []).filter((bp: any) => {
+          const st = String(bp?.status || 'ACTIVE').toUpperCase();
+          return st !== 'CANCELLED' && st !== 'VOIDED' && st !== 'DELETED';
+        });
+
+        const totalPaymentPaise =
+          activeAllocs.reduce((sum: number, r: any) => sum + Math.max(0, Number(r.adjust_paise || 0)), 0) +
+          activeStandaloneBps.reduce((sum: number, bp: any) => sum + Math.max(0, Number(bp.amount_paise || 0)), 0);
+
+        const totalDiscountPaise =
+          activeAllocs.reduce((sum: number, r: any) => sum + Math.max(0, Number(r.discount_paise || 0)), 0) +
+          activeStandaloneBps.reduce((sum: number, bp: any) => sum + Math.max(0, Number(bp.discount_paise || 0)), 0);
+
+        return {
+          count: receiptIds.length + activeStandaloneBps.length,
+          totalPaymentPaise,
+          totalDiscountPaise,
+          hasMultiBillReceipt,
+        };
+      }
+    } catch {
+      // Fall through to IndexedDB offline inspection
+    }
+  }
+
+  if (typeof window === 'undefined') {
+    return { count: 0, totalPaymentPaise: 0, totalDiscountPaise: 0, hasMultiBillReceipt: false };
+  }
+
+  try {
+    const targetSet = new Set(cleanIds);
+    const allPayments = await getCachedServerPaymentsForOffline(storeId);
+    const activePayments = allPayments.filter((p: any) => {
+      const st = String(p?.status || 'ACTIVE').toUpperCase();
+      return st !== 'CANCELLED' && st !== 'VOIDED' && st !== 'DELETED';
+    });
+
+    const matchingPayments = activePayments.filter((p: any) =>
+      targetSet.has(String(p?.invoice_id || ''))
+    );
+
+    const receiptKeys = new Set<string>();
+    let totalPaymentPaise = 0;
+    let totalDiscountPaise = 0;
+    let hasMultiBillReceipt = false;
+
+    for (const p of matchingPayments) {
+      totalPaymentPaise += Math.max(0, Number(p?.amount_paise || 0));
+      totalDiscountPaise += Math.max(0, Number(p?.discount_paise || 0));
+      const key = String(p?.receipt_id || p?.payment_number || p?.id || '');
+      if (key) receiptKeys.add(key);
+
+      if (p?.receipt_id || p?.payment_number) {
+        const siblingExists = activePayments.some((other: any) => {
+          const sameReceipt = p.receipt_id
+            ? other.receipt_id === p.receipt_id
+            : other.payment_number && other.payment_number === p.payment_number;
+          return sameReceipt && !targetSet.has(String(other?.invoice_id || ''));
+        });
+        if (siblingExists) hasMultiBillReceipt = true;
+      }
+    }
+
+    // Fallback for offline/Counter Cash invoices that have paid_amount_paise without a cached_payments row
+    if (matchingPayments.length === 0) {
+      const db = await getDB();
+      for (const invId of cleanIds) {
+        const inv =
+          (await db.get('cached_invoices', invId).catch(() => undefined)) ||
+          (await db.get('offline_invoices', invId).catch(() => undefined));
+        const paid = Math.max(0, Number(inv?.paid_amount_paise ?? inv?.payload?.paid_amount_paise ?? 0));
+        if (paid > 0) {
+          totalPaymentPaise += paid;
+          receiptKeys.add(`inline:${invId}`);
+        }
+      }
+    }
+
+    return {
+      count: receiptKeys.size,
+      totalPaymentPaise,
+      totalDiscountPaise,
+      hasMultiBillReceipt,
+    };
+  } catch {
+    return { count: 0, totalPaymentPaise: 0, totalDiscountPaise: 0, hasMultiBillReceipt: false };
+  }
+}
+
+/**
+ * Applies a PIN-verified Estimate Memo deletion locally in IndexedDB (mirroring Case A
+ * single-bill receipt cancellation, Case B multi-bill receipt reduction with zero On-Account
+ * leftover, and signed stock delta restoration) and queues `invoice_delete` for server sync
+ * upon reconnect (never storing plaintext PINs).
  */
 export async function applyOfflineMemoDelete(params: {
   storeId: string;
@@ -4787,6 +5070,73 @@ export async function applyOfflineMemoDelete(params: {
   const nowIso = new Date().toISOString();
 
   const offlineRec = await db.get('offline_invoices', params.invoiceId).catch(() => undefined);
+  const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
+
+  // Restore signed stock deltas in IndexedDB products cache
+  const lineItems: any[] = Array.isArray(existingCached?.invoice_items)
+    ? existingCached.invoice_items
+    : Array.isArray(offlineRec?.payload?.items)
+    ? offlineRec.payload.items
+    : [];
+
+  if (lineItems.length > 0) {
+    try {
+      const prodTx = db.transaction('products', 'readwrite');
+      for (const ln of lineItems) {
+        const pid = ln?.product_id;
+        if (!pid) continue;
+        const cachedProd = await prodTx.store.get(pid);
+        if (!cachedProd) continue;
+        const delta = Number(ln?.base_quantity_deducted ?? ln?.quantity ?? 0);
+        if (!Number.isFinite(delta) || delta === 0) continue;
+        await prodTx.store.put({
+          ...cachedProd,
+          current_stock_base_qty: Number(cachedProd.current_stock_base_qty || 0) + delta,
+        });
+      }
+      await prodTx.done;
+    } catch {
+      // Non-fatal if local product cache is partial
+    }
+  }
+
+  // Mirror Case A & Case B in IndexedDB cached_payments
+  try {
+    const allPayments = await db.getAllFromIndex('cached_payments', 'by-store', params.storeId);
+    const payTx = db.transaction('cached_payments', 'readwrite');
+    for (const p of allPayments) {
+      if (String(p?.invoice_id || '') === params.invoiceId && p?.id) {
+        await payTx.store.delete(p.id);
+      }
+    }
+    await payTx.done;
+  } catch {
+    // Non-fatal
+  }
+
+  // Mirror Case A & Case B in pending_sync_queue receipt_voucher items
+  try {
+    const qItems = await db.getAllFromIndex('pending_sync_queue', 'by-store', params.storeId);
+    for (const q of qItems) {
+      if (q?.entity_type !== 'receipt_voucher' || !q?.payload) continue;
+      const res = removeInvoiceFromReceiptAllocationsPure(q.payload, params.invoiceId);
+      if (res.action === 'CANCEL_RECEIPT') {
+        await db.delete('pending_sync_queue', q.queue_id);
+      } else if (res.action === 'REDUCE_RECEIPT') {
+        await db.put('pending_sync_queue', {
+          ...q,
+          payload: {
+            ...q.payload,
+            ...res.nextReceipt,
+          },
+          updated_at: nowIso,
+        });
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
   if (offlineRec) {
     await db.delete('offline_invoices', params.invoiceId).catch(() => undefined);
     const idem = offlineRec.payload?.idempotency_key || params.invoiceId;
@@ -4794,15 +5144,23 @@ export async function applyOfflineMemoDelete(params: {
     emitMasterQueueUpdated({ storeId: params.storeId, action: 'deleted_offline_memo' });
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { invoiceId: params.invoiceId } }));
+      window.dispatchEvent(
+        new CustomEvent('mas-financial-invalidated', {
+          detail: { source: 'OFFLINE_MEMO_DELETE', timestamp: Date.now() },
+        })
+      );
     }
     return;
   }
 
-  const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
   if (existingCached) {
     await db.put('cached_invoices', {
       ...existingCached,
       status: 'CANCELLED',
+      payment_status: 'CANCELLED',
+      paid_amount_paise: 0,
+      balance_amount_paise: 0,
+      balance_due_paise: 0,
       voided_at: nowIso,
       updated_at: nowIso,
     });
@@ -4905,4 +5263,56 @@ export async function queueOfflineB2BDocument(
   });
 
   emitMasterQueueUpdated({ storeId, action: 'enqueued_b2b_document' });
+}
+
+export async function enqueueStoreMemoPinsSync(params: {
+  storeId: string;
+  memo_modify_pin_hash?: string | null;
+  memo_delete_pin_hash?: string | null;
+}): Promise<void> {
+  const storeId = String(params.storeId || '').trim();
+  if (!storeId) {
+    throw new Error('Store ID is required to queue memo PIN sync.');
+  }
+
+  const rawMod = params.memo_modify_pin_hash ? String(params.memo_modify_pin_hash).trim().toLowerCase() : null;
+  const rawDel = params.memo_delete_pin_hash ? String(params.memo_delete_pin_hash).trim().toLowerCase() : null;
+
+  if (rawMod && !/^[0-9a-f]{64}$/.test(rawMod)) {
+    throw new Error('Modify Memo PIN hash must be a 64-character lowercase hex digest.');
+  }
+  if (rawDel && !/^[0-9a-f]{64}$/.test(rawDel)) {
+    throw new Error('Delete Memo PIN hash must be a 64-character lowercase hex digest.');
+  }
+  if (!rawMod && !rawDel) {
+    return;
+  }
+
+  const db = await getDB();
+  const queueId = `store_memo_pins:${storeId}`;
+  const existing = await db.get('pending_sync_queue', queueId).catch(() => undefined);
+  const nowIso = new Date().toISOString();
+
+  const mergedModHash = rawMod ?? (existing?.payload?.memo_modify_pin_hash || null);
+  const mergedDelHash = rawDel ?? (existing?.payload?.memo_delete_pin_hash || null);
+
+  await db.put('pending_sync_queue', {
+    queue_id: queueId,
+    store_id: storeId,
+    entity_type: 'store_memo_pins',
+    entity_id: storeId,
+    entity_label: 'Store Memo Security PINs',
+    payload: {
+      store_id: storeId,
+      memo_modify_pin_hash: mergedModHash,
+      memo_delete_pin_hash: mergedDelHash,
+    },
+    status: 'pending',
+    retry_count: 0,
+    last_error: null,
+    created_at: existing?.created_at || nowIso,
+    updated_at: nowIso,
+  });
+
+  emitMasterQueueUpdated({ storeId, action: 'enqueued_store_memo_pins' });
 }

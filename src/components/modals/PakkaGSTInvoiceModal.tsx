@@ -290,7 +290,7 @@ export default function PakkaGSTInvoiceModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 md:p-4 overflow-y-auto select-none">
       <div className={`bg-white rounded-lg shadow-2xl border border-slate-300 w-full overflow-hidden my-auto transition-all ${
         printLayout === 'MEMO_100x148'
-          ? 'max-w-lg'
+          ? 'max-w-xl'
           : printLayout === 'A5'
             ? 'max-w-2xl'
             : isThermalLayout
@@ -462,7 +462,7 @@ export default function PakkaGSTInvoiceModal({
             <div
               className={`bg-white shadow-lg border border-slate-300 overflow-hidden shrink-0 ${
                 printLayout === 'MEMO_100x148'
-                  ? 'w-[388px] h-[568px]'
+                  ? 'w-[470px] max-w-[95vw] h-[720px]'
                   : printLayout === 'A5'
                     ? 'w-[565px] h-[740px]'
                     : 'w-full max-w-[810px] h-[70vh]'

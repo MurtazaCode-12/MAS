@@ -561,7 +561,7 @@ function BankingPageContent() {
   };
 
   return (
-    <div className="flex-1 bg-slate-50 p-6 flex flex-col overflow-y-auto text-xs">
+    <div className="flex-1 bg-slate-100 text-slate-900 p-6 flex flex-col overflow-y-auto text-[15px]">
       <input
         type="file"
         ref={fileInputRef}

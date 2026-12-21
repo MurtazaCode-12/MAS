@@ -1,13 +1,17 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Lock, ShieldAlert, X, Eye, EyeOff, Pencil, Trash2, Loader2 } from 'lucide-react';
+import { useRouter } from 'next/navigation';
+import { Lock, ShieldAlert, X, Eye, EyeOff, Pencil, Trash2, Loader2, AlertTriangle } from 'lucide-react';
+import { useStaffRole } from '@/context/StaffRoleContext';
 import {
   MemoPinAction,
   validateMemoPinFormat,
   hashMemoPin,
   isLegacyBcryptHash,
 } from '@/lib/memo-pin';
+import { getLinkedReceiptImpact, type LinkedReceiptImpact } from '@/lib/offline-store';
+import { formatINR } from '@/lib/formatters';
 
 export interface MemoPinVerificationInput {
   storeId: string;
@@ -104,6 +108,8 @@ export interface MemoPinModalProps {
   action: MemoPinAction;
   memoLabel?: string;
   storeId: string;
+  invoiceIds?: string[];
+  linkedReceiptImpact?: LinkedReceiptImpact | null;
   storedHash?: string | null;
   isLegacyDeleteBcrypt?: boolean;
   onVerified: (result: {
@@ -119,15 +125,21 @@ export default function MemoPinModal({
   action,
   memoLabel,
   storeId,
+  invoiceIds,
+  linkedReceiptImpact,
   storedHash,
   isLegacyDeleteBcrypt = false,
   onVerified,
   onClose,
 }: MemoPinModalProps) {
+  const router = useRouter();
+  const { activeStaff, isCompanyAdmin } = useStaffRole();
+  const isOwner = activeStaff?.role === 'OWNER' || isCompanyAdmin;
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [fetchedImpact, setFetchedImpact] = useState<LinkedReceiptImpact | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const isDelete = action === 'delete';
@@ -136,6 +148,31 @@ export default function MemoPinModal({
   const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
   const isUnconfigured = !storedHash && !isLegacy;
   const isOfflineLegacyBlocked = isLegacy && !isOnline;
+  const effectiveImpact = linkedReceiptImpact ?? fetchedImpact;
+  const invoiceIdsKey = (invoiceIds || []).join(',');
+
+  useEffect(() => {
+    if (!open || !isDelete || linkedReceiptImpact) {
+      setFetchedImpact(null);
+      return;
+    }
+    const cleanIds = invoiceIdsKey ? invoiceIdsKey.split(',').filter(Boolean) : [];
+    if (!storeId || cleanIds.length === 0) {
+      setFetchedImpact(null);
+      return;
+    }
+    let cancelled = false;
+    void getLinkedReceiptImpact(storeId, cleanIds)
+      .then((impact) => {
+        if (!cancelled) setFetchedImpact(impact);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedImpact(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isDelete, storeId, invoiceIdsKey, linkedReceiptImpact]);
 
   useEffect(() => {
     if (!open) return;
@@ -144,11 +181,11 @@ export default function MemoPinModal({
     setSubmitting(false);
     if (isUnconfigured) {
       setErrorMsg(
-        `${actionLabel} is not configured yet. Ask the Store Owner to set it in Settings → Security.`
+        `${actionLabel} is not configured yet. Ask the Store Owner to set it in Settings → Staff & PIN Access.`
       );
     } else if (isOfflineLegacyBlocked) {
       setErrorMsg(
-        'Please ask the Store Owner to re-save the Delete Memo PIN in Settings → Security to enable offline verification.'
+        'Please ask the Store Owner to re-save the Delete Memo PIN in Settings → Staff & PIN Access to enable offline verification.'
       );
     } else {
       setErrorMsg(null);
@@ -218,18 +255,18 @@ export default function MemoPinModal({
       className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/60 p-4"
       onKeyDown={(e) => e.stopPropagation()}
     >
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] shadow-2xl w-full max-w-sm overflow-hidden">
+      <div className="bg-white border-2 border-slate-300 rounded-xl shadow-2xl w-full max-w-md overflow-hidden">
         <div
-          className={`px-4 py-3 border-b flex items-center justify-between ${
-            isDelete ? 'bg-[#FEF2F2] border-red-200' : 'bg-[#EFF6FF] border-blue-200'
+          className={`px-4 py-3 border-b-2 flex items-center justify-between ${
+            isDelete ? 'bg-rose-100 border-rose-300' : 'bg-sky-100 border-sky-300'
           }`}
         >
-          <div className={`flex items-center gap-2 ${isDelete ? 'text-[#B91C1C]' : 'text-[#1D4ED8]'}`}>
-            {isDelete ? <Trash2 className="w-4 h-4 shrink-0" /> : <Pencil className="w-4 h-4 shrink-0" />}
+          <div className={`flex items-center gap-2 ${isDelete ? 'text-rose-950' : 'text-slate-900'}`}>
+            {isDelete ? <Trash2 className="w-5 h-5 shrink-0" /> : <Pencil className="w-5 h-5 shrink-0" />}
             <div>
-              <h2 className="text-sm font-bold leading-tight">Enter {actionLabel}</h2>
+              <h2 className="text-[16px] font-bold leading-tight">Enter {actionLabel}</h2>
               {memoLabel ? (
-                <p className={`text-[11px] font-medium ${isDelete ? 'text-red-700' : 'text-blue-700'}`}>
+                <p className={`text-[14px] font-semibold ${isDelete ? 'text-rose-900' : 'text-slate-700'}`}>
                   {memoLabel}
                 </p>
               ) : null}
@@ -247,6 +284,19 @@ export default function MemoPinModal({
         </div>
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
+          {isDelete &&
+            effectiveImpact &&
+            (effectiveImpact.totalPaymentPaise > 0 || effectiveImpact.count > 0) && (
+              <div className="bg-amber-100 border-2 border-amber-400 text-slate-900 rounded-lg p-3 text-[15px] font-semibold flex items-start gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  {effectiveImpact.hasMultiBillReceipt
+                    ? `Deleting this memo will also remove ${formatINR(effectiveImpact.totalPaymentPaise)} (this memo's payment) from the linked Cash Entry receipt.`
+                    : `Deleting this memo will also delete its linked receipt payment of ${formatINR(effectiveImpact.totalPaymentPaise)}.`}
+                </span>
+              </div>
+            )}
+
           {errorMsg && (
             <div className="p-2.5 rounded-[6px] bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-start gap-2">
               <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -300,13 +350,26 @@ export default function MemoPinModal({
               </p>
             </div>
           ) : (
-            <div className="py-2 text-center">
-              <div className="w-10 h-10 rounded-full bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto mb-2">
+            <div className="py-2 text-center space-y-2">
+              <div className="w-10 h-10 rounded-full bg-amber-100 border border-amber-300 text-amber-900 flex items-center justify-center mx-auto">
                 <Lock className="w-5 h-5" />
               </div>
-              <p className="text-xs text-[#475569]">
-                Store Owner configuration is required in <strong>Settings → Security</strong>.
+              <p className="text-[15px] text-slate-700 font-medium">
+                Store Owner configuration is required in <strong>Settings → Staff &amp; PIN Access</strong>.
               </p>
+              {isOwner && isUnconfigured && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    router.push('/admin?tab=PIN#memo-pins');
+                  }}
+                  className="mt-2 h-10 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[15px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>Set PIN Now</span>
+                </button>
+              )}
             </div>
           )}
 

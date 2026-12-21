@@ -6,9 +6,14 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { verifyMemoPinInput } from '@/components/MemoPinModal';
-import { applyOfflineMemoDelete } from '@/lib/offline-store';
+import {
+  applyOfflineMemoDelete,
+  getLinkedReceiptImpact,
+  type LinkedReceiptImpact,
+} from '@/lib/offline-store';
+import { formatINR } from '@/lib/formatters';
 import { formatUserError } from '@/lib/format-user-error';
-import { ShieldAlert, KeyRound, X, Trash2, Loader2, Lock, Settings } from 'lucide-react';
+import { ShieldAlert, KeyRound, X, Trash2, Loader2, Lock, Settings, AlertTriangle } from 'lucide-react';
 
 interface PinDeleteBillModalProps {
   isOpen: boolean;
@@ -40,6 +45,7 @@ export default function PinDeleteBillModal({
   const [checkingPin, setCheckingPin] = useState(false);
   const [pinConfigured, setPinConfigured] = useState<boolean | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [linkedImpact, setLinkedImpact] = useState<LinkedReceiptImpact | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const isOnline =
@@ -48,6 +54,24 @@ export default function PinDeleteBillModal({
     activeStore?.id === storeId ? activeStore.memo_delete_pin_hash ?? null : null;
   const isLegacyBcrypt =
     activeStore?.id === storeId ? Boolean(activeStore.is_legacy_delete_bcrypt) : false;
+
+  useEffect(() => {
+    if (!isOpen || !storeId || !invoiceId) {
+      setLinkedImpact(null);
+      return;
+    }
+    let cancelled = false;
+    void getLinkedReceiptImpact(storeId, [invoiceId])
+      .then((impact) => {
+        if (!cancelled) setLinkedImpact(impact);
+      })
+      .catch(() => {
+        if (!cancelled) setLinkedImpact(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, storeId, invoiceId]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -229,6 +253,18 @@ export default function PinDeleteBillModal({
             </div>
           ) : (
             <form onSubmit={handleConfirmDelete} className="space-y-4">
+              {linkedImpact &&
+                (linkedImpact.totalPaymentPaise > 0 || linkedImpact.count > 0) && (
+                  <div className="bg-amber-100 border-2 border-amber-400 text-slate-900 rounded-lg p-3 text-[15px] font-semibold flex items-start gap-2">
+                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    <span>
+                      {linkedImpact.hasMultiBillReceipt
+                        ? `Deleting this memo will also remove ${formatINR(linkedImpact.totalPaymentPaise)} (this memo's payment) from the linked Cash Entry receipt.`
+                        : `Deleting this memo will also delete its linked receipt payment of ${formatINR(linkedImpact.totalPaymentPaise)}.`}
+                    </span>
+                  </div>
+                )}
+
               <p className="text-xs text-[#475569] leading-relaxed">
                 Deleting reverses stock deductions and posts an audit-safe cancellation ledger reversal. This action is logged permanently.
               </p>

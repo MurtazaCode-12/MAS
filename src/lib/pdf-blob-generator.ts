@@ -193,7 +193,7 @@ export function normalizeBillPrintData(
   const isTax = docType === 'PAKKA_GST';
 
   const storeName =
-    (store?.trade_name || store?.name || raw.storeName || 'MAS ENTERPRISE').trim();
+    (store?.trade_name || store?.name || raw.storeName || '').trim();
   const storeAddress = isTax ? buildEnglishStoreAddress(store, raw.storeAddress) : '';
   const storePhone = isTax
     ? (store?.phone || raw.storePhone || '').trim() || undefined
@@ -344,6 +344,12 @@ export function normalizeBillPrintData(
         : typeof (raw as any).show_stamp_signature === 'boolean'
           ? (raw as any).show_stamp_signature
           : true,
+    showBankDetails:
+      typeof (raw as any).showBankDetails === 'boolean'
+        ? (raw as any).showBankDetails
+        : typeof (raw as any).show_bank_details === 'boolean'
+          ? (raw as any).show_bank_details
+          : true,
     customerPoNo: (raw as any).customerPoNo || (raw as any).customer_po_no || undefined,
     customerPoDate: (raw as any).customerPoDate || (raw as any).customer_po_date || undefined,
     profileConfig: (raw as any).profileConfig || store?.profile_config || undefined,
@@ -413,7 +419,7 @@ export function generatePartyStatementPdfBlob(
     totalCreditsPaise?: number;
   }
 ): Blob {
-  const storeName = (store?.trade_name || store?.name || 'MAS ENTERPRISE').trim();
+  const storeName = (store?.trade_name || store?.name || '').trim();
   const storeAddress = buildEnglishStoreAddress(store);
   const partyAddress = buildEnglishPartyAddress(party);
 

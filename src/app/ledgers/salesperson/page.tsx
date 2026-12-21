@@ -564,19 +564,19 @@ function SalespersonLedgerContent() {
             {formatINR(spSummary.pendingBalancePaise)}
           </div>
         </div>
-        <div className="bg-[#EFF6FF]/60 border border-[#BFDBFE] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#1D4ED8]">
+        <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
+          <div className="text-[14px] font-bold uppercase tracking-wider text-blue-950">
             Tax Invoice Pending
           </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#1E3A8A] mt-1">
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
             {formatINR(pendingSplit.taxInvoicePendingPaise)}
           </div>
         </div>
-        <div className="bg-[#F8FAFC] border border-[#CBD5E1] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+        <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
+          <div className="text-[14px] font-bold uppercase tracking-wider text-amber-950">
             Estimate Memo Pending
           </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-amber-950 mt-1">
             {formatINR(pendingSplit.estimateMemoPendingPaise)}
           </div>
         </div>
@@ -611,7 +611,7 @@ function SalespersonLedgerContent() {
             </div>
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
                   <th className="py-2.5 px-2 w-9 text-center">Sel</th>
                   <th className="py-2.5 px-3 w-28">Date</th>
                   <th className="py-2.5 px-3 w-36">Doc #</th>
@@ -641,13 +641,13 @@ function SalespersonLedgerContent() {
                     <tr
                       key={row.invoiceId}
                       onClick={() => setFocusedRowIdx(rowIdx)}
-                      className={`transition-colors ${
+                      className={`transition-colors text-[15px] ${
                         isSelected
-                          ? 'bg-[#FEF2F2]/80'
+                          ? 'bg-rose-100'
                           : isTaxRow
-                          ? 'bg-[#EFF6FF]/40 hover:bg-[#EFF6FF]/70'
-                          : 'hover:bg-[#F8FAFC]'
-                      } ${isFocused ? 'ring-2 ring-inset ring-[#2563EB]/60' : ''}`}
+                          ? 'bg-blue-100/80 hover:bg-blue-100'
+                          : 'bg-white hover:bg-amber-50/70'
+                      } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
                     >
                       <td className="py-2 px-2 text-center">
                         {canDelete ? (
@@ -768,6 +768,7 @@ function SalespersonLedgerContent() {
         action="delete"
         memoLabel={`${selectedMemoIds.size} Estimate Memo${selectedMemoIds.size === 1 ? '' : 's'}`}
         storeId={storeId}
+        invoiceIds={Array.from(selectedMemoIds)}
         storedHash={activeStore?.id === storeId ? activeStore.memo_delete_pin_hash ?? null : null}
         isLegacyDeleteBcrypt={
           activeStore?.id === storeId ? Boolean(activeStore.is_legacy_delete_bcrypt) : false
@@ -811,10 +812,24 @@ function SalespersonLedgerContent() {
           setSelectedMemoIds(new Set());
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ['salesperson-ledger'] }),
+            queryClient.invalidateQueries({ queryKey: ['customer-ledger'] }),
+            queryClient.invalidateQueries({ queryKey: ['area-ledger'] }),
             queryClient.invalidateQueries({ queryKey: ['invoices'] }),
             queryClient.invalidateQueries({ queryKey: ['parties'] }),
             queryClient.invalidateQueries({ queryKey: ['products'] }),
+            queryClient.invalidateQueries({ queryKey: ['cash-entry'] }),
+            queryClient.invalidateQueries({ queryKey: ['receipt-vouchers'] }),
+            queryClient.invalidateQueries({ queryKey: ['collections'] }),
+            queryClient.invalidateQueries({ queryKey: ['reports'] }),
+            queryClient.invalidateQueries({ queryKey: ['billing-history'] }),
           ]);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('mas-financial-invalidated', {
+                detail: { source: 'VOID_MEMO', timestamp: Date.now() },
+              })
+            );
+          }
           setExportMsg(`Deleted ${deletedCount} Estimate Memo${deletedCount === 1 ? '' : 's'} cleanly.`);
           setTimeout(() => setExportMsg(null), 3500);
         }}

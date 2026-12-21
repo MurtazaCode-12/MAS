@@ -19,7 +19,12 @@ import {
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { validateMemoPinFormat } from '@/lib/memo-pin';
+import {
+  validateMemoPinFormat,
+  hashMemoPin,
+  isSamePinAsStoredOther,
+} from '@/lib/memo-pin';
+import { enqueueStoreMemoPinsSync } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
 
 interface AuditLogEntry {
@@ -73,19 +78,37 @@ export default function SecurityPinManager() {
       let hasDel = Boolean(activeStore?.memo_delete_pin_hash || activeStore?.is_legacy_delete_bcrypt);
       let isLegacy = Boolean(activeStore?.is_legacy_delete_bcrypt);
 
-      if (activeStore?.id && isSupabaseConfigured() && supabase) {
-        const { data: cfg } = await supabase.rpc('get_store_memo_pin_config', {
-          p_store_id: activeStore.id,
-        });
-        if (cfg && typeof cfg === 'object') {
-          hasMod = Boolean((cfg as any).has_modify_pin);
-          hasDel = Boolean((cfg as any).has_delete_pin);
-          isLegacy = Boolean((cfg as any).is_legacy_delete_bcrypt);
-          await updateCachedMemoPins(activeStore.id, {
-            memo_modify_pin_hash: (cfg as any).memo_modify_pin_hash ?? null,
-            memo_delete_pin_hash: (cfg as any).memo_delete_pin_hash ?? null,
-            is_legacy_delete_bcrypt: isLegacy,
-          });
+      if (
+        activeStore?.id &&
+        isSupabaseConfigured() &&
+        supabase &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const { data: cfg } = await supabase
+            .rpc('get_store_memo_pin_config', {
+              p_store_id: activeStore.id,
+            })
+            .abortSignal(controller.signal);
+          if (cfg && typeof cfg === 'object') {
+            hasMod = Boolean((cfg as any).has_modify_pin);
+            hasDel = Boolean((cfg as any).has_delete_pin);
+            isLegacy = Boolean((cfg as any).is_legacy_delete_bcrypt);
+            await Promise.race([
+              updateCachedMemoPins(activeStore.id, {
+                memo_modify_pin_hash: (cfg as any).memo_modify_pin_hash ?? null,
+                memo_delete_pin_hash: (cfg as any).memo_delete_pin_hash ?? null,
+                is_legacy_delete_bcrypt: isLegacy,
+              }),
+              new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+            ]);
+          }
+        } catch {
+          // Non-fatal: keep cached PIN status when offline or RPC times out
+        } finally {
+          clearTimeout(timer);
         }
       }
 
@@ -208,43 +231,148 @@ export default function SecurityPinManager() {
       return;
     }
 
-    if (!activeStore?.id || !isSupabaseConfigured() || !supabase) {
+    if (!activeStore?.id) {
       setFormMsg({
-        text: 'Internet connection required to update PINs on the server.',
+        text: 'No active store selected.',
         isError: true,
       });
       return;
     }
 
+    const storeId = activeStore.id;
     setIsSubmitting(true);
     try {
-      const { data, error } = await supabase.rpc('set_store_memo_pins', {
-        p_store_id: activeStore.id,
-        p_modify_pin: cleanMod || null,
-        p_delete_pin: cleanDel || null,
-      });
-
-      if (error) {
-        setFormMsg({ text: formatUserError(error).message, isError: true });
-        return;
+      if (cleanMod && !cleanDel && activeStore.memo_delete_pin_hash) {
+        const collides = await isSamePinAsStoredOther(
+          storeId,
+          cleanMod,
+          'delete',
+          activeStore.memo_delete_pin_hash
+        );
+        if (collides) {
+          setFormMsg({
+            text: 'Modify PIN and Delete PIN must be different.',
+            isError: true,
+          });
+          return;
+        }
       }
 
-      const modHash = (data as any)?.memo_modify_pin_hash ?? undefined;
-      const delHash = (data as any)?.memo_delete_pin_hash ?? undefined;
-      await updateCachedMemoPins(activeStore.id, {
-        memo_modify_pin_hash: modHash,
-        memo_delete_pin_hash: delHash,
-        is_legacy_delete_bcrypt: false,
-      });
+      if (cleanDel && !cleanMod && activeStore.memo_modify_pin_hash) {
+        const collides = await isSamePinAsStoredOther(
+          storeId,
+          cleanDel,
+          'modify',
+          activeStore.memo_modify_pin_hash
+        );
+        if (collides) {
+          setFormMsg({
+            text: 'Modify PIN and Delete PIN must be different.',
+            isError: true,
+          });
+          return;
+        }
+      }
 
+      const [modHash, delHash] = await Promise.all([
+        cleanMod ? hashMemoPin(storeId, 'modify', cleanMod) : Promise.resolve(null),
+        cleanDel ? hashMemoPin(storeId, 'delete', cleanDel) : Promise.resolve(null),
+      ]);
+
+      await Promise.race([
+        updateCachedMemoPins(storeId, {
+          ...(modHash ? { memo_modify_pin_hash: modHash } : {}),
+          ...(delHash ? { memo_delete_pin_hash: delHash, is_legacy_delete_bcrypt: false } : {}),
+        }),
+        new Promise<void>((_, reject) =>
+          setTimeout(() => reject(new Error('Local PIN cache write timed out.')), 2000)
+        ),
+      ]);
+
+      setPinStatus((prev) => ({
+        ...prev,
+        is_pin_configured: true,
+        has_modify_pin: Boolean(modHash) || prev.has_modify_pin,
+        has_delete_pin: Boolean(delHash) || prev.has_delete_pin,
+        is_legacy_delete_bcrypt: delHash ? false : prev.is_legacy_delete_bcrypt,
+      }));
       setModifyPin('');
       setDeletePin('');
       setFormMsg({
-        text: 'Estimate Memo PINs saved and synced for both online and offline verification.',
+        text: 'Memo PINs saved',
         isError: false,
       });
-      await fetchStatus();
-      await fetchAuditLogs();
+
+      // Fire non-blocking cloud sync in the background so UI unlocks immediately (< 50ms)
+      void (async () => {
+        const isOffline =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          !isSupabaseConfigured() ||
+          !supabase;
+
+        if (isOffline) {
+          try {
+            await enqueueStoreMemoPinsSync({
+              storeId,
+              memo_modify_pin_hash: modHash,
+              memo_delete_pin_hash: delHash,
+            });
+            setFormMsg({
+              text: 'PINs saved locally on this device — will sync to cloud automatically when connection stabilizes.',
+              isError: false,
+            });
+          } catch (qErr) {
+            console.error('[PIN Cloud Sync Error]', qErr);
+          }
+          return;
+        }
+
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 5000);
+        try {
+          const rpcPromise = supabase
+            .rpc('set_store_memo_pins', {
+              p_store_id: storeId,
+              p_modify_pin: null,
+              p_delete_pin: null,
+              p_modify_pin_hash: modHash,
+              p_delete_pin_hash: delHash,
+            })
+            .abortSignal(controller.signal);
+
+          const { error } = await Promise.race([
+            rpcPromise,
+            new Promise<never>((_, reject) =>
+              setTimeout(() => {
+                controller.abort();
+                reject(new Error('Cloud sync timed out after 5 seconds.'));
+              }, 5000)
+            ),
+          ]);
+
+          if (error) {
+            throw error;
+          }
+          void fetchAuditLogs();
+        } catch (syncErr) {
+          console.error('[PIN Cloud Sync Error]', syncErr);
+          try {
+            await enqueueStoreMemoPinsSync({
+              storeId,
+              memo_modify_pin_hash: modHash,
+              memo_delete_pin_hash: delHash,
+            });
+          } catch (qErr) {
+            console.error('[PIN Cloud Sync Error]', qErr);
+          }
+          setFormMsg({
+            text: 'PINs saved locally on this device — will sync to cloud automatically when connection stabilizes.',
+            isError: false,
+          });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      })();
     } catch (err: any) {
       setFormMsg({ text: formatUserError(err).message, isError: true });
     } finally {

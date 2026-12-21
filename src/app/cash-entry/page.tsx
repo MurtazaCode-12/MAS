@@ -567,27 +567,27 @@ function CashEntryWorkspace() {
   });
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#F8FAFC]">
+    <div className="flex-1 flex flex-col min-h-0 bg-emerald-50/50 text-[15px]">
       {/* Top Action & Voucher Strip */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+      <div className="bg-emerald-100 border-b-2 border-emerald-300 px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="w-9 h-9 rounded-[6px] bg-[#EFF6FF] border border-[#DBEAFE] flex items-center justify-center text-[#2563EB]">
+          <div className="w-10 h-10 rounded-xl bg-emerald-200 border border-emerald-400 flex items-center justify-center text-emerald-950">
             <Banknote className="w-5 h-5" />
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold text-[#0F172A]">Cash Entry &amp; Receipt Allocation</h1>
+              <h1 className="text-[18px] font-bold text-slate-900">Cash Entry &amp; Receipt Allocation</h1>
               <span
-                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                className={`px-2.5 py-0.5 rounded-full text-[13px] font-bold border ${
                   loadedReceiptId
-                    ? 'bg-[#FFFBEB] border border-amber-200 text-[#B45309]'
-                    : 'bg-[#F8FAFC] border border-[#E2E8F0] text-[#475569]'
+                    ? 'bg-amber-200 border-amber-400 text-amber-950'
+                    : 'bg-emerald-200 border-emerald-400 text-emerald-950'
                 }`}
               >
                 {loadedReceiptId ? `Modifying: ${receiptNumber}` : 'New Receipt'}
               </span>
             </div>
-            <p className="text-xs text-[#64748B]">
+            <p className="text-[14px] text-slate-700 font-medium">
               Manual bill selection with 1-click FIFO Smart Auto-Fill, cash discount &amp; on-account advance handling
             </p>
           </div>
@@ -678,9 +678,9 @@ function CashEntryWorkspace() {
       )}
 
       {/* Party Selector + Address/Balances + Payment Mode + Prominent Net Total (Cr) + Smart Auto-Fill */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 lg:px-6 py-3 grid grid-cols-1 lg:grid-cols-12 gap-3 shrink-0">
+      <div className="bg-emerald-100/80 border-b-2 border-emerald-300 px-4 lg:px-6 py-3 grid grid-cols-1 lg:grid-cols-12 gap-3 shrink-0">
         <div className="lg:col-span-4">
-          <label className="block text-[11px] font-semibold uppercase tracking-wide text-[#475569] mb-1">
+          <label className="block text-[15px] font-bold text-slate-900 mb-1">
             Party Name *
           </label>
           <AutoCompleteInput
@@ -750,7 +750,7 @@ function CashEntryWorkspace() {
         <div className="lg:col-span-4">
           <label
             htmlFor="cash-entry-net-total"
-            className="block text-[11px] font-semibold uppercase tracking-wide text-[#2563EB] mb-1"
+            className="block text-[15px] font-bold text-emerald-950 mb-1"
           >
             Net Total (Cr) ₹ *
           </label>
@@ -765,17 +765,17 @@ function CashEntryWorkspace() {
               onChange={(e) => handleNetTotalChange(e.target.value)}
               onFocus={(e) => e.target.select()}
               placeholder="0.00"
-              className="flex-1 min-w-[130px] h-11 px-3 bg-[#EFF6FF]/40 border-2 border-[#2563EB] rounded-[6px] text-right font-mono tabular-nums font-bold text-lg text-[#0F172A] mas-focus-ring"
+              className="flex-1 min-w-[130px] h-11 px-3 bg-white border-2 border-emerald-500 rounded-lg text-right font-mono tabular-nums font-extrabold text-xl text-slate-900 mas-focus-ring"
             />
             <button
               type="button"
               onClick={handleSmartAutoFill}
               disabled={!selectedPartyId || rows.length === 0}
-              className="h-11 px-3 bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#93C5FD] disabled:opacity-45 disabled:cursor-not-allowed text-[#1D4ED8] rounded-[6px] text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 transition-colors"
+              className="h-11 px-3.5 bg-emerald-600 hover:bg-emerald-700 border border-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-lg text-[15px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 transition-colors"
               title="Automatically allocate Net Total (Cr) across oldest unpaid bills first"
             >
               <Sparkles className="w-4 h-4 shrink-0" />
-              <span>Smart Auto-Fill (Oldest First)</span>
+              <span>Smart Auto-Fill</span>
             </button>
           </div>
         </div>
@@ -798,40 +798,40 @@ function CashEntryWorkspace() {
           </div>
         ) : (
           <table className="w-full border-collapse text-left min-w-[1110px]">
-            <thead className="sticky top-0 z-10 bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs font-semibold text-[#475569]">
-              <tr className="h-10">
-                <th className="py-2 px-2.5 border-r border-[#E2E8F0] text-center w-11">Tick</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0]">RefNo</th>
-                <th className="py-2 px-2.5 border-r border-[#E2E8F0] w-24">RefDate</th>
-                <th className="py-2 px-2.5 border-r border-[#E2E8F0] w-32">TransactionType</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right w-28">DebitAmt</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right w-28">CreditAmt</th>
-                <th className="py-2 px-2.5 border-r border-[#E2E8F0] text-right w-20">Disc%</th>
-                <th className="py-2 px-2.5 border-r border-[#E2E8F0] text-right w-32">AdjustAmt (₹)</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right w-28">Discount</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right w-32">ClosingAmt</th>
-                <th className="py-2 px-3 w-44">Remarks</th>
+            <thead className="sticky top-0 z-10 bg-emerald-200/70 border-b-2 border-emerald-300 text-[15px] font-bold text-slate-900">
+              <tr className="h-11">
+                <th className="py-2.5 px-2.5 border-r border-emerald-300 text-center w-12">Tick</th>
+                <th className="py-2.5 px-3 border-r border-emerald-300">RefNo</th>
+                <th className="py-2.5 px-2.5 border-r border-emerald-300 w-28">RefDate</th>
+                <th className="py-2.5 px-2.5 border-r border-emerald-300 w-36">TransactionType</th>
+                <th className="py-2.5 px-3 border-r border-emerald-300 text-right w-32">DebitAmt</th>
+                <th className="py-2.5 px-3 border-r border-emerald-300 text-right w-32">CreditAmt</th>
+                <th className="py-2.5 px-2.5 border-r border-emerald-300 text-right w-24">Disc%</th>
+                <th className="py-2.5 px-2.5 border-r border-emerald-300 text-right w-36">AdjustAmt (₹)</th>
+                <th className="py-2.5 px-3 border-r border-emerald-300 text-right w-28">Discount</th>
+                <th className="py-2.5 px-3 border-r border-emerald-300 text-right w-32">ClosingAmt</th>
+                <th className="py-2.5 px-3 w-44">Remarks</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-sm">
+            <tbody className="divide-y divide-emerald-200 text-[15px]">
               {rows.map((r, idx) => {
                 const isRowChecked = Boolean(selectedRowIds[r.invoiceId] || r.adjustAmtPaise > 0 || r.discountPaise > 0);
                 return (
                 <tr
                   key={r.invoiceId}
-                  className={`h-11 ${
+                  className={`h-12 ${
                     isRowChecked
-                      ? 'bg-[#EFF6FF]/40'
-                      : 'bg-white hover:bg-[#F8FAFC]'
+                      ? 'bg-emerald-100/80'
+                      : 'bg-white even:bg-emerald-50/40 hover:bg-emerald-100/50'
                   }`}
                 >
-                  <td className="px-2.5 text-center border-r border-[#E2E8F0]">
+                  <td className="px-2.5 text-center border-r border-emerald-200">
                     <input
                       type="checkbox"
                       aria-label={`Select ${r.refNo}`}
                       checked={isRowChecked}
                       onChange={(e) => handleToggleRowCheckbox(idx, e.target.checked)}
-                      className="w-4 h-4 rounded border-[#CBD5E1] text-[#2563EB] cursor-pointer"
+                      className="w-5 h-5 rounded border-emerald-400 accent-emerald-700 cursor-pointer"
                     />
                   </td>
                   <td className="px-3 font-mono font-bold text-[#0F172A] border-r border-[#E2E8F0]">
@@ -898,7 +898,7 @@ function CashEntryWorkspace() {
       </div>
 
       {/* Footer Summary Strip & Narration */}
-      <div className="bg-[#F8FAFC] border-t border-[#E2E8F0] px-4 lg:px-6 py-3 shrink-0 space-y-2.5">
+      <div className="bg-slate-200 border-t-2 border-slate-300 px-4 lg:px-6 py-3 shrink-0 space-y-2.5">
         {summary.differencePaise < 0 && (
           <div className="px-3 py-2 rounded-[6px] bg-[#FEF2F2] border border-red-200 text-xs font-semibold text-[#B91C1C] flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />

@@ -211,7 +211,7 @@ function normalizeStoreMeta(store: PrintStoreMetaInput = {}, fallback?: Partial<
     store.address || store.full_address || addressParts.join(', ') || fallback?.storeAddress || '';
 
   return {
-    name: sanitizeEnglishPrintText(store.name || store.legalName || store.legal_name || fallback?.storeName || 'MAS ENTERPRISE'),
+    name: sanitizeEnglishPrintText(store.name || store.legalName || store.legal_name || fallback?.storeName || ''),
     address: sanitizeEnglishPrintText(composedAddress),
     phone: sanitizeEnglishPrintText(store.phone || fallback?.storePhone || ''),
     gstin: sanitizeEnglishPrintText(store.gstin || fallback?.storeGstin || ''),
@@ -592,9 +592,10 @@ export function buildEstimateMemoHtml(
   .memo-page {
     display: flex;
     flex-direction: column;
-    width: 104.9mm;
+    width: 100%;
+    max-width: 104.9mm;
     min-height: 186.5mm;
-    padding: 4.5mm 4mm;
+    padding: 3.5mm;
     box-sizing: border-box;
     overflow-x: hidden;
     background: #ffffff;
@@ -668,6 +669,7 @@ export function buildEstimateMemoHtml(
     color: #000000;
     line-height: 1.25;
     word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .party-area {
     font-size: 11px;
@@ -694,6 +696,7 @@ export function buildEstimateMemoHtml(
     color: #000000;
     font-size: 10.5px;
     word-break: break-word;
+    overflow-wrap: anywhere;
   }
   th {
     background: #eaeaea !important;
@@ -771,11 +774,11 @@ export function buildEstimateMemoHtml(
       <table>
         <thead>
           <tr>
-            <th class="c" style="width:20px;">#</th>
-            <th style="text-align:left;">Item</th>
-            <th class="r" style="width:36px;">Qty</th>
-            <th class="r" style="width:52px;">Rate</th>
-            <th class="r" style="width:60px;">Amt</th>
+            <th class="c" style="width:7%;">#</th>
+            <th style="width:47%;text-align:left;">Item</th>
+            <th class="r" style="width:10%;">Qty</th>
+            <th class="r" style="width:17%;">Rate</th>
+            <th class="r" style="width:19%;">Amt</th>
           </tr>
         </thead>
         <tbody>
@@ -1568,7 +1571,10 @@ export function buildA4InvoiceHtml(
     <div class="totals-block">
       <div class="totals-left">
         ${
-          advTax && (store?.bank_name || store?.bank_account_no || store?.bank_ifsc || store?.upi_id)
+          advTax &&
+          (invoice as any)?.showBankDetails !== false &&
+          (invoice as any)?.show_bank_details !== false &&
+          (store?.bank_name || store?.bank_account_no || store?.bank_ifsc || store?.upi_id)
             ? `<div style="margin-bottom:6px;padding-bottom:5px;border-bottom:1px dashed #CBD5E1;">
                  <div class="bold" style="color:#000000;margin-bottom:2px;">Bank Account Details</div>
                  ${store?.bank_name ? `<div>Bank: <strong>${cleanHtmlText(store.bank_name)}</strong>${store?.bank_branch ? ` (${cleanHtmlText(store.bank_branch)})` : ''}</div>` : ''}
@@ -2340,7 +2346,7 @@ export function buildAgingReportHtml(params: {
     <div style="border:1px solid #334155;background:#F8FAFC;padding:8px 10px;display:flex;justify-content:space-between;margin-bottom:8px;">
       <div>
         <div style="font-size:15px;font-weight:800;">RECEIVABLES AGING &amp; RECOVERY REPORT</div>
-        <div>${cleanHtmlText(params.storeName || 'MAS ENTERPRISE')}</div>
+        <div>${cleanHtmlText(params.storeName || '')}</div>
       </div>
       <div class="mono" style="text-align:right;">Date: ${cleanHtmlText(params.generatedDate || new Date().toISOString().split('T')[0])}</div>
     </div>

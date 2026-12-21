@@ -127,7 +127,15 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
   const [freightGstPercent, setFreightGstPercent] = useState(18);
   const [discountPercent, setDiscountPercent] = useState(0);
   const [termsConditions, setTermsConditions] = useState('');
+  const hasStoreBankDetails = Boolean(
+    activeStore?.bank_name ||
+      activeStore?.bank_account_no ||
+      activeStore?.bank_ifsc ||
+      activeStore?.bank_branch ||
+      activeStore?.upi_id
+  );
   const [showStampSignature, setShowStampSignature] = useState(true);
+  const [showBankDetails, setShowBankDetails] = useState(() => hasStoreBankDetails);
   const [remarks, setRemarks] = useState('');
   const [items, setItems] = useState<B2BDocItem[]>([]);
   const [saving, setSaving] = useState(false);
@@ -336,6 +344,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
     setDiscountPercent(0);
     setTermsConditions(activeStore?.default_terms_conditions || '');
     setShowStampSignature(true);
+    setShowBankDetails(hasStoreBankDetails);
     setRemarks('');
     setItems([]);
     setIsEditing(true);
@@ -367,6 +376,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
     setDiscountPercent(Number(doc.discount_percent || 0));
     setTermsConditions(doc.terms_conditions || '');
     setShowStampSignature(doc.show_stamp_signature !== false);
+    setShowBankDetails(doc.show_bank_details !== false && hasStoreBankDetails);
     setRemarks(doc.remarks || '');
     const rawItems = Array.isArray(doc.b2b_document_items) ? doc.b2b_document_items : [];
     setItems(
@@ -437,6 +447,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
       grand_total_paise: totals.grandTotalPaise,
       terms_conditions: termsConditions.trim() || null,
       show_stamp_signature: showStampSignature,
+      show_bank_details: showBankDetails,
       remarks: remarks.trim() || null,
       idempotency_key: idemp,
       items,
@@ -500,6 +511,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
       paymentMode: 'CREDIT',
       termsConditions: doc.terms_conditions,
       showStampSignature: doc.show_stamp_signature !== false,
+      showBankDetails: doc.show_bank_details !== false,
       items: docItems.map((it: any) => ({
         name: it.product_name,
         uom: it.uom_code || 'PCS',
@@ -561,9 +573,9 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
 
   if (isEditing) {
     return (
-      <div className="flex-1 bg-[#F8FAFC] p-4 lg:p-6 overflow-y-auto">
-        <div className="max-w-6xl mx-auto bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between">
+      <div className="flex-1 bg-teal-50/50 p-4 lg:p-6 overflow-y-auto text-[15px]">
+        <div className="max-w-6xl mx-auto bg-white border-2 border-teal-300 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b-2 border-teal-300 bg-teal-100 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -703,7 +715,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
                 </button>
               </div>
               <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#475569]">
+                <thead className="bg-teal-200/70 border-b-2 border-teal-300 text-slate-900 text-[15px] font-bold">
                   <tr>
                     <th className="py-2 px-3">#</th>
                     <th className="py-2 px-3">Product</th>
@@ -852,15 +864,26 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
                     className="w-full px-2.5 py-1.5 border border-[#CBD5E1] rounded-[6px] text-xs"
                   />
                 </div>
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F172A] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showStampSignature}
-                    onChange={(e) => setShowStampSignature(e.target.checked)}
-                    className="accent-[#2563EB]"
-                  />
-                  <span>Include Stamp &amp; Signature on A4 Print</span>
-                </label>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F172A] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showStampSignature}
+                      onChange={(e) => setShowStampSignature(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>Include Stamp &amp; Signature on A4 Print</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#0F172A] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={showBankDetails}
+                      onChange={(e) => setShowBankDetails(e.target.checked)}
+                      className="accent-[#2563EB]"
+                    />
+                    <span>Show Bank Details</span>
+                  </label>
+                </div>
               </div>
 
               <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-[6px] p-4 space-y-1.5 text-xs">
@@ -958,14 +981,14 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
   }
 
   return (
-    <div className="flex-1 bg-[#F8FAFC] p-4 lg:p-6 overflow-y-auto">
+    <div className="flex-1 bg-teal-50/50 p-4 lg:p-6 overflow-y-auto text-[15px]">
       <div className="max-w-6xl mx-auto space-y-4">
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="bg-teal-100 border-2 border-teal-300 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <FileText className="w-5 h-5 text-[#2563EB]" />
+            <FileText className="w-5 h-5 text-teal-900" />
             <div>
-              <h1 className="text-base font-bold text-[#0F172A]">{meta.title}</h1>
-              <p className="text-xs text-[#64748B]">{meta.subtitle}</p>
+              <h1 className="text-[18px] font-bold text-slate-900">{meta.title}</h1>
+              <p className="text-[14px] text-slate-700 font-medium">{meta.subtitle}</p>
             </div>
           </div>
 
@@ -1005,9 +1028,9 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
           </div>
         )}
 
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#475569] uppercase text-[11px]">
+        <div className="bg-white border-2 border-teal-300 rounded-xl overflow-x-auto">
+          <table className="w-full text-left border-collapse text-[15px]">
+            <thead className="bg-teal-200/70 border-b-2 border-teal-300 text-slate-900 font-bold text-[15px]">
               <tr>
                 <th className="py-2.5 px-4">Doc #</th>
                 <th className="py-2.5 px-3">Date</th>

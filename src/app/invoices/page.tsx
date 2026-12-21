@@ -3936,6 +3936,7 @@ function InvoicesPageContent() {
           action={memoPinPrompt.action}
           memoLabel={`Estimate Memo #${memoPinPrompt.invoice.invoice_number}`}
           storeId={memoPinPrompt.invoice.store_id || activeStore?.id || INITIAL_MOCK_STORE.id}
+          invoiceIds={memoPinPrompt.action === 'delete' ? [memoPinPrompt.invoice.id] : undefined}
           storedHash={
             memoPinPrompt.action === 'modify'
               ? activeStore?.memo_modify_pin_hash ?? null

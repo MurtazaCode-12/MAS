@@ -20,7 +20,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en">
-      <body className="bg-[#F8FAFC] text-[#0F172A] min-h-screen max-w-full overflow-x-clip flex flex-col font-sans select-none">
+      <body className="bg-slate-100 text-slate-900 min-h-screen max-w-full overflow-x-clip flex flex-col font-sans select-none">
         <QueryProvider>
           <AuthProvider>
             <TenantConfigProvider>

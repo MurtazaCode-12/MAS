@@ -195,7 +195,6 @@ function AreaLedgerContent() {
       });
     }
     for (const p of areaDataset?.parties || []) {
-      if (p.name.toLowerCase().includes('counter cash')) continue;
       const resolvedName = resolvePartyAreaName(p, areaNameById);
       const norm = resolvedName.toLowerCase();
       const existing = map.get(norm);
@@ -242,9 +241,7 @@ function AreaLedgerContent() {
   }, [areaDataset?.invoices, voucherScope]);
 
   const areaSummary = useMemo(() => {
-    const nonCounterParties = (areaDataset?.parties || []).filter(
-      (p) => !p.name.toLowerCase().includes('counter cash')
-    );
+    const allParties = areaDataset?.parties || [];
     const seenPartyIds = new Set<string>();
     const combinedRows: Array<{
       partyId: string;
@@ -260,7 +257,7 @@ function AreaLedgerContent() {
 
     for (const opt of selectedAreaOptions) {
       const s = computeAreaLedgerSummary({
-        parties: nonCounterParties,
+        parties: allParties,
         invoices: scopedInvoices,
         payments: areaDataset?.payments || [],
         areaId: opt.areaId,
@@ -543,19 +540,19 @@ function AreaLedgerContent() {
             </span>
           </div>
         </div>
-        <div className="bg-[#EFF6FF]/60 border border-[#BFDBFE] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#1D4ED8]">
+        <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
+          <div className="text-[14px] font-bold uppercase tracking-wider text-blue-950">
             Tax Invoice Pending
           </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#1E3A8A] mt-1">
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-blue-950 mt-1">
             {formatINR(pendingSplit.taxInvoicePendingPaise)}
           </div>
         </div>
-        <div className="bg-[#F8FAFC] border border-[#CBD5E1] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+        <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
+          <div className="text-[14px] font-bold uppercase tracking-wider text-amber-950">
             Estimate Memo Pending
           </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-amber-950 mt-1">
             {formatINR(pendingSplit.estimateMemoPendingPaise)}
           </div>
         </div>
@@ -571,7 +568,7 @@ function AreaLedgerContent() {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
                   <th className="py-2.5 px-3 w-12 text-center">#</th>
                   <th className="py-2.5 px-3">Customer / Company Name</th>
                   <th className="py-2.5 px-3 w-36">Area</th>

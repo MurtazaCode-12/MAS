@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useStaffRole, StaffMember, StaffRoleType, StaffPermissions, ROLE_PRESETS } from '@/context/StaffRoleContext';
 import { useTenantConfig } from '@/context/TenantConfigContext';
+import SecurityPinManager from '@/components/admin/SecurityPinManager';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { deleteStaffMemberAtomic } from '@/lib/offline-store';
 
@@ -35,7 +36,8 @@ const ROLE_COLORS: Record<StaffRoleType, { bg: string; text: string; border: str
 
 function StaffManagementPageContent() {
   const { activeStore } = useTenantConfig();
-  const { activeStaff, staffMembers, hasPermission, refreshStaffList, switchActiveStaff, setApprovalPin } = useStaffRole();
+  const { activeStaff, staffMembers, hasPermission, isCompanyAdmin, refreshStaffList, switchActiveStaff, setApprovalPin } = useStaffRole();
+  const isOwner = activeStaff?.role === 'OWNER' || isCompanyAdmin;
 
   // Modals
   const [showAddEditModal, setShowAddEditModal] = useState(false);
@@ -252,24 +254,24 @@ function StaffManagementPageContent() {
   };
 
   return (
-    <div className="flex-1 bg-slate-50 flex flex-col overflow-y-auto text-xs select-none">
+    <div className="flex-1 bg-slate-100 flex flex-col overflow-y-auto text-[15px] select-none">
       {/* Top Header */}
-      <div className="bg-white border-b border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+      <div className="bg-slate-200/80 border-b-2 border-slate-300 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <Link
             href="/"
-            className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors"
+            className="p-2 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 transition-colors"
             title="Return to Billing Counter"
           >
             <ArrowLeft className="w-4 h-4" />
           </Link>
           <div>
             <div className="flex items-center gap-2">
-              <Users className="w-5 h-5 text-blue-600" />
-              <h1 className="text-base font-bold text-slate-900">Staff Logins & Role Permissions (RBAC)</h1>
+              <Users className="w-5 h-5 text-slate-900" />
+              <h1 className="text-[18px] font-bold text-slate-900">Staff &amp; PIN Access</h1>
             </div>
-            <p className="text-slate-500 text-xs">
-              Manage counter cashiers, accountants, and warehouse dispatch permissions for <span className="font-semibold text-slate-700">{activeStore.trade_name || activeStore.name}</span>.
+            <p className="text-slate-700 text-[14px] font-medium">
+              Manage Memo Security PINs, staff logins, and role permissions for <span className="font-bold text-slate-900">{activeStore.trade_name || activeStore.name}</span>.
             </p>
           </div>
         </div>
@@ -302,6 +304,12 @@ function StaffManagementPageContent() {
           )}
         </div>
       </div>
+
+      {isOwner && (
+        <div id="memo-pins" className="px-6 pt-5">
+          <SecurityPinManager />
+        </div>
+      )}
 
       {/* Main Container */}
       <div className="p-6 max-w-6xl w-full mx-auto space-y-5">
@@ -477,6 +485,12 @@ function StaffManagementPageContent() {
           </table>
         </div>
       </div>
+
+      {isOwner && (
+        <div id="memo-pins" className="px-6 pt-5">
+          <SecurityPinManager />
+        </div>
+      )}
 
       {/* Delete Staff Confirmation Modal */}
       {staffToDelete && (
