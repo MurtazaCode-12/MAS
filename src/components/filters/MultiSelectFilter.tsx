@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, X, Search, Check } from 'lucide-react';
 
 export interface MultiSelectOption {
@@ -16,6 +17,8 @@ interface MultiSelectFilterProps {
   onChange: (nextValues: string[]) => void;
   placeholder?: string;
   allLabel?: string;
+  compact?: boolean;
+  hideChips?: boolean;
 }
 
 export default function MultiSelectFilter({
@@ -25,26 +28,54 @@ export default function MultiSelectFilter({
   onChange,
   placeholder = 'Search...',
   allLabel = 'All Selected',
+  compact = false,
+  hideChips = false,
 }: MultiSelectFilterProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; width: number }>({
+    top: 0,
+    left: 0,
+    width: 300,
+  });
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dropdownRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    const updatePosition = () => {
+      if (!triggerRef.current) return;
+      const rect = triggerRef.current.getBoundingClientRect();
+      setMenuPos({
+        top: rect.bottom + 4,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 300) - 8)),
+        width: Math.max(rect.width, 300),
+      });
+    };
+    updatePosition();
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!dropdownRef.current || !dropdownRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
     document.addEventListener('mousedown', onDocClick);
     window.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
       document.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKey);
     };
@@ -90,12 +121,15 @@ export default function MultiSelectFilter({
   return (
     <div ref={rootRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((prev) => !prev)}
-        className="w-full min-h-[42px] px-3 py-1.5 bg-white border border-[#CBD5E1] rounded-[6px] text-left flex items-center justify-between gap-2 text-[15px] hover:bg-[#F8FAFC] cursor-pointer"
+        className={`w-full bg-white border border-[#CBD5E1] rounded-[6px] text-left flex items-center justify-between gap-2 hover:bg-[#F8FAFC] cursor-pointer ${
+          compact ? 'h-8 px-2 py-0.5 text-[15px]' : 'min-h-[42px] px-3 py-1.5 text-[15px]'
+        }`}
       >
         <div className="min-w-0 flex-1 truncate">
-          <span className="text-[#64748B] font-semibold mr-1.5">{label}:</span>
+          {!compact && <span className="text-[#64748B] font-semibold mr-1.5">{label}:</span>}
           {selectedOptions.length === 0 ? (
             <strong className="text-[#0F172A]">{allLabel}</strong>
           ) : selectedOptions.length === 1 ? (
@@ -107,12 +141,12 @@ export default function MultiSelectFilter({
         <ChevronDown className="w-4 h-4 text-[#64748B] shrink-0" />
       </button>
 
-      {selectedOptions.length > 0 && (
-        <div className="flex flex-wrap gap-1 mt-1.5">
+      {!hideChips && selectedOptions.length > 0 && (
+        <div className="flex items-center gap-1 flex-nowrap overflow-x-auto max-h-8 mt-1">
           {selectedOptions.slice(0, 6).map((opt) => (
             <span
               key={opt.value}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#DBEAFE] text-[#1D4ED8] text-[11px] font-medium"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#DBEAFE] text-[#1D4ED8] text-[12px] font-semibold shrink-0"
             >
               <span className="truncate max-w-[140px]">{opt.label}</span>
               <button
@@ -126,22 +160,28 @@ export default function MultiSelectFilter({
             </span>
           ))}
           {selectedOptions.length > 6 && (
-            <span className="text-[11px] text-[#64748B] px-1.5 py-0.5">
+            <span className="text-[12px] text-[#64748B] px-1.5 py-0.5 shrink-0">
               +{selectedOptions.length - 6} more
             </span>
           )}
           <button
             type="button"
             onClick={() => onChange([])}
-            className="text-[11px] font-semibold text-[#64748B] hover:text-[#B91C1C] underline ml-1 cursor-pointer"
+            className="text-[12px] font-semibold text-[#64748B] hover:text-[#B91C1C] underline ml-1 cursor-pointer shrink-0"
           >
             Clear
           </button>
         </div>
       )}
 
-      {open && (
-        <div className="absolute left-0 right-0 mt-1 z-40 bg-white border border-[#CBD5E1] rounded-[6px] shadow-xl overflow-hidden min-w-[280px]">
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={dropdownRef}
+            style={{ top: menuPos.top, left: menuPos.left, width: menuPos.width }}
+            className="fixed z-[90] bg-white border-2 border-[#CBD5E1] rounded-[6px] shadow-2xl overflow-hidden"
+          >
           <div className="p-2.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center gap-2">
             <Search className="w-4 h-4 text-[#64748B] shrink-0" />
             <input
@@ -236,7 +276,8 @@ export default function MultiSelectFilter({
               })
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );

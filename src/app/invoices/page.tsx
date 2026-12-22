@@ -85,6 +85,12 @@ import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import EmptyState from '@/components/ui/EmptyState';
 import ActiveFilterChips, { FilterChipItem } from '@/components/ui/ActiveFilterChips';
+import { buildPerPartyGroupedLedger } from '@/lib/ledger-utils';
+import PerPartyGroupedLedgerView, {
+  buildPerPartyGroupedExportConfig,
+} from '@/components/ledgers/PerPartyGroupedLedgerView';
+import HighDensityLedgerShell from '@/components/ledgers/HighDensityLedgerShell';
+import { exportLedgerOrReportPdf, printLedgerOrReportTable } from '@/lib/ledger-report-export';
 
 export interface InvoiceItemRecord {
   id?: string;
@@ -333,6 +339,8 @@ function InvoicesPageContent() {
 
   // Filters & Tabs
   const [docScope, setDocScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
+  const [partyGroupedMode, setPartyGroupedMode] = useState<boolean>(false);
+  const [billwisePendingOnly, setBillwisePendingOnly] = useState<boolean>(false);
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'UNPAID_OR_PARTIAL' | 'PAID' | 'OVERDUE'>('ALL');
   const [isRecoveryQueue, setIsRecoveryQueue] = useState<boolean>(() => {
     return searchParams.get('recovery') === 'true';
@@ -886,6 +894,15 @@ function InvoicesPageContent() {
       overduePaise: overduePaise.toNumber(),
     };
   }, [filteredInvoices]);
+
+  const groupedBillsData = useMemo(
+    () =>
+      buildPerPartyGroupedLedger({
+        invoices: filteredInvoices as any,
+        billwiseOnly: billwisePendingOnly,
+      }),
+    [filteredInvoices, billwisePendingOnly]
+  );
 
   // Keep selected index in bounds
   useEffect(() => {
@@ -1907,98 +1924,109 @@ function InvoicesPageContent() {
   // Render
   // --------------------------------------------------------------------------
   return (
-    <div className="flex-1 flex flex-col bg-slate-50 text-slate-800 text-xs overflow-hidden select-none">
-      {/* Flash Alert Banner */}
-      {flashNotice && (
-        <div
-          className={`px-4 py-2 text-xs font-semibold flex items-start justify-between gap-3 border-b max-h-28 overflow-y-auto ${
-            flashNotice.type === 'error'
-              ? 'bg-red-600 text-white border-red-700'
-              : flashNotice.type === 'warning'
-              ? 'bg-amber-500 text-slate-900 border-amber-600'
-              : 'bg-emerald-600 text-white border-emerald-700'
-          }`}
-        >
-          <div className="flex-1 min-w-0 leading-snug break-words">
-            {flashNotice.message}
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {failedSyncCount > 0 && flashNotice.type === 'error' && (
-              <button
-                type="button"
-                onClick={handleDiscardAllFailed}
-                disabled={isRetryingSync}
-                className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
-              >
-                Discard Stuck Drafts ({failedSyncCount})
-              </button>
-            )}
-            <button onClick={() => setFlashNotice(null)} className="hover:opacity-75 cursor-pointer p-0.5">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* TOP HEADER, UNDERLINED TABS & FILTER STRIP */}
-      <div className="bg-white border-b border-[#E2E8F0] px-4 pt-3 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Title & Queue Action Buttons */}
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <div className="flex items-center space-x-2 min-w-0">
-              <FileText className="w-5 h-5 text-[#2563EB] shrink-0" />
-              <div className="min-w-0">
-                <h1 className="text-[15px] font-semibold text-[#0F172A] leading-tight truncate">
-                  Master Bill Register &amp; Recovery Desk
-                </h1>
-                <span className="text-[11px] text-[#475569] hidden sm:inline">
-                  Audit repository of Tax Invoices, Estimate Memos, settlements &amp; follow-ups
-                </span>
+    <div className="flex-1 min-h-0 flex flex-col bg-slate-50 text-slate-800 overflow-hidden select-none">
+      <HighDensityLedgerShell
+        tableScrollRef={tableContainerRef}
+        banner={
+          flashNotice ? (
+            <div
+              className={`px-4 py-1.5 text-[13px] font-semibold flex items-start justify-between gap-3 border-b max-h-24 overflow-y-auto ${
+                flashNotice.type === 'error'
+                  ? 'bg-red-600 text-white border-red-700'
+                  : flashNotice.type === 'warning'
+                  ? 'bg-amber-500 text-slate-900 border-amber-600'
+                  : 'bg-emerald-600 text-white border-emerald-700'
+              }`}
+            >
+              <div className="flex-1 min-w-0 leading-snug break-words">{flashNotice.message}</div>
+              <div className="flex items-center gap-2 shrink-0">
+                {failedSyncCount > 0 && flashNotice.type === 'error' && (
+                  <button
+                    type="button"
+                    onClick={handleDiscardAllFailed}
+                    disabled={isRetryingSync}
+                    className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-white text-[12px] font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Discard Stuck Drafts ({failedSyncCount})
+                  </button>
+                )}
+                <button onClick={() => setFlashNotice(null)} className="hover:opacity-75 cursor-pointer p-0.5">
+                  <X className="w-4 h-4" />
+                </button>
               </div>
             </div>
+          ) : undefined
+        }
+        band1Left={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-56 sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search Doc #, Party, Area..."
+                className="w-full h-9 pl-8 pr-3 bg-white border border-slate-300 rounded-[6px] text-[15px] font-semibold text-slate-900 mas-focus-ring"
+              />
+            </div>
 
-            {/* SCAN BILL / MEMO (AI VISION) */}
             <button
               type="button"
               disabled={isReadOnlyLicense}
               onClick={() => setShowScanBillModal(true)}
-              className="min-h-[40px] lg:h-9 px-3 rounded-[6px] font-semibold text-xs flex items-center space-x-1.5 border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-[#0F172A] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              className="h-9 px-2.5 rounded-[6px] font-bold text-[13px] flex items-center gap-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-900 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
               title={
                 isReadOnlyLicense
                   ? 'Scan Bill / Memo disabled in Read-Only Support Mode or Restricted license'
                   : 'Scan handwritten memo or printed Tax Invoice photo with AI'
               }
             >
-              <Camera className="w-3.5 h-3.5 text-[#2563EB]" />
-              <span>Scan Bill / Memo</span>
+              <Camera className="w-3.5 h-3.5 text-blue-600" />
+              <span>Scan Bill</span>
             </button>
 
-            {/* TODAY'S FOLLOW-UP QUEUE TOGGLE */}
             <button
+              type="button"
               onClick={() => {
                 const next = !isFollowupQueue;
                 setIsFollowupQueue(next);
                 if (next) setIsRecoveryQueue(false);
               }}
-              className={`min-h-[40px] lg:h-9 px-3 rounded-[6px] font-semibold text-xs flex items-center space-x-1.5 border transition-colors cursor-pointer ${
+              className={`h-9 px-2.5 rounded-[6px] font-bold text-[13px] flex items-center gap-1.5 border transition-colors cursor-pointer ${
                 isFollowupQueue
-                  ? 'bg-[#B45309] text-white border-[#B45309]'
-                  : 'bg-[#FFFBEB] hover:bg-amber-100 text-[#B45309] border-amber-200'
+                  ? 'bg-amber-700 text-white border-amber-800'
+                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
               }`}
               title="Open bills where TODAY >= Bill Date + party follow-up days"
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>Follow-Up Queue ({followupTodayCount})</span>
+              <span>Follow-Up ({followupTodayCount})</span>
             </button>
 
-            {/* FAILED CLOUD SYNC RECOVERY BUTTONS */}
+            <button
+              type="button"
+              onClick={() => {
+                setIsFollowupQueue(false);
+                setIsRecoveryQueue((prev) => !prev);
+                setDocScope('ALL');
+                setPaymentStatusFilter('ALL');
+              }}
+              className={`h-9 px-2.5 rounded-[6px] font-bold text-[13px] flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                isRecoveryQueue
+                  ? 'bg-red-700 text-white border-red-800'
+                  : 'bg-red-50 hover:bg-red-100 text-red-700 border-red-200'
+              }`}
+            >
+              <span>Recovery ({metrics.recoveryCount})</span>
+            </button>
+
             {failedSyncCount > 0 && (
-              <div className="flex items-center space-x-1.5">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={handleRetryAllFailed}
                   disabled={isRetryingSync}
-                  className="min-h-[40px] lg:h-9 px-3 rounded-[6px] font-semibold text-xs flex items-center space-x-1.5 bg-[#B91C1C] hover:bg-red-800 text-white cursor-pointer"
+                  className="h-9 px-2.5 rounded-[6px] font-bold text-[13px] flex items-center gap-1 bg-red-700 hover:bg-red-800 text-white cursor-pointer"
                   title="Click to repair payment math and retry syncing all failed bills to Supabase cloud"
                 >
                   <AlertCircle className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
@@ -2008,36 +2036,50 @@ function InvoicesPageContent() {
                   type="button"
                   onClick={handleDiscardAllFailed}
                   disabled={isRetryingSync}
-                  className="min-h-[40px] lg:h-9 px-2.5 rounded-[6px] font-semibold text-xs flex items-center space-x-1 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] text-[#475569] cursor-pointer"
+                  className="h-9 px-2 rounded-[6px] font-bold text-[13px] flex items-center gap-1 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 cursor-pointer"
                   title="Discard all stuck failed drafts"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Discard</span>
                 </button>
               </div>
             )}
           </div>
-
-          {/* Search, Period Presets & Date Pickers (Uniform 40px / 44px rounded-[6px]) */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-56 sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search Doc #, Party, Area..."
-                className="w-full h-[44px] lg:h-10 pl-8 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] lg:text-xs text-[#0F172A] mas-focus-ring"
-              />
-            </div>
-
-            <div className="inline-flex rounded-[6px] border border-[#E2E8F0] overflow-hidden text-xs font-semibold bg-white">
+        }
+        band1Middle={
+          <div className="flex items-center gap-2 text-[14px] font-semibold text-slate-700">
+            <span className="font-bold text-slate-900 tabular-nums">
+              {filteredInvoices.length} / {invoices.length} Bills
+            </span>
+            {metrics.overdueCount > 0 && (
+              <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[12px] font-bold tabular-nums">
+                Overdue: {metrics.overdueCount} ({formatINR(metrics.overduePaise)})
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={fetchInvoices}
+              className="h-8 w-8 bg-white hover:bg-slate-100 border border-slate-300 rounded-[6px] text-slate-600 inline-flex items-center justify-center cursor-pointer"
+              title="Refresh Register (F2)"
+            >
+              <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-blue-600' : ''}`} />
+            </button>
+          </div>
+        }
+        summaryRows={[
+          { label: 'Total Billed', value: formatINR(metrics.totalBilledPaise), toneClass: 'text-slate-900' },
+          { label: 'Collected', value: formatINR(metrics.totalCollectedPaise), toneClass: 'text-emerald-700' },
+          { label: 'Balance Due', value: formatINR(metrics.totalBalancePaise), toneClass: 'text-amber-700' },
+        ]}
+        filterBar={
+          <div className="flex items-center gap-2 flex-nowrap overflow-x-auto w-full">
+            <div className="inline-flex rounded-[6px] border border-slate-300 overflow-hidden text-[13px] font-bold bg-white shrink-0">
               {(['TODAY', '7D', '30D', 'FY', 'ALL'] as const).map((preset) => (
                 <button
                   key={preset}
+                  type="button"
                   onClick={() => handleSelectPreset(preset)}
-                  className={`h-[44px] lg:h-10 px-2.5 border-r border-[#E2E8F0] last:border-r-0 transition-colors cursor-pointer ${
-                    datePreset === preset ? 'bg-[#2563EB] text-white' : 'text-[#475569] hover:bg-[#F1F5F9]'
+                  className={`h-9 px-2.5 border-r border-slate-300 last:border-r-0 transition-colors cursor-pointer ${
+                    datePreset === preset ? 'bg-blue-600 text-white' : 'text-slate-700 hover:bg-slate-100'
                   }`}
                 >
                   {preset}
@@ -2045,7 +2087,7 @@ function InvoicesPageContent() {
               ))}
             </div>
 
-            <div className="flex items-center space-x-1 font-mono text-xs">
+            <div className="flex items-center gap-1 font-mono text-[13px] shrink-0">
               <input
                 type="date"
                 value={fromDate}
@@ -2053,9 +2095,9 @@ function InvoicesPageContent() {
                   setFromDate(e.target.value);
                   setDatePreset('ALL');
                 }}
-                className="h-[44px] lg:h-10 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-xs text-[#0F172A] mas-focus-ring"
+                className="h-9 bg-white border border-slate-300 rounded-[6px] px-2 text-[13px] font-semibold text-slate-900 mas-focus-ring"
               />
-              <span className="text-[#94A3B8]">&rarr;</span>
+              <span className="text-slate-400">&rarr;</span>
               <input
                 type="date"
                 value={toDate}
@@ -2063,159 +2105,40 @@ function InvoicesPageContent() {
                   setToDate(e.target.value);
                   setDatePreset('ALL');
                 }}
-                className="h-[44px] lg:h-10 bg-white border border-[#E2E8F0] rounded-[6px] px-2 text-xs text-[#0F172A] mas-focus-ring"
+                className="h-9 bg-white border border-slate-300 rounded-[6px] px-2 text-[13px] font-semibold text-slate-900 mas-focus-ring"
               />
             </div>
 
-            <button
-              onClick={fetchInvoices}
-              className="h-[44px] w-[44px] lg:h-10 lg:w-10 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-[#475569] inline-flex items-center justify-center cursor-pointer"
-              title="Refresh Register (F2)"
-            >
-              <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-[#2563EB]' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        {/* FLAT 5-PART FINANCIAL SUMMARY STRIP */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 mt-3 pt-3 border-t border-[#E2E8F0] text-xs">
-          <div className="bg-[#F8FAFC] px-3 py-2 rounded-[6px] border border-[#E2E8F0]">
-            <div className="text-[11px] text-[#475569] font-semibold">Total Billed</div>
-            <div className="font-mono font-bold text-sm text-[#0F172A] mt-0.5 tabular-nums">
-              {formatINR(metrics.totalBilledPaise)}
+            <div className="inline-flex rounded-[6px] border border-slate-300 overflow-hidden text-[13px] font-bold bg-white shrink-0">
+              {([
+                { id: 'ALL', label: 'All' },
+                { id: 'PAKKA_GST', label: 'Tax Invoice' },
+                { id: 'KACCHA_ESTIMATE', label: 'Estimate Memo' },
+              ] as const).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setIsRecoveryQueue(false);
+                    setIsFollowupQueue(false);
+                    setDocScope(tab.id);
+                  }}
+                  className={`h-9 px-2.5 border-r border-slate-300 last:border-r-0 transition-colors cursor-pointer ${
+                    !isRecoveryQueue && docScope === tab.id
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-          </div>
 
-          <div className="bg-[#F8FAFC] px-3 py-2 rounded-[6px] border border-[#E2E8F0]">
-            <div className="text-[11px] text-[#475569] font-semibold">Total Collected</div>
-            <div className="font-mono font-bold text-sm text-[#047857] mt-0.5 tabular-nums">
-              {formatINR(metrics.totalCollectedPaise)}
-            </div>
-          </div>
-
-          <div className="bg-[#F8FAFC] px-3 py-2 rounded-[6px] border border-[#E2E8F0]">
-            <div className="text-[11px] text-[#475569] font-semibold">Balance Due</div>
-            <div className="font-mono font-bold text-sm text-[#B45309] mt-0.5 tabular-nums">
-              {formatINR(metrics.totalBalancePaise)}
-            </div>
-          </div>
-
-          <div className={`px-3 py-2 rounded-[6px] border ${metrics.recoveryCount > 0 ? 'bg-[#FEF2F2] border-red-200' : 'bg-[#F8FAFC] border-[#E2E8F0]'}`}>
-            <div className="text-[11px] text-[#B91C1C] font-semibold flex items-center justify-between">
-              <span>Recovery Queue</span>
-              <span className="font-mono font-bold">{metrics.recoveryCount}</span>
-            </div>
-            <div className="font-mono font-bold text-sm text-[#B91C1C] mt-0.5 tabular-nums">
-              {formatINR(metrics.recoveryPaise)}
-            </div>
-          </div>
-
-          <div className={`px-3 py-2 rounded-[6px] border ${metrics.overdueCount > 0 ? 'bg-[#FFFBEB] border-amber-200' : 'bg-[#F8FAFC] border-[#E2E8F0]'}`}>
-            <div className="text-[11px] text-[#B45309] font-semibold flex items-center justify-between">
-              <span>Overdue Bills</span>
-              <span className="font-mono font-bold">{metrics.overdueCount}</span>
-            </div>
-            <div className="font-mono font-bold text-sm text-[#B45309] mt-0.5 tabular-nums">
-              {formatINR(metrics.overduePaise)}
-            </div>
-          </div>
-        </div>
-
-        {/* CLEAN UNDERLINED TOP FILTER TABS */}
-        <div className="flex flex-wrap items-center justify-between gap-3 mt-3 pt-1 border-t border-[#E2E8F0]">
-          <div className="flex items-center gap-5 mas-scroll-x max-w-full">
-            <button
-              type="button"
-              onClick={() => {
-                setIsRecoveryQueue(false);
-                setIsFollowupQueue(false);
-                setDocScope('ALL');
-                setPaymentStatusFilter('ALL');
-              }}
-              className={`min-h-[44px] lg:min-h-[40px] py-2 border-b-2 text-xs font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                !isRecoveryQueue && docScope === 'ALL' && paymentStatusFilter === 'ALL'
-                  ? 'border-[#2563EB] text-[#2563EB]'
-                  : 'border-transparent text-[#475569] hover:text-[#0F172A]'
-              }`}
-            >
-              All Bills
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsRecoveryQueue(false);
-                setIsFollowupQueue(false);
-                setDocScope('PAKKA_GST');
-                setPaymentStatusFilter('ALL');
-              }}
-              className={`min-h-[44px] lg:min-h-[40px] py-2 border-b-2 text-xs font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                !isRecoveryQueue && docScope === 'PAKKA_GST' && paymentStatusFilter === 'ALL'
-                  ? 'border-[#2563EB] text-[#2563EB]'
-                  : 'border-transparent text-[#475569] hover:text-[#0F172A]'
-              }`}
-            >
-              Tax Invoices
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsRecoveryQueue(false);
-                setIsFollowupQueue(false);
-                setDocScope('KACCHA_ESTIMATE');
-                setPaymentStatusFilter('ALL');
-              }}
-              className={`min-h-[44px] lg:min-h-[40px] py-2 border-b-2 text-xs font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                !isRecoveryQueue && docScope === 'KACCHA_ESTIMATE' && paymentStatusFilter === 'ALL'
-                  ? 'border-[#2563EB] text-[#2563EB]'
-                  : 'border-transparent text-[#475569] hover:text-[#0F172A]'
-              }`}
-            >
-              Estimate Memos
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsRecoveryQueue(false);
-                setIsFollowupQueue(false);
-                setDocScope('ALL');
-                setPaymentStatusFilter('UNPAID_OR_PARTIAL');
-              }}
-              className={`min-h-[44px] lg:min-h-[40px] py-2 border-b-2 text-xs font-semibold whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
-                !isRecoveryQueue && paymentStatusFilter === 'UNPAID_OR_PARTIAL'
-                  ? 'border-[#2563EB] text-[#2563EB]'
-                  : 'border-transparent text-[#475569] hover:text-[#0F172A]'
-              }`}
-            >
-              Unpaid / Partial
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsFollowupQueue(false);
-                setIsRecoveryQueue(true);
-                setDocScope('ALL');
-                setPaymentStatusFilter('ALL');
-              }}
-              className={`min-h-[44px] lg:min-h-[40px] py-2 border-b-2 text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
-                isRecoveryQueue
-                  ? 'border-[#2563EB] text-[#2563EB]'
-                  : 'border-transparent text-[#475569] hover:text-[#0F172A]'
-              }`}
-            >
-              <span>Recovery Queue</span>
-              <span className="px-1.5 py-0.2 rounded text-[11px] font-mono tabular-nums bg-[#F1F5F9] text-[#475569]">
-                {metrics.recoveryCount}
-              </span>
-            </button>
-          </div>
-
-          {/* Fine Status Refine Select */}
-          <div className="pb-1.5 flex items-center gap-2">
-            <label className="text-[11px] font-semibold text-[#475569]">Status:</label>
             <select
               value={paymentStatusFilter}
               onChange={(e) => setPaymentStatusFilter(e.target.value as any)}
-              className="h-9 px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] cursor-pointer mas-focus-ring"
+              className="h-9 px-2.5 bg-white border border-slate-300 rounded-[6px] text-[13px] font-bold text-slate-900 cursor-pointer mas-focus-ring shrink-0"
+              aria-label="Payment Status Filter"
             >
               <option value="ALL">All Statuses</option>
               <option value="UNPAID_OR_PARTIAL">Unpaid / Partial</option>
@@ -2224,99 +2147,94 @@ function InvoicesPageContent() {
               <option value="PAID">Paid Only</option>
               <option value="OVERDUE">Overdue Only</option>
             </select>
+
+            <button
+              type="button"
+              onClick={() => setPartyGroupedMode((prev) => !prev)}
+              className={`h-9 px-2.5 rounded-[6px] border text-[13px] font-bold cursor-pointer shrink-0 ${
+                partyGroupedMode
+                  ? 'bg-slate-900 text-white border-slate-950'
+                  : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+              }`}
+              title="Group bills strictly per Party with Tax Invoice and Estimate Memo subtotals"
+            >
+              {partyGroupedMode ? '✓ Party-Grouped' : 'Party-Grouped'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBillwisePendingOnly((prev) => !prev);
+                setPartyGroupedMode(true);
+              }}
+              className={`h-9 px-2.5 rounded-[6px] border text-[13px] font-bold cursor-pointer shrink-0 ${
+                billwisePendingOnly && partyGroupedMode
+                  ? 'bg-indigo-600 text-white border-indigo-700'
+                  : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
+              }`}
+              title="Show pending bills only (Balance Due > 0)"
+            >
+              {billwisePendingOnly && partyGroupedMode ? '✓ Billwise Balance' : 'Billwise Balance'}
+            </button>
+
+            {partyGroupedMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cfg = buildPerPartyGroupedExportConfig({
+                      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+                      title: billwisePendingOnly
+                        ? 'All Bills & Memos — Billwise Balance (Party-Grouped)'
+                        : 'All Bills & Memos — Party-Grouped (Tax + Memo)',
+                      subtitle: `Scope: ${docScope} | Status: ${paymentStatusFilter}`,
+                      filterSummary: `${groupedBillsData.groups.length} Parties`,
+                      filename: `All_Bills_Grouped_${getLocalISODate()}`,
+                      data: groupedBillsData,
+                    });
+                    void printLedgerOrReportTable(cfg, 'A4');
+                  }}
+                  className="h-9 px-2.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-[6px] text-[13px] font-bold text-slate-900 cursor-pointer shrink-0"
+                >
+                  Print
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cfg = buildPerPartyGroupedExportConfig({
+                      storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+                      title: billwisePendingOnly
+                        ? 'All Bills & Memos — Billwise Balance (Party-Grouped)'
+                        : 'All Bills & Memos — Party-Grouped (Tax + Memo)',
+                      subtitle: `Scope: ${docScope} | Status: ${paymentStatusFilter}`,
+                      filterSummary: `${groupedBillsData.groups.length} Parties`,
+                      filename: `All_Bills_Grouped_${getLocalISODate()}`,
+                      data: groupedBillsData,
+                    });
+                    exportLedgerOrReportPdf(cfg);
+                  }}
+                  className="h-9 px-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-[6px] text-[13px] font-bold cursor-pointer shrink-0"
+                >
+                  PDF
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => router.push('/')}
+              className="ml-auto h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-[6px] text-[13px] font-bold text-slate-800 cursor-pointer shrink-0"
+              title="Close and return to Billing"
+            >
+              Close
+            </button>
           </div>
-        </div>
-      </div>
-
-      {/* FLAT KEYBOARD SHORTCUTS HINT STRIP */}
-      <div className="hidden md:flex bg-[#F8FAFC] text-[#475569] px-4 py-1.5 flex-wrap items-center justify-between text-[11px] font-mono border-b border-[#E2E8F0]">
-        <div className="flex items-center flex-wrap gap-x-3 gap-y-1">
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">F2</kbd> Refresh</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">&uarr;/&darr;</kbd> Navigate</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Enter</kbd> Open Bill</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Ctrl+P</kbd> Print</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">F6</kbd> Part Payment</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Alt+R</kbd> Recovery</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Alt+W</kbd> WhatsApp</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Alt+M</kbd> Email</span>
-          <span><kbd className="bg-white border border-[#E2E8F0] px-1.5 py-0.2 rounded text-[#0F172A] font-semibold">Alt+D</kbd> Void Memo</span>
-        </div>
-        <div className="text-[#475569] text-[11px] font-semibold">
-          Showing {filteredInvoices.length} of {invoices.length} bills
-        </div>
-      </div>
-
-      {/* ACTIVE FILTER INDICATOR CHIPS */}
-      {(() => {
-        const activeChips: FilterChipItem[] = [];
-        if (docScope !== 'ALL') {
-          activeChips.push({
-            key: 'scope',
-            label: 'Document',
-            value: docScope === 'PAKKA_GST' ? 'Tax Invoices' : 'Estimate Memos',
-            onRemove: () => setDocScope('ALL'),
-          });
         }
-        if (paymentStatusFilter !== 'ALL') {
-          activeChips.push({
-            key: 'status',
-            label: 'Status',
-            value: paymentStatusFilter === 'UNPAID_OR_PARTIAL' ? 'Unpaid / Partial' : paymentStatusFilter,
-            onRemove: () => setPaymentStatusFilter('ALL'),
-          });
-        }
-        if (isRecoveryQueue) {
-          activeChips.push({
-            key: 'recovery',
-            label: 'Queue',
-            value: 'Recovery Desk',
-            onRemove: () => setIsRecoveryQueue(false),
-          });
-        }
-        if (isFollowupQueue) {
-          activeChips.push({
-            key: 'followup',
-            label: 'Queue',
-            value: 'Follow-Up Due',
-            onRemove: () => setIsFollowupQueue(false),
-          });
-        }
-        if (datePreset !== 'ALL' || fromDate || toDate) {
-          activeChips.push({
-            key: 'period',
-            label: 'Period',
-            value: datePreset !== 'ALL' ? datePreset : `${fromDate || 'Start'} → ${toDate || 'Today'}`,
-            onRemove: () => handleSelectPreset('ALL'),
-          });
-        }
-        if (searchQuery.trim()) {
-          activeChips.push({
-            key: 'search',
-            label: 'Search',
-            value: searchQuery.trim(),
-            onRemove: () => setSearchQuery(''),
-          });
-        }
-        const clearAll = () => {
-          setDocScope('ALL');
-          setPaymentStatusFilter('ALL');
-          setIsRecoveryQueue(false);
-          setIsFollowupQueue(false);
-          setSearchQuery('');
-          handleSelectPreset('ALL');
-        };
-        return (
-          <ActiveFilterChips
-            className="mx-3 sm:mx-4 mt-3"
-            chips={activeChips}
-            onClearAll={clearAll}
-            summaryText={`${filteredInvoices.length} of ${invoices.length} bills`}
-          />
-        );
-      })()}
-
-      {/* MAIN DATA GRID (Desktop/Tablet >=768px Table + Mobile <768px Stacked Cards) */}
-      <div ref={tableContainerRef} className="flex-1 overflow-y-auto bg-[#F8FAFC] md:bg-white p-3 md:p-0">
+        taxInvoiceTotalLabel="Tax Invoice Pending"
+        taxInvoiceTotalPaise={groupedBillsData.grandTaxPendingPaise}
+        estimateMemoTotalLabel="Estimate Memo Pending"
+        estimateMemoTotalPaise={groupedBillsData.grandMemoPendingPaise}
+      >
         {isLoading && invoices.length === 0 ? (
           <div className="p-4">
             <SkeletonLoader variant="table" rows={7} columns={8} />
@@ -2356,27 +2274,38 @@ function InvoicesPageContent() {
               onAction={() => router.push('/')}
             />
           </div>
+        ) : partyGroupedMode ? (
+          <div className="px-4 py-3">
+            <PerPartyGroupedLedgerView
+              data={groupedBillsData}
+              onOpenInvoice={(invId) => {
+                const found = filteredInvoices.find((x) => x.id === invId);
+                if (found) setDetailInvoice(found);
+              }}
+              emptyMessage="No bills or memos matched your filter."
+            />
+          </div>
         ) : (
           <>
             {/* Desktop / Tablet Full-Bleed Hairline Table (>=768px) */}
-            <div className="hidden md:block overflow-x-auto bg-white border-y border-[#E2E8F0]">
+            <div className="hidden md:block bg-white">
               <table className="w-full border-collapse text-left">
-                <thead className="sticky top-0 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#475569] text-[12px] font-semibold select-none z-10">
+                <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold select-none">
                   <tr>
-                    <th className="py-2.5 px-3 w-10 text-center">#</th>
-                    <th className="py-2.5 px-3 w-24 xl:w-28">Date</th>
-                    <th className="py-2.5 px-3 w-32 xl:w-36">Doc #</th>
-                    <th className="py-2.5 px-3 w-28 xl:w-32">Type</th>
-                    <th className="py-2.5 px-3 xl:px-4">Customer Name &amp; Route</th>
-                    <th className="py-2.5 px-3 text-right w-28 tabular-nums">Bill Total (₹)</th>
-                    <th className="py-2.5 px-3 text-right w-28 tabular-nums">Paid (₹)</th>
-                    <th className="py-2.5 px-3 text-right w-28 tabular-nums">Balance (₹)</th>
-                    <th className="py-2.5 px-3 text-center w-36">Payment / Progress</th>
-                    <th className="py-2.5 px-3 text-center w-24">Print</th>
-                    <th className="py-2.5 px-3 text-center w-28">Actions</th>
+                    <th className="py-2 px-2.5 w-10 text-center">#</th>
+                    <th className="py-2 px-2.5 w-28">Date</th>
+                    <th className="py-2 px-2.5 w-36">Doc #</th>
+                    <th className="py-2 px-2.5 w-32">Type</th>
+                    <th className="py-2 px-2.5">Customer Name &amp; Route</th>
+                    <th className="py-2 px-2.5 text-right w-28 tabular-nums">Bill Total (₹)</th>
+                    <th className="py-2 px-2.5 text-right w-28 tabular-nums">Paid (₹)</th>
+                    <th className="py-2 px-2.5 text-right w-28 tabular-nums">Balance (₹)</th>
+                    <th className="py-2 px-2.5 text-center w-36">Payment / Progress</th>
+                    <th className="py-2 px-2.5 text-center w-24">Print</th>
+                    <th className="py-2 px-2.5 text-center w-28">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#E2E8F0] text-[13px] xl:text-[14px]">
+                <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900">
                   {filteredInvoices.map((inv, idx) => {
                     const isActive = idx === selectedIndex;
                     const isOverdue = inv.balance_amount_paise > 0 && inv.due_date && new Date(inv.due_date) < new Date();
@@ -2395,10 +2324,12 @@ function InvoicesPageContent() {
                         onDoubleClick={() => setDetailInvoice(inv)}
                         className={`h-[44px] transition-colors cursor-pointer select-none ${
                           isActive
-                            ? 'bg-[#EFF6FF] border-l-2 border-[#2563EB] font-medium text-[#0F172A]'
+                            ? 'bg-blue-200/80 border-l-4 border-l-blue-600 font-semibold text-slate-950'
                             : inv.is_recovery_priority
-                            ? 'bg-[#FEF2F2]/40 hover:bg-[#F1F5F9]'
-                            : 'hover:bg-[#F1F5F9] text-[#0F172A]'
+                            ? 'bg-red-50/80 hover:bg-red-100/70'
+                            : inv.invoice_type === 'PAKKA_GST'
+                            ? 'bg-blue-100/85 hover:bg-blue-200/70'
+                            : 'bg-white hover:bg-amber-50/70'
                         }`}
                       >
                         <td className="py-1.5 px-3 text-center font-mono text-[#94A3B8] text-xs">{idx + 1}</td>
@@ -2848,29 +2779,7 @@ function InvoicesPageContent() {
             </div>
           </>
         )}
-      </div>
-
-      {/* FOOTER BAR WITH COUNTS & TOTALS */}
-      <div className="bg-slate-100 border-t border-slate-300 px-4 py-2 flex flex-wrap justify-between items-center text-xs font-mono">
-        <div className="space-x-4">
-          <span className="text-slate-500">Filtered Bills:</span>
-          <strong className="text-slate-900">{filteredInvoices.length}</strong>
-        </div>
-        <div className="flex items-center space-x-6">
-          <div>
-            <span className="text-slate-500">Total Billed: </span>
-            <strong className="text-slate-900">{formatINR(metrics.totalBilledPaise)}</strong>
-          </div>
-          <div>
-            <span className="text-slate-500">Total Collected: </span>
-            <strong className="text-emerald-700">{formatINR(metrics.totalCollectedPaise)}</strong>
-          </div>
-          <div className="bg-white border border-slate-300 px-2.5 py-0.5 rounded font-bold text-amber-700">
-            <span>Outstanding Due: </span>
-            <span>{formatINR(metrics.totalBalancePaise)}</span>
-          </div>
-        </div>
-      </div>
+      </HighDensityLedgerShell>
 
       {/* ===================================================================== */}
       {/* MODAL 1: DUPLICATE PRINT PROMPT */}

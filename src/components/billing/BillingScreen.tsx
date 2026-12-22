@@ -52,7 +52,8 @@ import {
 import {
   calculateCanonicalInvoice,
   getIndianFinancialYear,
-  generateVoucherNumberPreview
+  generateVoucherNumberPreview,
+  parseLiveNumericInput,
 } from '@/lib/invoice-math';
 import { 
   CachedProduct, 
@@ -291,10 +292,7 @@ export const BillingLineRow = React.memo(function BillingLineRow({
               const raw = e.target.value;
               if (raw !== '' && raw !== '-' && !/^-?\d*\.?\d*$/.test(raw)) return;
               setQtyDraft(raw);
-              const parsed = parseFloat(raw);
-              if (Number.isFinite(parsed) && parsed !== 0) {
-                onUpdateQty(index, parsed);
-              }
+              onUpdateQty(index, parseLiveNumericInput(raw));
             }}
             onFocus={(e) => {
               setIsEditingQty(true);
@@ -303,9 +301,10 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             }}
             onBlur={() => {
               setIsEditingQty(false);
-              const parsed = parseFloat(qtyDraft);
-              if (!Number.isFinite(parsed) || parsed === 0) {
-                setQtyDraft(String(item.quantity));
+              const parsed = parseLiveNumericInput(qtyDraft);
+              if (parsed === 0) {
+                setQtyDraft('1');
+                onUpdateQty(index, 1);
               }
             }}
             onKeyDown={(e) => {
@@ -342,7 +341,10 @@ export const BillingLineRow = React.memo(function BillingLineRow({
             onFocus={(e) => {
               setIsEditingRate(true);
               setRateDraft((Number(item.unitRatePaise || 0) / 100).toFixed(2));
-              requestAnimationFrame(() => e.currentTarget.select());
+              const input = e.currentTarget;
+              requestAnimationFrame(() => {
+                if (input && document.activeElement === input) input.select();
+              });
             }}
             onBlur={() => {
               setIsEditingRate(false);
@@ -621,7 +623,7 @@ export default function BillingScreen() {
   }, []);
   const [invoiceDate, setInvoiceDate] = useState<string>(() => getLocalTodayIso());
   const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI' | 'CREDIT' | 'BANK_TRANSFER'>('CASH');
-  const [selectedParty, setSelectedParty] = useState<CachedParty>(COUNTER_CASH_PARTY); // Default Cash party
+  const [selectedParty, setSelectedParty] = useState<CachedParty | null>(null);
 
   // Line Items State
   const [items, setItems] = useState<BilledLineItem[]>([]);
@@ -685,8 +687,21 @@ export default function BillingScreen() {
   const printPromptYesRef = useRef<HTMLButtonElement>(null);
   const focusNewButton = useCallback(() => {
     requestAnimationFrame(() => {
-      newButtonRef.current?.focus();
+      requestAnimationFrame(() => {
+        newButtonRef.current?.focus();
+      });
     });
+    if (typeof window !== 'undefined') {
+      const refocusOnReturn = () => {
+        requestAnimationFrame(() => {
+          newButtonRef.current?.focus();
+        });
+        window.removeEventListener('focus', refocusOnReturn);
+        window.removeEventListener('afterprint', refocusOnReturn);
+      };
+      window.addEventListener('focus', refocusOnReturn, { once: true });
+      window.addEventListener('afterprint', refocusOnReturn, { once: true });
+    }
   }, []);
   const [showBillSearchModal, setShowBillSearchModal] = useState<boolean>(false);
   const [showPinDeleteModal, setShowPinDeleteModal] = useState<boolean>(false);
@@ -726,7 +741,7 @@ export default function BillingScreen() {
   } | null>(null);
 
   // Customer inline search & keyboard state
-  const [customerSearchQuery, setCustomerSearchQuery] = useState(COUNTER_CASH_PARTY.name);
+  const [customerSearchQuery, setCustomerSearchQuery] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [customerDropdownIdx, setCustomerDropdownIdx] = useState(0);
 
@@ -752,7 +767,7 @@ export default function BillingScreen() {
   }, []);
 
   const isCounterCashParty = useMemo(() => {
-    if (!selectedParty) return true;
+    if (!selectedParty) return false;
     if ((selectedParty as any)?.is_system_cash || (selectedParty as any)?.is_cash_counter) return true;
     const code = (selectedParty.ac_code || selectedParty.code || '').trim();
     const name = (selectedParty.name || '').trim();
@@ -782,19 +797,15 @@ export default function BillingScreen() {
   }, [parties, activeStoreId]);
 
   useEffect(() => {
-    if (!selectedParty) {
-      setSelectedParty(resolvedCounterCashParty);
-      setCustomerSearchQuery(resolvedCounterCashParty.name);
-      return;
-    }
+    if (!selectedParty) return;
     const belongsToDifferentStore =
       Boolean(selectedParty.store_id) && selectedParty.store_id !== activeStoreId;
     const isPlaceholderCash =
       selectedParty.id === 'f0000000-0000-0000-0000-000000000003' &&
       resolvedCounterCashParty.id !== 'f0000000-0000-0000-0000-000000000003';
     if (belongsToDifferentStore || isPlaceholderCash) {
-      setSelectedParty(resolvedCounterCashParty);
-      setCustomerSearchQuery(resolvedCounterCashParty.name);
+      setSelectedParty(null);
+      setCustomerSearchQuery('');
     }
   }, [activeStoreId, resolvedCounterCashParty, selectedParty]);
 
@@ -850,12 +861,12 @@ export default function BillingScreen() {
   }, []);
 
   const activeEntryPreview = useMemo(() => {
-    const q = parseFloat(entryQty) || 0;
+    const q = parseLiveNumericInput(entryQty);
     const r = entryRatePaise || 0;
-    const v = parseFloat(entryDiscValue) || 0;
+    const v = parseLiveNumericInput(entryDiscValue);
     const rawGstRate = selectedSize?.gst_rate ?? selectedVariant?.gst_rate ?? matchedProduct?.gst_rate ?? 0;
     const gstRate = invoiceType === 'PAKKA_GST' ? rawGstRate : 0;
-    if (!matchedProduct || q <= 0) {
+    if (!matchedProduct || q === 0) {
       return { gstRate, taxPaise: 0, totalPaise: 0 };
     }
     const calc = calculateItemFinancials({
@@ -1456,12 +1467,16 @@ export default function BillingScreen() {
             .limit(1);
 
           if (isMounted && data && data.length > 0) {
-            setSelectedParty((prev) => ({
-              ...prev,
-              has_recovery_priority: true,
-              recovery_remark: data[0].recovery_remark,
-              recovery_followup_date: data[0].recovery_followup_date,
-            }));
+            setSelectedParty((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    has_recovery_priority: true,
+                    recovery_remark: data[0].recovery_remark,
+                    recovery_followup_date: data[0].recovery_followup_date,
+                  }
+                : null
+            );
           }
         } catch (e) {
           // ignore error
@@ -2433,11 +2448,11 @@ export default function BillingScreen() {
     if (matchingParty) {
       handleSelectParty(matchingParty);
     } else {
-      setSelectedParty((prev) => ({
-        ...prev,
+      setSelectedParty({
+        ...COUNTER_CASH_PARTY,
         id: order.party_id,
         name: order.party_name,
-      }));
+      });
       setCustomerSearchQuery(order.party_name);
     }
 
@@ -2721,7 +2736,7 @@ export default function BillingScreen() {
     editingInvoiceId,
     savedCycleTick,
     items,
-    selectedParty.id,
+    selectedParty?.id,
     invoiceDate,
     paymentMode,
     invoiceDiscountType,
@@ -3228,9 +3243,12 @@ export default function BillingScreen() {
     setEntryDiscPct('0');
     setPaymentMode('CASH');
     void generateNewInvoiceNumber(invoiceType);
-    setSelectedParty(resolvedCounterCashParty);
+    setSelectedParty(null);
     setCustomerSearchQuery('');
     setShowCustomerDropdown(false);
+    requestAnimationFrame(() => {
+      refCustomer.current?.focus();
+    });
     setInvoiceDiscountType('PERCENT');
     setInvoiceDiscountValue(0);
     setDiscountPercentText('');
@@ -3572,6 +3590,12 @@ export default function BillingScreen() {
 
   const validateBeforeBillAction = useCallback(
     (onAuthorized: () => void) => {
+      if (!selectedParty) {
+        setAlertMessage('Please select a party before saving.');
+        setTimeout(() => setAlertMessage(null), 3500);
+        refCustomer.current?.focus();
+        return;
+      }
       if (selectedParty?.is_blacklisted) {
         setAlertMessage(`⛔ Invoicing Blocked: Customer "${selectedParty.name}" is BLACKLISTED.`);
         setTimeout(() => setAlertMessage(null), 5000);
@@ -3910,7 +3934,7 @@ export default function BillingScreen() {
     const isNamedParty = !isCounterCashParty;
 
     // Resolve genuine store-scoped Counter Cash UUID before queuing / calling RPC
-    let effectiveParty = selectedParty;
+    let effectiveParty = selectedParty || resolvedCounterCashParty;
     if (
       effectiveParty.id === 'f0000000-0000-0000-0000-000000000003' &&
       activeStoreId !== INITIAL_MOCK_STORE.id
@@ -4226,8 +4250,8 @@ export default function BillingScreen() {
         setTimeout(() => setAlertMessage(null), 4000);
 
         if (options?.openPreviewAfterSave) {
-          setPendingPromptPrintData(printData);
-          setShowPrintPromptModal(true);
+          setActivePrintData(printData);
+          setShowPakkaModal(true);
         }
 
         if (!options?.skipPrint) {
@@ -4305,8 +4329,8 @@ export default function BillingScreen() {
       setTimeout(() => setAlertMessage(null), 4000);
 
       if (options?.openPreviewAfterSave) {
-        setPendingPromptPrintData(printData);
-        setShowPrintPromptModal(true);
+        setActivePrintData(printData);
+        setShowPakkaModal(true);
       }
 
       if (!options?.skipPrint) {
@@ -4457,8 +4481,8 @@ export default function BillingScreen() {
     }
 
     // If invoice has an unpaid balance on a customer, sync customer balance in IndexedDB (server RPC already updated parties)
-    if (actualBalPaise > 0 && selectedParty.id) {
-      const updatedParty = {
+    if (actualBalPaise > 0 && selectedParty?.id) {
+      const updatedParty: CachedParty = {
         ...selectedParty,
         current_balance_paise: (selectedParty.current_balance_paise || 0) + actualBalPaise,
       };
@@ -4493,8 +4517,8 @@ export default function BillingScreen() {
     setShowRestoredDraftBanner(false);
 
     if (options?.openPreviewAfterSave) {
-      setPendingPromptPrintData(printData);
-      setShowPrintPromptModal(true);
+      setActivePrintData(printData);
+      setShowPakkaModal(true);
     }
 
     if (options?.skipPrint) {
@@ -5371,7 +5395,7 @@ export default function BillingScreen() {
                 </span>
                 {(selectedParty?.credit_limit_paise || 0) > 0 && (
                   <span className="text-[#64748B]">
-                    / Limit {formatINR(selectedParty.credit_limit_paise)}
+                    / Limit {formatINR(selectedParty?.credit_limit_paise || 0)}
                   </span>
                 )}
                 <span
@@ -5398,23 +5422,23 @@ export default function BillingScreen() {
           )}
 
           {/* Zone 2: FULL-HEIGHT TRUE SPREADSHEET LINE-ITEM GRID (Desktop & Tablet >=768px — Embedded Active Row) */}
-          <div className="hidden md:flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-auto bg-white">
-            <table className="w-full border-collapse text-left">
+          <div className="hidden md:flex flex-1 min-h-0 flex-col overflow-y-auto overflow-x-hidden bg-white">
+            <table className="w-full table-fixed border-collapse text-left">
               <thead className="sticky top-0 z-10 bg-sky-200/80 border-b-2 border-sky-300 text-slate-900 text-[15px] font-bold select-none">
                 <tr className="h-11">
-                  <th className="py-2 px-2 w-10 text-center border-r border-sky-300">#</th>
-                  <th className="py-2 px-3 min-w-[220px] border-r border-sky-300">
+                  <th className="py-2 px-1.5 w-[4%] text-center border-r border-sky-300">#</th>
+                  <th className={`py-2 px-2 ${invoiceType === 'PAKKA_GST' ? 'w-[38%]' : 'w-[43%]'} border-r border-sky-300`}>
                     Product &mdash; Type (Size)
                   </th>
-                  <th className="py-2 px-2 w-24 text-center border-r border-sky-300">Unit</th>
-                  <th className="py-2 px-2 w-20 text-right tabular-nums border-r border-sky-300">Qty</th>
-                  <th className="py-2 px-2 w-28 text-right tabular-nums border-r border-sky-300">Rate (₹)</th>
-                  <th className="py-2 px-2 w-24 text-right tabular-nums border-r border-sky-300">Disc %</th>
+                  <th className="py-2 px-1.5 w-[7%] text-center border-r border-sky-300">Unit</th>
+                  <th className="py-2 px-1.5 w-[9%] text-right tabular-nums border-r border-sky-300">Qty</th>
+                  <th className="py-2 px-1.5 w-[12%] text-right tabular-nums border-r border-sky-300">Rate (₹)</th>
+                  <th className="py-2 px-1.5 w-[8%] text-right tabular-nums border-r border-sky-300">Disc %</th>
                   {invoiceType === 'PAKKA_GST' && (
-                    <th className="py-2 px-2 w-24 text-right tabular-nums border-r border-sky-300">Tax</th>
+                    <th className="py-2 px-1.5 w-[8%] text-right tabular-nums border-r border-sky-300">Tax</th>
                   )}
-                  <th className="py-2 px-3 w-28 text-right tabular-nums border-r border-sky-300">Amount</th>
-                  <th className="py-2 pl-2 pr-4 w-14 text-center">Del</th>
+                  <th className={`py-2 px-2 ${invoiceType === 'PAKKA_GST' ? 'w-[10%]' : 'w-[13%]'} text-right tabular-nums border-r border-sky-300`}>Amount</th>
+                  <th className="py-2 px-1 w-[4%] text-center">Del</th>
                 </tr>
               </thead>
               <tbody className="text-[16px]">
@@ -5654,7 +5678,10 @@ export default function BillingScreen() {
                         onFocus={(e) => {
                           setIsEditingEntryRate(true);
                           setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
-                          requestAnimationFrame(() => e.currentTarget.select());
+                          const input = e.currentTarget;
+                          requestAnimationFrame(() => {
+                            if (input && document.activeElement === input) input.select();
+                          });
                         }}
                         onBlur={() => {
                           setIsEditingEntryRate(false);
@@ -5905,7 +5932,10 @@ export default function BillingScreen() {
                     onFocus={(e) => {
                       setIsEditingEntryRate(true);
                       setEntryRateStr((Number(entryRatePaise || 0) / 100).toFixed(2));
-                      requestAnimationFrame(() => e.currentTarget.select());
+                      const input = e.currentTarget;
+                      requestAnimationFrame(() => {
+                        if (input && document.activeElement === input) input.select();
+                      });
                     }}
                     onBlur={() => {
                       setIsEditingEntryRate(false);
@@ -6124,7 +6154,7 @@ export default function BillingScreen() {
           {/* Zone 3: Bottom Details & Totals Strip (2 Distinct Pastel Cards, Zero Page Scroll) */}
           <div className="px-3 lg:px-4 py-2 bg-sky-50 border-t-2 border-sky-300 flex flex-wrap xl:flex-nowrap items-stretch justify-between gap-2.5 min-w-0">
             {/* Left Card: Teal Metadata & Logistics Grid */}
-            <div className="grid grid-cols-3 lg:grid-cols-6 xl:grid-cols-3 gap-x-2 gap-y-1.5 flex-1 min-w-[360px] xl:max-w-[590px] bg-teal-100/85 border border-teal-300 rounded-xl p-2">
+            <div className="grid grid-cols-3 lg:grid-cols-6 xl:grid-cols-3 gap-x-2 gap-y-1.5 flex-1 min-w-0 xl:max-w-[590px] bg-teal-100/85 border border-teal-300 rounded-xl p-2">
               <div className="flex items-center justify-between px-2.5 h-10 bg-white border border-teal-300 rounded-lg">
                 <span className="text-[14px] font-bold text-slate-800">Items</span>
                 <span className="font-mono font-extrabold text-[16px] tabular-nums text-slate-900">
@@ -6523,8 +6553,8 @@ export default function BillingScreen() {
           </div>
 
           {/* Zone 4: Single-Row Bottom Action Bar */}
-          <div className="px-3 py-2 bg-slate-200 border-t-2 border-slate-300 flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 w-full py-0.5">
+          <div className="px-2.5 py-2 bg-slate-200 border-t-2 border-slate-300 flex items-center justify-between gap-1.5 min-w-0 w-full overflow-hidden">
+            <div className="flex items-center gap-1 xl:gap-1.5 overflow-hidden min-w-0 w-full py-0.5">
               <button
                 ref={!isMobileViewport ? refCheckoutBtn : undefined}
                 type="button"
@@ -6991,7 +7021,7 @@ export default function BillingScreen() {
       {showCustomerModal && (
         <CustomerSelectModal
           parties={parties}
-          selectedPartyId={selectedParty.id}
+          selectedPartyId={selectedParty?.id || ''}
           onSelect={handleSelectParty}
           onCreateNew={(query) => {
             setShowCustomerModal(false);
@@ -7029,8 +7059,8 @@ export default function BillingScreen() {
           storeId={activeStoreId}
           partyId={
             activePrintData || (isSavedOnScreen && lastSavedBillData)
-              ? lastSavedBillMeta?.partyId || selectedParty.id
-              : selectedParty.id
+              ? lastSavedBillMeta?.partyId || selectedParty?.id || ''
+              : selectedParty?.id || ''
           }
           invoiceId={
             activePrintData || (isSavedOnScreen && lastSavedBillData)
@@ -7039,9 +7069,12 @@ export default function BillingScreen() {
           }
           remarks={billRemarks}
           onClose={() => {
+            const shouldFocusNew = isSavedOnScreen;
             setShowPakkaModal(false);
             setActivePrintData(null);
-            if (!isSavedOnScreen && !editingInvoiceId) {
+            if (shouldFocusNew) {
+              focusNewButton();
+            } else if (!editingInvoiceId) {
               refSearch.current?.focus();
             }
           }}
@@ -7053,7 +7086,7 @@ export default function BillingScreen() {
         <KacchaReceiptModal
           data={activePrintData || buildPrintData()}
           storeId={activeStoreId}
-          partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty.id}
+          partyId={activePrintData ? lastSavedBillMeta?.partyId : selectedParty?.id || ''}
           invoiceId={activePrintData ? lastSavedBillMeta?.invoiceId : undefined}
           onClose={() => {
             const wasReprint = Boolean(activePrintData);

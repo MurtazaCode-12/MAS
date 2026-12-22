@@ -1755,6 +1755,7 @@ function StockPageContent() {
                 const target = filtered[activeRowIdx] || filtered[0];
                 if (target) {
                   e.preventDefault();
+                  e.stopPropagation();
                   handleOpenQuickEdit(target);
                 }
               }
@@ -1941,7 +1942,30 @@ function StockPageContent() {
       </div>
 
       <div className="hidden md:flex bg-white border-2 border-orange-300 rounded-xl overflow-hidden flex-1 flex-col">
-        <div ref={tableContainerRef} className="overflow-x-auto overflow-y-auto flex-1 max-h-[calc(100vh-270px)]">
+        <div
+          ref={tableContainerRef}
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (filtered.length === 0) return;
+            const tag = (e.target as HTMLElement | null)?.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              setActiveRowIdx((prev) => Math.min(filtered.length - 1, prev + 1));
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              setActiveRowIdx((prev) => Math.max(0, prev - 1));
+            } else if (e.key === 'Enter') {
+              const target = filtered[activeRowIdx] || filtered[0];
+              if (target) {
+                e.preventDefault();
+                e.stopPropagation();
+                handleOpenQuickEdit(target);
+              }
+            }
+          }}
+          className="overflow-x-auto overflow-y-auto flex-1 max-h-[calc(100vh-270px)] focus:outline-none"
+        >
           <table className="w-full text-left border-collapse text-[15px]">
             <thead className="bg-orange-200/70 border-b-2 border-orange-300 text-[15px] font-bold text-slate-900 sticky top-0 select-none z-10">
               <tr>

@@ -5362,7 +5362,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     assert.equal(healed.payment_mode, 'CREDIT');
     assert.equal(healed.paid_paise, 0);
     assert.equal(healed.paid_amount_paise, 0);
-    assert.equal(healed.balance_due_paise, 45000);
+    assert.equal('balance_due_paise' in healed, false);
     assert.equal(healed.balance_amount_paise, 45000);
     assert.equal(healed.round_off_paise, 0);
     assert.equal(healed.subtotal_paise, 45000);
@@ -5386,7 +5386,8 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     });
     assert.equal(cashPartial.paid_paise, 15000);
     assert.equal(cashPartial.paid_amount_paise, 15000);
-    assert.equal(cashPartial.balance_due_paise, 10000);
+    assert.equal('balance_due_paise' in cashPartial, false);
+    assert.equal(cashPartial.balance_amount_paise, 10000);
     assert.equal(cashPartial.payment_status, 'PARTIAL');
 
     // offline-store wires sanitizer & structured logging; migration 1028 fixes products.base_uom_id
@@ -6310,5 +6311,99 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       billwise.map((r) => r.refNo),
       ['INV-001', 'M-101']
     );
+  });
+
+  test('80. sanitizeInvoiceSyncPayload strips balance_due_paise & clamps paid, live parser zero-NaN, and per-party Tax/Memo grouping', () => {
+    const sanitizerMod = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const mathMod = loadTsModule('src/lib/invoice-math.ts');
+    const ledgerMod = loadTsModule('src/lib/ledger-utils.ts');
+
+    // 1. sanitizeInvoiceSyncPayload strips balance_due_paise and clamps paid_amount_paise on negative net-return CASH bills
+    const negCash = sanitizerMod.sanitizeInvoiceSyncPayload(
+      {
+        store_id: '11111111-1111-1111-1111-111111111111',
+        invoice_number: 'LOC-001',
+        invoice_type: 'KACCHA_ESTIMATE',
+        payment_mode: 'CASH',
+        paid_amount_paise: 50000,
+        balance_due_paise: 999,
+        items: [
+          {
+            product_id: '22222222-2222-2222-2222-222222222222',
+            description: 'Return Bracket',
+            quantity_billed: -2,
+            unit_rate_paise: 15000,
+          },
+        ],
+      },
+      '11111111-1111-1111-1111-111111111111'
+    );
+    assert.equal('balance_due_paise' in negCash, false);
+    assert.equal(negCash.grand_total_paise, -30000);
+    assert.equal(negCash.paid_amount_paise, 0);
+    assert.equal(negCash.payment_status, 'PAID');
+
+    // 2. Live keystroke parser evaluates intermediate tokens safely without NaN
+    assert.equal(mathMod.parseLiveNumericInput(''), 0);
+    assert.equal(mathMod.parseLiveNumericInput('-'), 0);
+    assert.equal(mathMod.parseLiveNumericInput('.'), 0);
+    assert.equal(mathMod.parseLiveNumericInput('-.'), 0);
+    assert.equal(mathMod.parseLiveNumericInput('-2'), -2);
+    assert.equal(mathMod.parseLiveNumericInput('12.5'), 12.5);
+
+    // 3. Per-party Tax Invoice vs Estimate Memo grouping without double-counting converted memos
+    const grouped = ledgerMod.buildPerPartyGroupedLedger({
+      invoices: [
+        {
+          id: 't1',
+          invoice_number: 'INV-1',
+          invoice_type: 'PAKKA_GST',
+          invoice_date: '2026-12-01',
+          party_id: 'p-a',
+          party_name: 'Alpha Hardware',
+          total_paise: 120000,
+          paid_amount_paise: 20000,
+          balance_amount_paise: 100000,
+          status: 'ACTIVE',
+          is_converted: false,
+        },
+        {
+          id: 'm1',
+          invoice_number: 'M-1',
+          invoice_type: 'KACCHA_ESTIMATE',
+          invoice_date: '2026-12-02',
+          party_id: 'p-a',
+          party_name: 'Alpha Hardware',
+          total_paise: 60000,
+          paid_amount_paise: 10000,
+          balance_amount_paise: 50000,
+          status: 'ACTIVE',
+          is_converted: false,
+        },
+        {
+          id: 'm2',
+          invoice_number: 'M-2',
+          invoice_type: 'KACCHA_ESTIMATE',
+          invoice_date: '2026-12-03',
+          party_id: 'p-a',
+          party_name: 'Alpha Hardware',
+          total_paise: 80000,
+          paid_amount_paise: 0,
+          balance_amount_paise: 80000,
+          status: 'ACTIVE',
+          is_converted: true,
+          converted_invoice_id: 't1',
+        },
+      ],
+    });
+    assert.equal(grouped.groups.length, 1);
+    assert.equal(grouped.groups[0].taxInvoices.length, 1);
+    assert.equal(grouped.groups[0].estimateMemos.length, 2);
+    assert.equal(grouped.groups[0].taxBilledPaise, 120000);
+    assert.equal(grouped.groups[0].taxPendingPaise, 100000);
+    assert.equal(grouped.groups[0].memoBilledPaise, 60000);
+    assert.equal(grouped.groups[0].memoPendingPaise, 50000);
+    assert.equal(grouped.grandTaxPendingPaise, 100000);
+    assert.equal(grouped.grandMemoPendingPaise, 50000);
   });
 });

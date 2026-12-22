@@ -213,17 +213,26 @@ export default function PakkaGSTInvoiceModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showWaMultiModal) return;
       if (e.key === 'Escape') {
-        if (showWaMultiModal) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
         onClose();
+      } else if (e.key === 'Enter') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl?.dataset?.previewAction === 'secondary') return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (!isPrinting) {
+          void handlePrint(false);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [onClose, showWaMultiModal]);
+  });
 
   const handlePrint = async (forceBrowserFallback = false) => {
     setIsPrinting(true);
@@ -240,9 +249,7 @@ export default function PakkaGSTInvoiceModal({
       }
       setDispatchFeedback(res.usedFallback ? `⚠️ ${res.message}` : res.message);
       setTimeout(() => setDispatchFeedback(null), res.usedFallback ? 5000 : 3000);
-      if ((printLayout === 'THERMAL_80MM' || printLayout === 'THERMAL_58MM') && !res.usedFallback) {
-        onClose();
-      }
+      onClose();
     } catch (err: unknown) {
       setPrintError(formatUserError(err).message);
     } finally {
@@ -367,6 +374,7 @@ export default function PakkaGSTInvoiceModal({
 
             <button
               type="button"
+              data-preview-action="secondary"
               onClick={handleDispatchWhatsApp}
               className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs px-2.5 py-1.5 rounded-md flex items-center space-x-1 font-bold transition-colors cursor-pointer"
               title="Send PDF & Message via WhatsApp (Alt+W)"
@@ -376,6 +384,7 @@ export default function PakkaGSTInvoiceModal({
             </button>
             <button
               type="button"
+              data-preview-action="secondary"
               onClick={handleDispatchEmail}
               className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs px-2.5 py-1.5 rounded-md flex items-center space-x-1 font-bold transition-colors cursor-pointer"
               title="Send Bill via Accounts Email (Alt+M)"
@@ -385,6 +394,7 @@ export default function PakkaGSTInvoiceModal({
             </button>
             <button
               type="button"
+              data-preview-action="secondary"
               onClick={handleDownloadPdf}
               className="bg-slate-700 hover:bg-slate-600 text-white text-xs px-2.5 py-1.5 rounded-md flex items-center space-x-1 font-bold transition-colors cursor-pointer"
               title="Download PDF"
@@ -405,6 +415,7 @@ export default function PakkaGSTInvoiceModal({
             </button>
             <button
               type="button"
+              data-preview-action="secondary"
               onClick={onClose}
               className="text-slate-300 hover:text-white px-2 py-1 rounded border border-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
               title="Close Preview (Esc)"

@@ -285,29 +285,26 @@ export default function PinDeleteBillModal({
                     ref={inputRef}
                     type="password"
                     inputMode="numeric"
+                    autoFocus
                     maxLength={isLegacyBcrypt ? 8 : 6}
                     value={pin}
                     onChange={(e) =>
                       setPin(e.target.value.replace(/\D/g, '').slice(0, isLegacyBcrypt ? 8 : 6))
                     }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (!loading && pin.length >= 4) {
+                          void handleConfirmDelete(e as unknown as React.FormEvent);
+                        }
+                      }
+                    }}
                     placeholder="••••"
-                    className="w-full h-10 pl-9 pr-3 border border-[#E2E8F0] rounded-[6px] text-center font-mono text-lg tracking-[0.3em] text-[#0F172A] mas-focus-ring"
+                    className="w-full h-11 pl-9 pr-3 border-2 border-[#CBD5E1] rounded-[6px] text-center font-mono text-xl tracking-[0.3em] text-[#0F172A] mas-focus-ring"
                     required
                   />
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0F172A] mb-1">
-                  Deletion Reason (Optional)
-                </label>
-                <input
-                  type="text"
-                  value={reason}
-                  onChange={(e) => setReason(e.target.value)}
-                  placeholder="e.g. Duplicate entry / wrong party"
-                  className="w-full h-9 px-3 border border-[#E2E8F0] rounded-[6px] text-xs text-[#0F172A] mas-focus-ring"
-                />
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">

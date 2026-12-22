@@ -705,3 +705,206 @@ export function buildBillwiseBalanceRows(params: {
 
   return rows;
 }
+
+export interface PerPartyGroupedVoucherRow {
+  invoiceId: string;
+  refNo: string;
+  date: string;
+  dateDDMMYY: string;
+  invoiceType: 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'ESTIMATE_MEMO';
+  isMemo: boolean;
+  isConverted: boolean;
+  convertedInvoiceNumber?: string;
+  partyId: string;
+  partyName: string;
+  areaName: string;
+  salespersonName: string;
+  billAmtPaise: number;
+  paidPaise: number;
+  pendingBalancePaise: number;
+  remarks: string;
+}
+
+export interface PerPartyLedgerGroup {
+  partyId: string;
+  partyName: string;
+  areaName: string;
+  taxInvoices: PerPartyGroupedVoucherRow[];
+  estimateMemos: PerPartyGroupedVoucherRow[];
+  taxBilledPaise: number;
+  taxPaidPaise: number;
+  taxPendingPaise: number;
+  memoBilledPaise: number;
+  memoPaidPaise: number;
+  memoPendingPaise: number;
+}
+
+export interface PerPartyGroupedLedgerResult {
+  groups: PerPartyLedgerGroup[];
+  grandTaxBilledPaise: number;
+  grandTaxPaidPaise: number;
+  grandTaxPendingPaise: number;
+  grandMemoBilledPaise: number;
+  grandMemoPaidPaise: number;
+  grandMemoPendingPaise: number;
+}
+
+export function buildPerPartyGroupedLedger(params: {
+  invoices: LedgerInvoiceInput[];
+  parties?: LedgerPartyInput[];
+  areas?: Array<{ id: string; name: string }>;
+  allowedPartyIds?: Set<string>;
+  fromDate?: string;
+  toDate?: string;
+  voucherScope?: 'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE';
+  salespersonName?: string;
+  billwiseOnly?: boolean;
+}): PerPartyGroupedLedgerResult {
+  const {
+    invoices,
+    parties = [],
+    areas = [],
+    allowedPartyIds,
+    fromDate,
+    toDate,
+    voucherScope = 'ALL',
+    salespersonName,
+    billwiseOnly = false,
+  } = params;
+
+  const partyById = new Map<string, LedgerPartyInput>();
+  for (const p of parties) {
+    if (p?.id) partyById.set(p.id, p);
+  }
+  const areaNameById = new Map<string, string>();
+  for (const a of areas) {
+    if (a?.id && a?.name) areaNameById.set(a.id, a.name);
+  }
+  const invoiceNoById = new Map<string, string>();
+  for (const inv of invoices || []) {
+    if (inv?.id && inv?.invoice_number) {
+      invoiceNoById.set(inv.id, inv.invoice_number);
+    }
+  }
+
+  const spNorm = (salespersonName || '').trim().toLowerCase();
+  const groupMap = new Map<string, PerPartyLedgerGroup>();
+
+  for (const inv of invoices || []) {
+    if (!inv) continue;
+    const status = String(inv.status || 'ACTIVE').toUpperCase();
+    if (status === 'VOIDED' || status === 'CANCELLED') continue;
+
+    const isMemo = isMemoVoucherType(inv.invoice_type);
+    const isConverted = isMemo && Boolean(inv.is_converted);
+    if (voucherScope === 'PAKKA_GST' && isMemo) continue;
+    if (voucherScope === 'KACCHA_ESTIMATE' && !isMemo) continue;
+    if (allowedPartyIds && !allowedPartyIds.has(inv.party_id)) continue;
+    if (spNorm && (inv.salesperson_name || '').trim().toLowerCase() !== spNorm) continue;
+
+    const invDate = (inv.invoice_date || '').slice(0, 10);
+    if (fromDate && invDate && invDate < fromDate) continue;
+    if (toDate && invDate && invDate > toDate) continue;
+
+    const total = Math.max(0, Math.trunc(Number(inv.total_paise || 0)));
+    const paid = Math.max(0, Math.trunc(Number(inv.paid_amount_paise || 0)));
+    const bal = Math.max(
+      0,
+      Math.trunc(Number(inv.balance_amount_paise ?? Math.max(0, total - paid)))
+    );
+
+    if (billwiseOnly && (isConverted || bal <= 0)) continue;
+
+    const party = partyById.get(inv.party_id);
+    const partyKey = inv.party_id || (inv.party_name || 'Unknown Party').trim();
+    const partyName = (party?.name || inv.party_name || 'Unknown Party').trim();
+    const areaName = party ? resolvePartyAreaName(party, areaNameById) : 'Unassigned';
+
+    let grp = groupMap.get(partyKey);
+    if (!grp) {
+      grp = {
+        partyId: partyKey,
+        partyName,
+        areaName,
+        taxInvoices: [],
+        estimateMemos: [],
+        taxBilledPaise: 0,
+        taxPaidPaise: 0,
+        taxPendingPaise: 0,
+        memoBilledPaise: 0,
+        memoPaidPaise: 0,
+        memoPendingPaise: 0,
+      };
+      groupMap.set(partyKey, grp);
+    }
+
+    const row: PerPartyGroupedVoucherRow = {
+      invoiceId: inv.id,
+      refNo: inv.invoice_number || '-',
+      date: invDate,
+      dateDDMMYY: formatLedgerDateDDMMYY(invDate),
+      invoiceType: inv.invoice_type,
+      isMemo,
+      isConverted,
+      convertedInvoiceNumber: inv.converted_invoice_id
+        ? invoiceNoById.get(inv.converted_invoice_id)
+        : undefined,
+      partyId: partyKey,
+      partyName,
+      areaName,
+      salespersonName: (inv.salesperson_name || party?.salesperson_name || '').trim(),
+      billAmtPaise: total,
+      paidPaise: paid,
+      pendingBalancePaise: isConverted ? 0 : bal,
+      remarks: isConverted
+        ? `Converted -> ${inv.converted_invoice_id ? invoiceNoById.get(inv.converted_invoice_id) || 'Tax Invoice' : 'Tax Invoice'}`
+        : '',
+    };
+
+    if (isMemo) {
+      grp.estimateMemos.push(row);
+      if (!isConverted) {
+        grp.memoBilledPaise += total;
+        grp.memoPaidPaise += paid;
+        grp.memoPendingPaise += bal;
+      }
+    } else {
+      grp.taxInvoices.push(row);
+      grp.taxBilledPaise += total;
+      grp.taxPaidPaise += paid;
+      grp.taxPendingPaise += bal;
+    }
+  }
+
+  const groups = Array.from(groupMap.values()).sort((a, b) =>
+    a.partyName.localeCompare(b.partyName, undefined, { sensitivity: 'base' })
+  );
+
+  let grandTaxBilledPaise = 0;
+  let grandTaxPaidPaise = 0;
+  let grandTaxPendingPaise = 0;
+  let grandMemoBilledPaise = 0;
+  let grandMemoPaidPaise = 0;
+  let grandMemoPendingPaise = 0;
+
+  for (const grp of groups) {
+    grp.taxInvoices.sort((a, b) => a.date.localeCompare(b.date) || a.refNo.localeCompare(b.refNo));
+    grp.estimateMemos.sort((a, b) => a.date.localeCompare(b.date) || a.refNo.localeCompare(b.refNo));
+    grandTaxBilledPaise += grp.taxBilledPaise;
+    grandTaxPaidPaise += grp.taxPaidPaise;
+    grandTaxPendingPaise += grp.taxPendingPaise;
+    grandMemoBilledPaise += grp.memoBilledPaise;
+    grandMemoPaidPaise += grp.memoPaidPaise;
+    grandMemoPendingPaise += grp.memoPendingPaise;
+  }
+
+  return {
+    groups,
+    grandTaxBilledPaise,
+    grandTaxPaidPaise,
+    grandTaxPendingPaise,
+    grandMemoBilledPaise,
+    grandMemoPaidPaise,
+    grandMemoPendingPaise,
+  };
+}

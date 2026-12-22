@@ -4,12 +4,11 @@ import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import {
-  Calendar,
   Download,
   ExternalLink,
-  MapPin,
   Printer,
   RefreshCw,
+  X,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useTenantConfig } from '@/context/TenantConfigContext';
@@ -26,6 +25,7 @@ import {
 } from '@/lib/offline-store';
 import {
   buildBillwiseBalanceRows,
+  buildPerPartyGroupedLedger,
   computeAreaLedgerSummary,
   computeSeparateVoucherPendingTotals,
   isMemoVoucherType,
@@ -34,6 +34,10 @@ import {
   type LedgerPartyInput,
   type LedgerPaymentInput,
 } from '@/lib/ledger-utils';
+import PerPartyGroupedLedgerView, {
+  buildPerPartyGroupedExportConfig,
+} from '@/components/ledgers/PerPartyGroupedLedgerView';
+import HighDensityLedgerShell from '@/components/ledgers/HighDensityLedgerShell';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import MultiSelectFilter, { type MultiSelectOption } from '@/components/filters/MultiSelectFilter';
@@ -74,6 +78,7 @@ function AreaLedgerContent() {
   const [toDate, setToDate] = useState<string>('');
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
   const [billwiseMode, setBillwiseMode] = useState(false);
+  const [groupedPartyMode, setGroupedPartyMode] = useState(false);
 
   const {
     data: areaDataset,
@@ -313,6 +318,20 @@ function AreaLedgerContent() {
     });
   }, [areaDataset?.invoices, areaDataset?.parties, areaDataset?.areas, areaSummary.rows, fromDate, toDate, voucherScope]);
 
+  const groupedAreaData = useMemo(() => {
+    const allowedPartyIds = new Set(areaSummary.rows.map((r) => r.partyId));
+    return buildPerPartyGroupedLedger({
+      invoices: areaDataset?.invoices || [],
+      parties: areaDataset?.parties || [],
+      areas: areaDataset?.areas || [],
+      allowedPartyIds,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+      voucherScope,
+      billwiseOnly: billwiseMode,
+    });
+  }, [areaDataset?.invoices, areaDataset?.parties, areaDataset?.areas, areaSummary.rows, fromDate, toDate, voucherScope, billwiseMode]);
+
   const buildAreaExportConfig = (): LedgerReportExportConfig => {
     const areaFilterDesc =
       selectedAreaKeys.length === 0
@@ -402,436 +421,422 @@ function AreaLedgerContent() {
   };
 
   const handlePrintAreaLedger = async () => {
-    const cfg = billwiseMode ? buildAreaBillwiseExportConfig() : buildAreaExportConfig();
+    const areaFilterDesc =
+      selectedAreaKeys.length === 0
+        ? `All Areas (${areaOptions.length})`
+        : selectedAreaOptions.map((a) => a.name).join(', ');
+    const cfg = groupedPartyMode
+      ? buildPerPartyGroupedExportConfig({
+          storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+          title: billwiseMode
+            ? 'Area Billwise Balance (Party-Grouped)'
+            : 'Area Ledger — Party-Grouped (Tax + Memo)',
+          subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+          filterSummary: `Areas: ${areaFilterDesc}`,
+          filename: `Area_Grouped_Ledger_${getTodayISO()}`,
+          data: groupedAreaData,
+        })
+      : billwiseMode
+        ? buildAreaBillwiseExportConfig()
+        : buildAreaExportConfig();
     const res = await printLedgerOrReportTable(cfg, 'A4');
     if (!res.ok) setExportMsg(res.error || 'Could not print area ledger.');
   };
 
   const handleExportAreaPdf = () => {
-    const cfg = billwiseMode ? buildAreaBillwiseExportConfig() : buildAreaExportConfig();
+    const areaFilterDesc =
+      selectedAreaKeys.length === 0
+        ? `All Areas (${areaOptions.length})`
+        : selectedAreaOptions.map((a) => a.name).join(', ');
+    const cfg = groupedPartyMode
+      ? buildPerPartyGroupedExportConfig({
+          storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+          title: billwiseMode
+            ? 'Area Billwise Balance (Party-Grouped)'
+            : 'Area Ledger — Party-Grouped (Tax + Memo)',
+          subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+          filterSummary: `Areas: ${areaFilterDesc}`,
+          filename: `Area_Grouped_Ledger_${getTodayISO()}`,
+          data: groupedAreaData,
+        })
+      : billwiseMode
+        ? buildAreaBillwiseExportConfig()
+        : buildAreaExportConfig();
     exportLedgerOrReportPdf(cfg);
     setExportMsg(
-      billwiseMode
-        ? `Downloaded Area Billwise Balance PDF (${billwiseRows.length} pending bills).`
-        : `Downloaded Area Ledger PDF (${areaSummary.totalParties} parties).`
+      groupedPartyMode
+        ? `Downloaded Area Party-Grouped PDF (${groupedAreaData.groups.length} parties).`
+        : billwiseMode
+          ? `Downloaded Area Billwise Balance PDF (${billwiseRows.length} pending bills).`
+          : `Downloaded Area Ledger PDF (${areaSummary.totalParties} parties).`
     );
     setTimeout(() => setExportMsg(null), 3000);
   };
 
   return (
-    <div className="w-full min-h-[calc(100vh-56px)] bg-[#F8FAFC] text-[#0F172A] px-4 lg:px-6 py-4 space-y-4">
-      {/* Header */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-[6px] bg-[#EFF6FF] border border-blue-200 flex items-center justify-center shrink-0">
-            <MapPin className="w-5 h-5 text-[#2563EB]" />
+    <HighDensityLedgerShell
+      band1Left={
+        <>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Area</span>
+            <div className="flex-1 min-w-0">
+              <MultiSelectFilter
+                compact
+                hideChips
+                label="Areas"
+                allLabel={`All Areas (${areaOptions.length})`}
+                options={areaMultiOptions}
+                selectedValues={selectedAreaKeys}
+                onChange={setSelectedAreaKeys}
+                placeholder="Search area name..."
+              />
+            </div>
           </div>
-          <div className="min-w-0">
-            <h1 className="text-[18px] font-bold text-[#0F172A] tracking-tight truncate">
-              Area Ledger
-            </h1>
-            <p className="text-[12px] text-[#64748B]">
-              Territory-wise Party Balances, Period Billing &amp; Collections
-            </p>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Selected</span>
+            <div className="flex-1 min-w-0 h-8 flex items-center gap-1 flex-nowrap overflow-x-auto">
+              {selectedAreaKeys.length === 0 ? (
+                <span className="text-[14px] font-semibold text-slate-600">
+                  All {areaOptions.length} territories
+                </span>
+              ) : (
+                <>
+                  {selectedAreaOptions.map((a) => (
+                    <span
+                      key={a.key}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 border border-blue-300 text-blue-900 text-[13px] font-bold shrink-0"
+                    >
+                      <span className="truncate max-w-[130px]">{a.name}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedAreaKeys((prev) => prev.filter((k) => k !== a.key))
+                        }
+                        className="hover:text-rose-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedAreaKeys([])}
+                    className="text-[13px] font-bold text-rose-700 hover:underline shrink-0 ml-1 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-        </div>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Parties</span>
+            <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-semibold text-slate-900 truncate">
+              {areaSummary.totalParties} Parties in Scope
+            </div>
+          </div>
+        </>
+      }
+      band1Middle={
+        <>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Scope</span>
+            <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-bold text-slate-900 truncate">
+              {voucherScope === 'ALL'
+                ? 'All Vouchers'
+                : voucherScope === 'PAKKA_GST'
+                  ? 'Tax Invoices'
+                  : 'Estimate Memos'}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Tax Due</span>
+            <div className="flex-1 min-w-0 h-8 px-2 bg-blue-100 border border-blue-300 rounded flex items-center text-[14px] font-mono font-bold text-blue-950 truncate">
+              {formatINR(pendingSplit.taxInvoicePendingPaise)}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 h-8">
+            <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Memo Due</span>
+            <div className="flex-1 min-w-0 h-8 px-2 bg-amber-200/70 border border-amber-400 rounded flex items-center text-[14px] font-mono font-bold text-amber-950 truncate">
+              {formatINR(pendingSplit.estimateMemoPendingPaise)}
+            </div>
+          </div>
+        </>
+      }
+      summaryRows={[
+        {
+          label: 'Opening',
+          value: `${formatINR(Math.abs(areaSummary.totalOpeningPaise))} ${areaSummary.totalOpeningPaise < 0 ? 'Cr' : 'Dr'}`,
+        },
+        { label: 'Debit', value: formatINR(areaSummary.totalBilledPaise) },
+        {
+          label: 'Credit',
+          value: formatINR(areaSummary.totalPaidPaise),
+          toneClass: 'text-emerald-800',
+        },
+        {
+          label: 'Closing',
+          value: `${formatINR(Math.abs(areaSummary.totalNetBalanceDuePaise))} ${areaSummary.totalNetBalanceDuePaise < 0 ? 'Cr' : 'Dr'}`,
+          toneClass: 'text-amber-900',
+        },
+      ]}
+      filterBar={
+        <>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[14px] font-bold text-slate-800">From</span>
+            <input
+              type="date"
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[14px] font-bold text-slate-800">To</span>
+            <input
+              type="date"
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+            />
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Refresh</span>
-          </button>
-          <button
-            type="button"
-            disabled={billwiseMode ? billwiseRows.length === 0 : areaSummary.rows.length === 0}
-            onClick={() => void handlePrintAreaLedger()}
-            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>Print</span>
-          </button>
-          <button
-            type="button"
-            disabled={billwiseMode ? billwiseRows.length === 0 : areaSummary.rows.length === 0}
-            onClick={handleExportAreaPdf}
-            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export PDF</span>
-          </button>
-        </div>
-      </div>
-
-      {exportMsg && (
-        <div className="px-4 py-2 rounded-[6px] border bg-[#EFF6FF] border-blue-200 text-[#1D4ED8] text-xs font-medium">
-          {exportMsg}
-        </div>
-      )}
-
-      {fetchError && (
-        <div className="px-4 py-2.5 rounded-[6px] border bg-[#FEF2F2] border-red-200 text-[#B91C1C] text-xs font-medium">
-          {formatUserError(fetchError).message}
-        </div>
-      )}
-
-      {/* Filter Bar */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-5 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Select Areas ({areaOptions.length} Total)
-          </label>
-          <MultiSelectFilter
-            label="Areas"
-            allLabel="All Areas"
-            options={areaMultiOptions}
-            selectedValues={selectedAreaKeys}
-            onChange={setSelectedAreaKeys}
-            placeholder="Search area name..."
-          />
-        </div>
-
-        <div className="md:col-span-2 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            From Date
-          </label>
-          <input
-            type="date"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-            className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-
-        <div className="md:col-span-2 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            To Date
-          </label>
-          <input
-            type="date"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-            className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-
-        <div className="md:col-span-3 flex flex-wrap items-center gap-1.5">
-          <Calendar className="w-3.5 h-3.5 text-[#64748B]" />
-          <button
-            type="button"
-            onClick={() => {
-              setFromDate('');
-              setToDate('');
-            }}
-            className={`h-[42px] px-3 rounded-[6px] border text-xs font-semibold cursor-pointer ${
-              !fromDate && !toDate
-                ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                : 'bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9]'
-            }`}
-          >
-            All Dates
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setFromDate(getFyStartISO());
-              setToDate(getTodayISO());
-            }}
-            className="h-[42px] px-3 rounded-[6px] border bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9] text-xs font-semibold cursor-pointer"
-          >
-            This FY
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillwiseMode((prev) => !prev)}
-            className={`h-[42px] px-3.5 rounded-[6px] border-2 text-[13px] font-bold transition-colors cursor-pointer ${
-              billwiseMode
-                ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
-                : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
-            }`}
-            title="Show only pending Tax Invoices and Estimate Memos with Balance Due > 0"
-          >
-            {billwiseMode ? '✓ Billwise Balance' : 'Billwise Balance'}
-          </button>
-          <div className="inline-flex rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] p-0.5 ml-auto">
+          <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 shrink-0">
             {([
               { id: 'ALL', label: 'All' },
-              { id: 'PAKKA_GST', label: 'Tax Invoices' },
-              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memos' },
+              { id: 'PAKKA_GST', label: 'Tax Invoice' },
+              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memo' },
             ] as const).map((opt) => (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setVoucherScope(opt.id)}
-                className={`h-[34px] px-2.5 rounded-[4px] text-xs font-semibold transition-colors cursor-pointer ${
+                className={`h-8 px-2.5 rounded text-[14px] font-bold whitespace-nowrap cursor-pointer ${
                   voucherScope === opt.id
                     ? opt.id === 'PAKKA_GST'
-                      ? 'bg-[#2563EB] text-white'
+                      ? 'bg-blue-600 text-white'
                       : opt.id === 'KACCHA_ESTIMATE'
-                      ? 'bg-[#334155] text-white'
-                      : 'bg-[#0F172A] text-white'
-                    : 'text-[#475569] hover:text-[#0F172A]'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-slate-900 text-white'
+                    : 'text-slate-700 hover:bg-slate-100'
                 }`}
               >
                 {opt.label}
               </button>
             ))}
           </div>
-        </div>
-      </div>
 
-      {/* KPI Cards (incl. Separate Tax Invoice vs Estimate Memo Pending) */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Parties in Area
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {areaSummary.totalParties}
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Billed
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(areaSummary.totalBilledPaise)}
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Paid
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#047857] mt-1">
-            {formatINR(areaSummary.totalPaidPaise)}
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Area Balance Due
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#B45309] mt-1">
-            {formatINR(Math.abs(areaSummary.totalNetBalanceDuePaise))}{' '}
-            <span className="text-xs font-semibold">
-              {areaSummary.totalNetBalanceDuePaise < 0 ? 'Cr' : 'Dr'}
-            </span>
-          </div>
-        </div>
-        <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-blue-950">
-            Tax Invoice Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-            {formatINR(pendingSplit.taxInvoicePendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-blue-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.taxInvoiceBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.taxInvoicePaidPaise)}</span>
-          </div>
-        </div>
-        <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-amber-950">
-            Estimate Memo Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-amber-950 mt-1">
-            {formatINR(pendingSplit.estimateMemoPendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-amber-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.estimateMemoBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.estimateMemoPaidPaise)}</span>
-          </div>
-        </div>
-      </div>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+            <span>OK</span>
+          </button>
 
-      {/* Parties Table OR Billwise Balance Table */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
-        {isLoading ? (
-          <div className="p-4">
-            <SkeletonLoader rows={6} variant="table" />
-          </div>
-        ) : billwiseMode ? (
-          <div className="overflow-x-auto">
-            <div className="px-3 py-2 bg-indigo-50 border-b border-indigo-200 text-[14px] font-semibold text-indigo-950">
-              Area Billwise Balance — Pending Bills Only ({billwiseRows.length})
+          <button
+            type="button"
+            onClick={() => setBillwiseMode((prev) => !prev)}
+            className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+              billwiseMode
+                ? 'bg-indigo-600 text-white border-indigo-700'
+                : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
+            }`}
+          >
+            {billwiseMode ? '✓ Billwise Balance' : 'Billwise Balance'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setGroupedPartyMode((prev) => !prev)}
+            className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+              groupedPartyMode
+                ? 'bg-slate-900 text-white border-slate-950'
+                : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+            }`}
+          >
+            {groupedPartyMode ? '✓ Party-Grouped' : 'Party-Grouped'}
+          </button>
+
+          <button
+            type="button"
+            disabled={billwiseMode ? billwiseRows.length === 0 : areaSummary.rows.length === 0}
+            onClick={() => void handlePrintAreaLedger()}
+            className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Printer className="w-4 h-4 text-blue-600" />
+            <span>Print</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={billwiseMode ? billwiseRows.length === 0 : areaSummary.rows.length === 0}
+            onClick={handleExportAreaPdf}
+            className="h-9 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => router.push('/')}
+            className="ml-auto h-9 px-3 bg-slate-800 hover:bg-slate-900 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+            <span>Close</span>
+          </button>
+        </>
+      }
+      banner={
+        <>
+          {exportMsg && (
+            <div className="px-3 py-1.5 border-b bg-blue-50 border-blue-200 text-blue-800 text-[14px] font-semibold">
+              {exportMsg}
             </div>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-3 w-36">RefNo</th>
-                  <th className="py-2.5 px-3 w-28">Date</th>
-                  <th className="py-2.5 px-3 w-36">Type</th>
-                  <th className="py-2.5 px-3">Customer</th>
-                  <th className="py-2.5 px-3 w-36">Area</th>
-                  <th className="py-2.5 px-3 text-right w-36">Bill Amt (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-36">Paid (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-40">Pending Balance (₹)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-[16px]">
-                {billwiseRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-8 text-center text-[16px] font-medium text-[#64748B]">
-                      No pending Tax Invoices or Estimate Memos matched your area filter.
-                    </td>
-                  </tr>
-                ) : (
-                  billwiseRows.map((row) => (
-                    <tr
-                      key={row.invoiceId}
-                      className={`font-semibold transition-colors ${
-                        !row.isMemo ? 'bg-blue-100/70 hover:bg-blue-100' : 'bg-white hover:bg-amber-50/70'
+          )}
+          {fetchError && (
+            <div className="px-3 py-1.5 border-b bg-red-50 border-red-200 text-red-700 text-[14px] font-semibold">
+              {formatUserError(fetchError).message}
+            </div>
+          )}
+        </>
+      }
+      deleteShortcutHint="Click any party row to open itemized Customer Ledger"
+      taxInvoiceTotalLabel="Tax Invoice Pending"
+      taxInvoiceTotalPaise={pendingSplit.taxInvoicePendingPaise}
+      estimateMemoTotalLabel="Estimate Memo Pending"
+      estimateMemoTotalPaise={pendingSplit.estimateMemoPendingPaise}
+    >
+      {isLoading ? (
+        <div className="p-4">
+          <SkeletonLoader rows={8} variant="table" />
+        </div>
+      ) : groupedPartyMode ? (
+        <PerPartyGroupedLedgerView
+          data={groupedAreaData}
+          onOpenInvoice={(invId) => router.push(`/invoices?invoiceId=${encodeURIComponent(invId)}`)}
+          emptyMessage="No Tax Invoices or Estimate Memos matched your area filter."
+        />
+      ) : billwiseMode ? (
+        <table className="w-full text-left border-collapse">
+          <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+            <tr>
+              <th className="py-1.5 px-2.5 w-32">RefNo</th>
+              <th className="py-1.5 px-2.5 w-24">RefDate</th>
+              <th className="py-1.5 px-2.5 w-36">Type</th>
+              <th className="py-1.5 px-2.5">Customer</th>
+              <th className="py-1.5 px-2.5 w-36">Area</th>
+              <th className="py-1.5 px-2.5 text-right w-32">Bill Amt (₹)</th>
+              <th className="py-1.5 px-2.5 text-right w-36">Paid (₹)</th>
+              <th className="py-1.5 px-2.5 text-right w-36">Pending Balance (₹)</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+            {billwiseRows.length === 0 ? (
+              <tr>
+                <td colSpan={8} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                  No pending Tax Invoices or Estimate Memos matched your area filter.
+                </td>
+              </tr>
+            ) : (
+              billwiseRows.map((row) => (
+                <tr
+                  key={row.invoiceId}
+                  className={`font-semibold transition-colors ${
+                    !row.isMemo ? 'bg-blue-100/85 hover:bg-blue-100' : 'bg-white hover:bg-amber-50/70'
+                  }`}
+                >
+                  <td className="py-1.5 px-2.5 font-mono font-bold">
+                    <button
+                      type="button"
+                      onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
+                      className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                    >
+                      <span>{row.refNo}</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  </td>
+                  <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">{row.dateDDMMYY}</td>
+                  <td className="py-1.5 px-2.5">
+                    <span
+                      className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
+                        row.isMemo ? 'bg-amber-200 text-amber-950' : 'bg-blue-200 text-blue-950'
                       }`}
                     >
-                      <td className="py-2.5 px-3 font-mono font-bold text-[#0F172A]">
-                        <button
-                          type="button"
-                          onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
-                          className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
-                        >
-                          <span>{row.refNo}</span>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </button>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-[15px] text-[#475569]">{row.dateDDMMYY}</td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
-                            row.isMemo ? 'bg-amber-200 text-amber-950' : 'bg-blue-200 text-blue-950'
-                          }`}
-                        >
-                          {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-3 text-[#0F172A]">{row.partyName}</td>
-                      <td className="py-2.5 px-3 text-[14px] text-[#475569]">{row.areaName}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                        {formatINR(row.billAmtPaise)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                        {formatINR(row.paidPaise)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-extrabold text-[#B45309]">
-                        {formatINR(row.pendingBalancePaise)}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-3 w-12 text-center">#</th>
-                  <th className="py-2.5 px-3">Customer / Company Name</th>
-                  <th className="py-2.5 px-3 w-36">Area</th>
-                  <th className="py-2.5 px-3 w-32">Mobile</th>
-                  <th className="py-2.5 px-3 w-32">Salesperson</th>
-                  <th className="py-2.5 px-3 text-right w-32">Opening</th>
-                  <th className="py-2.5 px-3 text-right w-32">Total Billed</th>
-                  <th className="py-2.5 px-3 text-right w-32">Total Paid</th>
-                  <th className="py-2.5 px-3 text-right w-36">Net Balance Due</th>
-                  <th className="py-2.5 px-3 text-right w-28">Ledger</th>
+                      {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
+                    </span>
+                  </td>
+                  <td className="py-1.5 px-2.5">{row.partyName}</td>
+                  <td className="py-1.5 px-2.5 text-[14px] text-slate-700">{row.areaName}</td>
+                  <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(row.billAmtPaise)}</td>
+                  <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">{formatINR(row.paidPaise)}</td>
+                  <td className="py-1.5 px-2.5 text-right font-mono font-extrabold text-amber-900">
+                    {formatINR(row.pendingBalancePaise)}
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                {areaSummary.rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={10} className="py-8 text-center text-sm text-[#64748B]">
-                      No parties matched the selected area(s).
-                    </td>
-                  </tr>
-                ) : (
-                  areaSummary.rows.map((row, idx) => (
-                    <tr
-                      key={row.partyId}
-                      onClick={() => router.push(`/ledgers/customer?partyId=${encodeURIComponent(row.partyId)}`)}
-                      className="hover:bg-[#F8FAFC] cursor-pointer transition-colors"
-                    >
-                      <td className="py-2 px-3 text-center font-mono text-xs text-[#64748B]">
-                        {idx + 1}
-                      </td>
-                      <td className="py-2 px-3 font-semibold text-[#0F172A]">
-                        {row.partyName}
-                      </td>
-                      <td className="py-2 px-3 text-xs font-medium text-[#2563EB]">
-                        {row.areaName}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-xs text-[#475569]">
-                        {row.phone || '—'}
-                      </td>
-                      <td className="py-2 px-3 text-xs text-[#475569]">
-                        {row.salespersonName}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-xs text-[#475569]">
-                        {formatINR(Math.abs(row.openingBalancePaise))}{' '}
-                        {row.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
-                        {formatINR(row.totalBilledPaise)}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
-                        {formatINR(row.totalPaidPaise)}
-                      </td>
-                      <td
-                        className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${
-                          row.netBalanceDuePaise > 0
-                            ? 'text-[#B45309]'
-                            : row.netBalanceDuePaise < 0
-                            ? 'text-[#047857]'
-                            : 'text-[#64748B]'
-                        }`}
-                      >
-                        {formatINR(Math.abs(row.netBalanceDuePaise))}{' '}
-                        <span className="text-[11px] font-semibold">
-                          {row.netBalanceDuePaise < 0 ? 'Cr' : 'Dr'}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB]">
-                          <span>Statement</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
-
-                {areaSummary.rows.length > 0 && (
-                  <tr className="bg-[#F8FAFC] border-t-2 border-[#E2E8F0] font-bold">
-                    <td colSpan={5} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
-                      Area Grand Totals ({areaSummary.totalParties} Parties)
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-xs text-[#475569]">
-                      {formatINR(Math.abs(areaSummary.totalOpeningPaise))}{' '}
-                      {areaSummary.totalOpeningPaise < 0 ? 'Cr' : 'Dr'}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                      {formatINR(areaSummary.totalBilledPaise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                      {formatINR(areaSummary.totalPaidPaise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#B45309]">
-                      {formatINR(Math.abs(areaSummary.totalNetBalanceDuePaise))}{' '}
-                      {areaSummary.totalNetBalanceDuePaise < 0 ? 'Cr' : 'Dr'}
-                    </td>
-                    <td />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </div>
+              ))
+            )}
+          </tbody>
+        </table>
+      ) : (
+        <table className="w-full text-left border-collapse">
+          <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+            <tr>
+              <th className="py-1.5 px-2.5 w-12 text-center">#</th>
+              <th className="py-1.5 px-2.5">Customer / Company Name</th>
+              <th className="py-1.5 px-2.5 w-36">Area</th>
+              <th className="py-1.5 px-2.5 w-32">Mobile</th>
+              <th className="py-1.5 px-2.5 w-32">Salesperson</th>
+              <th className="py-1.5 px-2.5 text-right w-32">Opening</th>
+              <th className="py-1.5 px-2.5 text-right w-32">Total Billed</th>
+              <th className="py-1.5 px-2.5 text-right w-32">Total Paid</th>
+              <th className="py-1.5 px-2.5 text-right w-36">Net Balance Due</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+            {areaSummary.rows.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                  No parties matched the selected area(s).
+                </td>
+              </tr>
+            ) : (
+              areaSummary.rows.map((row, idx) => (
+                <tr
+                  key={row.partyId}
+                  onClick={() => router.push(`/ledgers/customer?partyId=${encodeURIComponent(row.partyId)}`)}
+                  className="hover:bg-amber-50/70 cursor-pointer font-semibold"
+                >
+                  <td className="py-1.5 px-2.5 text-center font-mono text-[14px] text-slate-500">{idx + 1}</td>
+                  <td className="py-1.5 px-2.5 font-bold text-blue-700 hover:underline">{row.partyName}</td>
+                  <td className="py-1.5 px-2.5 text-[15px] text-slate-700">{row.areaName}</td>
+                  <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">{row.phone || '—'}</td>
+                  <td className="py-1.5 px-2.5 text-[15px] text-slate-700">{row.salespersonName}</td>
+                  <td className="py-1.5 px-2.5 text-right font-mono text-[15px] text-slate-700">
+                    {formatINR(Math.abs(row.openingBalancePaise))} {row.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
+                  </td>
+                  <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(row.totalBilledPaise)}</td>
+                  <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">{formatINR(row.totalPaidPaise)}</td>
+                  <td
+                    className={`py-1.5 px-2.5 text-right font-mono font-bold ${
+                      row.netBalanceDuePaise > 0
+                        ? 'text-amber-800'
+                        : row.netBalanceDuePaise < 0
+                          ? 'text-emerald-800'
+                          : 'text-slate-600'
+                    }`}
+                  >
+                    {formatINR(Math.abs(row.netBalanceDuePaise))} {row.netBalanceDuePaise < 0 ? 'Cr' : 'Dr'}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      )}
+    </HighDensityLedgerShell>
   );
 }
 

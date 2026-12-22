@@ -1,18 +1,15 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  BookOpen,
-  Calendar,
   Download,
   ExternalLink,
   MessageCircle,
   Printer,
   RefreshCw,
-  Trash2,
-  UserCheck,
+  X,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useTenantConfig } from '@/context/TenantConfigContext';
@@ -32,6 +29,7 @@ import {
 } from '@/lib/offline-store';
 import {
   buildBillwiseBalanceRows,
+  buildPerPartyGroupedLedger,
   computeCustomerLedgerStatement,
   computeSeparateVoucherPendingTotals,
   formatLedgerDateDDMMYY,
@@ -41,6 +39,10 @@ import {
   type LedgerPartyInput,
   type LedgerPaymentInput,
 } from '@/lib/ledger-utils';
+import PerPartyGroupedLedgerView, {
+  buildPerPartyGroupedExportConfig,
+} from '@/components/ledgers/PerPartyGroupedLedgerView';
+import HighDensityLedgerShell from '@/components/ledgers/HighDensityLedgerShell';
 import MemoPinModal from '@/components/MemoPinModal';
 import { printCustomerLedgerStatement } from '@/lib/print-dispatcher';
 import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
@@ -78,11 +80,21 @@ function CustomerLedgerContent() {
   const [toDate, setToDate] = useState<string>('');
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
   const [billwiseMode, setBillwiseMode] = useState(false);
+  const [groupedPartyMode, setGroupedPartyMode] = useState(false);
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isSendingWa, setIsSendingWa] = useState(false);
   const [focusedRowIdx, setFocusedRowIdx] = useState<number>(0);
   const [selectedMemoIds, setSelectedMemoIds] = useState<Set<string>>(() => new Set());
   const [deletePinOpen, setDeletePinOpen] = useState(false);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!tableScrollRef.current) return;
+    const el = tableScrollRef.current.querySelector(
+      `[data-ledger-row-idx="${focusedRowIdx}"]`
+    ) as HTMLElement | null;
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }, [focusedRowIdx, billwiseMode, selectedPartyIds]);
 
   const showBanner = (message: string, type: 'success' | 'error' = 'success') => {
     setActionBanner({ message, type });
@@ -326,6 +338,19 @@ function CustomerLedgerContent() {
       voucherScope,
     });
   }, [allInvoices, parties, selectedParties, fromDate, toDate, voucherScope]);
+
+  const groupedLedgerData = useMemo(() => {
+    const allowedPartyIds = new Set(selectedParties.map((p) => p.id));
+    return buildPerPartyGroupedLedger({
+      invoices: allInvoices,
+      parties,
+      allowedPartyIds,
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+      voucherScope,
+      billwiseOnly: billwiseMode,
+    });
+  }, [allInvoices, parties, selectedParties, fromDate, toDate, voucherScope, billwiseMode]);
 
   const isDeletableMemoRow = useCallback((row?: CustomerLedgerTxRow | null): boolean => {
     return Boolean(row && row.invoiceId && row.voucherType === 'ESTIMATE_MEMO' && !row.isConvertedMemo);
@@ -600,7 +625,27 @@ function CustomerLedgerContent() {
     };
   };
 
+  const useGroupedPartyRender = groupedPartyMode || (billwiseMode && !selectedParty);
+
   const handlePrintStatement = async () => {
+    if (useGroupedPartyRender) {
+      const cfg = buildPerPartyGroupedExportConfig({
+        storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+        title: billwiseMode
+          ? 'Customer Billwise Balance (Party-Grouped)'
+          : 'Customer Ledger — Party-Grouped (Tax + Memo)',
+        subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+        filterSummary:
+          selectedPartyIds.length === 0
+            ? `All Customers (${selectedParties.length})`
+            : selectedParties.map((p) => p.name).join(', '),
+        filename: `Customer_Grouped_Ledger_${getTodayISO()}`,
+        data: groupedLedgerData,
+      });
+      const res = await printLedgerOrReportTable(cfg, 'A5');
+      if (!res.ok) showBanner(res.error || 'Could not print grouped customer ledger.', 'error');
+      return;
+    }
     if (billwiseMode) {
       const res = await printLedgerOrReportTable(buildBillwiseExportConfig(), 'A5');
       if (!res.ok) showBanner(res.error || 'Could not print billwise balance.', 'error');
@@ -616,6 +661,24 @@ function CustomerLedgerContent() {
   };
 
   const handleExportPdf = () => {
+    if (useGroupedPartyRender) {
+      const cfg = buildPerPartyGroupedExportConfig({
+        storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+        title: billwiseMode
+          ? 'Customer Billwise Balance (Party-Grouped)'
+          : 'Customer Ledger — Party-Grouped (Tax + Memo)',
+        subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+        filterSummary:
+          selectedPartyIds.length === 0
+            ? `All Customers (${selectedParties.length})`
+            : selectedParties.map((p) => p.name).join(', '),
+        filename: `Customer_Grouped_Ledger_${getTodayISO()}`,
+        data: groupedLedgerData,
+      });
+      exportLedgerOrReportPdf(cfg);
+      showBanner(`Downloaded Party-Grouped Customer Ledger PDF (${groupedLedgerData.groups.length} parties).`);
+      return;
+    }
     if (billwiseMode) {
       exportLedgerOrReportPdf(buildBillwiseExportConfig());
       showBanner(`Downloaded Billwise Balance PDF (${billwiseRows.length} pending bills).`);
@@ -700,574 +763,542 @@ function CustomerLedgerContent() {
     }
   };
 
+  const selectedPartyRaw = useMemo(
+    () =>
+      selectedParty
+        ? ledgerDataset?.rawParties.find((rp) => rp.id === selectedParty.id) || null
+        : null,
+    [selectedParty, ledgerDataset?.rawParties]
+  );
+
+  const selectedAddressText = selectedPartyRaw
+    ? [
+        selectedPartyRaw.office_address,
+        selectedPartyRaw.billing_address,
+        selectedPartyRaw.address_line1,
+        selectedPartyRaw.city,
+        selectedPartyRaw.state,
+      ]
+        .filter(Boolean)
+        .join(', ')
+    : '';
+
   return (
-    <div className="w-full min-h-[calc(100vh-56px)] bg-[#F8FAFC] text-[#0F172A] px-4 lg:px-6 py-4 space-y-4">
-      {/* Header Row */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-[6px] bg-[#EFF6FF] border border-blue-200 flex items-center justify-center shrink-0">
-            <BookOpen className="w-5 h-5 text-[#2563EB]" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[18px] font-bold text-[#0F172A] tracking-tight truncate">
-              Customer Ledger
-            </h1>
-            <p className="text-[12px] text-[#64748B]">
-              Opening Balance, Estimate Memos (incl. converted), Tax Invoices, Receipts &amp; Running Balance
-            </p>
-          </div>
-        </div>
+    <>
+      <HighDensityLedgerShell
+        tableScrollRef={tableScrollRef}
+        band1Left={
+          <>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Party</span>
+              <div className="flex-1 min-w-0">
+                <MultiSelectFilter
+                  compact
+                  hideChips
+                  label="Customers"
+                  allLabel={`All Customers (${parties.length})`}
+                  options={partyMultiOptions}
+                  selectedValues={selectedPartyIds}
+                  onChange={setSelectedPartyIds}
+                  placeholder="Search customer name or area..."
+                />
+              </div>
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="h-10 px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Refresh</span>
-          </button>
-          <button
-            type="button"
-            disabled={selectedParties.length === 0}
-            onClick={() => void handlePrintStatement()}
-            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>Print</span>
-          </button>
-          <button
-            type="button"
-            disabled={selectedParties.length === 0}
-            onClick={handleExportPdf}
-            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export PDF</span>
-          </button>
-          <button
-            type="button"
-            disabled={!selectedParty || isSendingWa}
-            onClick={() => void handleWhatsAppStatement()}
-            className="h-10 px-4 bg-[#047857] hover:bg-emerald-800 text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            <MessageCircle className="w-3.5 h-3.5" />
-            <span>{isSendingWa ? 'Sending...' : 'WhatsApp PDF'}</span>
-          </button>
-        </div>
-      </div>
+            {selectedParty ? (
+              <div className="flex items-center gap-2 h-8">
+                <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Address</span>
+                <div
+                  className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-semibold text-slate-900 truncate"
+                  title={selectedAddressText || selectedParty.area_name || '—'}
+                >
+                  <span className="truncate">{selectedAddressText || selectedParty.area_name || '—'}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 h-8">
+                <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Selected</span>
+                <div className="flex-1 min-w-0 h-8 flex items-center gap-1 flex-nowrap overflow-x-auto">
+                  {selectedPartyIds.length === 0 ? (
+                    <span className="text-[14px] font-semibold text-slate-600">
+                      Showing all {parties.length} customers
+                    </span>
+                  ) : (
+                    <>
+                      {selectedParties.map((p) => (
+                        <span
+                          key={p.id}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 border border-blue-300 text-blue-900 text-[13px] font-bold shrink-0"
+                        >
+                          <span className="truncate max-w-[130px]">{p.name}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPartyIds((prev) => prev.filter((id) => id !== p.id))
+                            }
+                            className="hover:text-rose-700 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPartyIds([])}
+                        className="text-[13px] font-bold text-rose-700 hover:underline shrink-0 ml-1 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
 
-      {actionBanner && (
-        <div
-          className={`px-4 py-2.5 rounded-[6px] border text-xs font-medium ${
-            actionBanner.type === 'error'
-              ? 'bg-[#FEF2F2] border-red-200 text-[#B91C1C]'
-              : 'bg-[#ECFDF5] border-emerald-200 text-[#047857]'
-          }`}
-        >
-          {actionBanner.message}
-        </div>
-      )}
-
-      {fetchError && (
-        <div className="px-4 py-2.5 rounded-[6px] border bg-[#FEF2F2] border-red-200 text-[#B91C1C] text-xs font-medium">
-          {formatUserError(fetchError).message}
-        </div>
-      )}
-
-      {/* Filter Toolbar */}
-      <div className="bg-amber-100 border-2 border-amber-300 rounded-xl p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-5 space-y-1">
-          <label className="block text-[15px] font-bold text-slate-900">
-            Select Customers ({parties.length} Total)
-          </label>
-          <MultiSelectFilter
-            label="Customers"
-            allLabel="All Customers"
-            options={partyMultiOptions}
-            selectedValues={selectedPartyIds}
-            onChange={setSelectedPartyIds}
-            placeholder="Search customer name or area..."
-          />
-        </div>
-
-        <div className="md:col-span-3 space-y-1">
-          <label className="block text-[13px] font-bold uppercase tracking-wider text-[#475569]">
-            Voucher Scope
-          </label>
-          <div className="inline-flex w-full rounded-[6px] border border-[#CBD5E1] bg-[#F8FAFC] p-0.5">
-            {([
-              { id: 'ALL', label: 'All' },
-              { id: 'PAKKA_GST', label: 'Tax Invoices' },
-              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memos' },
-            ] as const).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setVoucherScope(opt.id)}
-                className={`flex-1 h-[38px] px-2 rounded-[4px] text-[13px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                  voucherScope === opt.id
-                    ? opt.id === 'PAKKA_GST'
-                      ? 'bg-[#2563EB] text-white'
-                      : opt.id === 'KACCHA_ESTIMATE'
-                      ? 'bg-[#334155] text-white'
-                      : 'bg-[#0F172A] text-white'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Area</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center justify-between gap-2 text-[15px] font-semibold text-slate-900 truncate">
+                <span className="truncate">
+                  {selectedParty
+                    ? selectedParty.area_name || 'Unassigned'
+                    : `${selectedParties.length} of ${parties.length} Parties`}
+                </span>
+                {selectedParty?.salesperson_name && (
+                  <span className="text-[13px] font-bold text-blue-800 shrink-0">
+                    Rep: {selectedParty.salesperson_name}
+                  </span>
+                )}
+              </div>
+            </div>
+          </>
+        }
+        band1Middle={
+          <>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-14 shrink-0 text-[14px] font-bold text-slate-700">GSTIN</span>
+              <div
+                className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-mono font-bold text-slate-900 truncate"
+                title={selectedPartyRaw?.gstin || ''}
               >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
+                {selectedParty ? selectedPartyRaw?.gstin || 'Unregistered' : `${selectedParties.length} Parties`}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-14 shrink-0 text-[14px] font-bold text-slate-700">Phone</span>
+              <div
+                className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-mono font-semibold text-slate-900 truncate"
+                title={selectedParty?.whatsapp_no || selectedParty?.phone || ''}
+              >
+                {selectedParty ? selectedParty.whatsapp_no || selectedParty.phone || '—' : '—'}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-14 shrink-0 text-[14px] font-bold text-slate-700">Type</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-semibold text-slate-900 truncate">
+                {selectedParty
+                  ? (selectedParty as any).is_system_cash || /^cash$/i.test(selectedParty.name)
+                    ? 'Counter Cash'
+                    : 'B2B / Retail Party'
+                  : 'Multi-Party'}
+              </div>
+            </div>
+          </>
+        }
+        summaryRows={[
+          {
+            label: 'Opening',
+            value: `${formatINR(Math.abs(activeTotals.openingBalancePaise))} ${activeTotals.openingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+          },
+          {
+            label: 'Debit',
+            value: formatINR(activeTotals.totalDebitsPaise),
+          },
+          {
+            label: 'Credit',
+            value: formatINR(activeTotals.totalCreditsPaise),
+            toneClass: 'text-emerald-800',
+          },
+          {
+            label: 'Closing',
+            value: `${formatINR(Math.abs(activeTotals.closingBalancePaise))} ${activeTotals.closingBalancePaise < 0 ? 'Cr' : 'Dr'}`,
+            toneClass:
+              activeTotals.closingBalancePaise > 0
+                ? 'text-amber-900'
+                : activeTotals.closingBalancePaise < 0
+                  ? 'text-emerald-800'
+                  : 'text-slate-900',
+          },
+        ]}
+        filterBar={
+          <>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">From</span>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => setFromDate(e.target.value)}
+                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">To</span>
+              <input
+                type="date"
+                value={toDate}
+                onChange={(e) => setToDate(e.target.value)}
+                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              />
+            </div>
 
-        <div className="md:col-span-4 grid grid-cols-2 gap-2">
-          <div className="space-y-1">
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-              From Date
-            </label>
-            <input
-              type="date"
-              value={fromDate}
-              onChange={(e) => setFromDate(e.target.value)}
-              className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-              To Date
-            </label>
-            <input
-              type="date"
-              value={toDate}
-              onChange={(e) => setToDate(e.target.value)}
-              className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-            />
-          </div>
-        </div>
+            <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 shrink-0">
+              {([
+                { id: 'ALL', label: 'All' },
+                { id: 'PAKKA_GST', label: 'Tax Invoice' },
+                { id: 'KACCHA_ESTIMATE', label: 'Estimate Memo' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVoucherScope(opt.id)}
+                  className={`h-8 px-2.5 rounded text-[14px] font-bold whitespace-nowrap cursor-pointer ${
+                    voucherScope === opt.id
+                      ? opt.id === 'PAKKA_GST'
+                        ? 'bg-blue-600 text-white'
+                        : opt.id === 'KACCHA_ESTIMATE'
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-slate-900 text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="md:col-span-12 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#E2E8F0] text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Calendar className="w-3.5 h-3.5 text-[#64748B]" />
             <button
               type="button"
-              onClick={() => {
-                setFromDate('');
-                setToDate('');
-              }}
-              className={`h-7 px-2.5 rounded border text-[11px] font-semibold cursor-pointer ${
-                !fromDate && !toDate
-                  ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                  : 'bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9]'
-              }`}
+              onClick={() => void refetch()}
+              className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              All Dates
+              <RefreshCw className="w-4 h-4" />
+              <span>OK</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFromDate(getFyStartISO());
-                setToDate(getTodayISO());
-              }}
-              className="h-7 px-2.5 rounded border bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9] text-[11px] font-semibold cursor-pointer"
-            >
-              This FY
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const d = new Date();
-                d.setDate(d.getDate() - 30);
-                setFromDate(
-                  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-                );
-                setToDate(getTodayISO());
-              }}
-              className="h-7 px-2.5 rounded border bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9] text-[11px] font-semibold cursor-pointer"
-            >
-              Last 30 Days
-            </button>
+
             <button
               type="button"
               onClick={() => setBillwiseMode((prev) => !prev)}
-              className={`h-8 px-3.5 rounded-[6px] border-2 text-[13px] font-bold transition-colors cursor-pointer ml-2 ${
+              className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
                 billwiseMode
-                  ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                  ? 'bg-indigo-600 text-white border-indigo-700'
                   : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
               }`}
-              title="Show only pending Tax Invoices and Estimate Memos with Balance Due > 0"
             >
-              {billwiseMode ? '✓ Billwise Balance (Pending Only)' : 'Billwise Balance'}
+              {billwiseMode ? '✓ Billwise Balance' : 'Billwise Balance'}
             </button>
-          </div>
 
-          {selectedParty && (
-            <div className="flex flex-wrap items-center gap-3 text-[#475569]">
-              {selectedParty.area_name && (
-                <span>
-                  Area: <strong className="text-[#0F172A]">{selectedParty.area_name}</strong>
-                </span>
-              )}
-              {(selectedParty.whatsapp_no || selectedParty.phone) && (
-                <span>
-                  Mobile:{' '}
-                  <strong className="font-mono text-[#0F172A]">
-                    {selectedParty.whatsapp_no || selectedParty.phone}
-                  </strong>
-                </span>
-              )}
-              {selectedParty.salesperson_name && (
-                <span className="inline-flex items-center gap-1">
-                  <UserCheck className="w-3.5 h-3.5 text-[#2563EB]" />
-                  <span>{selectedParty.salesperson_name}</span>
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={() => setGroupedPartyMode((prev) => !prev)}
+              className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                groupedPartyMode
+                  ? 'bg-slate-900 text-white border-slate-950'
+                  : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              {groupedPartyMode ? '✓ Party-Grouped' : 'Party-Grouped'}
+            </button>
 
-      {/* KPI Cards (incl. Separate Tax Invoice vs Estimate Memo Pending) */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Opening Balance
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(Math.abs(activeTotals.openingBalancePaise))}{' '}
-            <span className="text-xs font-semibold text-[#64748B]">
-              {activeTotals.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
-            </span>
-          </div>
-        </div>
+            <button
+              type="button"
+              disabled={selectedParties.length === 0}
+              onClick={() => void handlePrintStatement()}
+              className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Printer className="w-4 h-4 text-blue-600" />
+              <span>Print</span>
+            </button>
 
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Debits (Billed)
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(activeTotals.totalDebitsPaise)}
-          </div>
-        </div>
+            <button
+              type="button"
+              disabled={selectedParties.length === 0}
+              onClick={handleExportPdf}
+              className="h-9 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>PDF</span>
+            </button>
 
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Credits (Paid)
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#047857] mt-1">
-            {formatINR(activeTotals.totalCreditsPaise)}
-          </div>
-        </div>
+            <button
+              type="button"
+              disabled={!selectedParty || isSendingWa}
+              onClick={() => void handleWhatsAppStatement()}
+              className="h-9 px-3 bg-emerald-700 hover:bg-emerald-800 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>{isSendingWa ? '...' : 'WA'}</span>
+            </button>
 
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Closing Balance
-          </div>
-          <div
-            className={`text-[18px] font-bold font-mono tabular-nums mt-1 ${
-              activeTotals.closingBalancePaise > 0
-                ? 'text-[#B45309]'
-                : activeTotals.closingBalancePaise < 0
-                ? 'text-[#047857]'
-                : 'text-[#0F172A]'
-            }`}
-          >
-            {formatINR(Math.abs(activeTotals.closingBalancePaise))}{' '}
-            <span className="text-xs font-semibold">
-              {activeTotals.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
-            </span>
-          </div>
-        </div>
-
-        <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-blue-950">
-            Tax Invoice Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-            {formatINR(pendingSplit.taxInvoicePendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-blue-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.taxInvoiceBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.taxInvoicePaidPaise)}</span>
-          </div>
-        </div>
-
-        <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-amber-950">
-            Estimate Memo Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-amber-950 mt-1">
-            {formatINR(pendingSplit.estimateMemoPendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-amber-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.estimateMemoBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.estimateMemoPaidPaise)}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Statement Ledger Table (Billwise Balance OR 1 customer itemized statement OR multi-customer summary) */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => router.push('/')}
+              className="ml-auto h-9 px-3 bg-slate-800 hover:bg-slate-900 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+              <span>Close</span>
+            </button>
+          </>
+        }
+        banner={
+          <>
+            {actionBanner && (
+              <div
+                className={`px-3 py-1.5 border-b text-[14px] font-semibold ${
+                  actionBanner.type === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                }`}
+              >
+                {actionBanner.message}
+              </div>
+            )}
+            {fetchError && (
+              <div className="px-3 py-1.5 border-b bg-red-50 border-red-200 text-red-700 text-[14px] font-semibold">
+                {formatUserError(fetchError).message}
+              </div>
+            )}
+          </>
+        }
+        selectedDeleteCount={selectedMemoIds.size}
+        onDeleteSelected={() => setDeletePinOpen(true)}
+        taxInvoiceTotalLabel="Tax Invoice Pending"
+        taxInvoiceTotalPaise={pendingSplit.taxInvoicePendingPaise}
+        estimateMemoTotalLabel="Estimate Memo Pending"
+        estimateMemoTotalPaise={pendingSplit.estimateMemoPendingPaise}
+      >
         {isLoading ? (
           <div className="p-4">
-            <SkeletonLoader rows={6} variant="table" />
+            <SkeletonLoader rows={8} variant="table" />
           </div>
+        ) : useGroupedPartyRender ? (
+          <PerPartyGroupedLedgerView
+            data={groupedLedgerData}
+            onOpenInvoice={(invId) => router.push(`/invoices?invoiceId=${encodeURIComponent(invId)}`)}
+            selectedMemoIds={selectedMemoIds}
+            onToggleMemo={(invId) => {
+              setSelectedMemoIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(invId)) next.delete(invId);
+                else next.add(invId);
+                return next;
+              });
+            }}
+            onDeleteSelected={() => setDeletePinOpen(true)}
+            emptyMessage="No Tax Invoices or Estimate Memos matched your filter."
+          />
         ) : billwiseMode ? (
-          <div className="overflow-x-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-indigo-50 border-b border-indigo-200 text-xs">
-              <div className="text-indigo-950 font-semibold text-[14px]">
-                Billwise Balance — Pending Invoices &amp; Memos ({billwiseRows.length}) &bull;{' '}
-                <span className="text-xs font-medium text-indigo-800">
-                  ↑/↓ Navigate &bull; F3 Toggle Memo &bull; F1 Select All Memos &bull; Del Delete Selected
-                </span>
-              </div>
-              {selectedMemoIds.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setDeletePinOpen(true)}
-                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Selected ({selectedMemoIds.size})</span>
-                </button>
-              )}
-            </div>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-2 w-10 text-center">Sel</th>
-                  <th className="py-2.5 px-3 w-36">RefNo</th>
-                  <th className="py-2.5 px-3 w-28">Date</th>
-                  <th className="py-2.5 px-3 w-36">Type</th>
-                  {!selectedParty && <th className="py-2.5 px-3">Customer</th>}
-                  <th className="py-2.5 px-3 text-right w-36">Bill Amt (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-36">Paid / Adjusted (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-40">Pending Balance (₹)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-[16px]">
-                {billwiseRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={selectedParty ? 7 : 8} className="py-8 text-center text-[16px] font-medium text-[#64748B]">
-                      No pending Tax Invoices or Estimate Memos matched your filter.
-                    </td>
-                  </tr>
-                ) : (
-                  billwiseRows.map((row, rowIdx) => {
-                    const isSelected = row.isMemo && selectedMemoIds.has(row.invoiceId);
-                    const isFocused = rowIdx === focusedRowIdx;
-                    return (
-                      <tr
-                        key={row.invoiceId}
-                        onClick={() => setFocusedRowIdx(rowIdx)}
-                        className={`transition-colors font-semibold ${
-                          isSelected
-                            ? 'bg-rose-100'
-                            : !row.isMemo
-                              ? 'bg-blue-100/70 hover:bg-blue-100'
-                              : 'bg-white hover:bg-amber-50/70'
-                        } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
-                      >
-                        <td className="py-2.5 px-2 text-center">
-                          {row.isMemo ? (
-                            <input
-                              type="checkbox"
-                              checked={isSelected}
-                              onChange={() => {
-                                setFocusedRowIdx(rowIdx);
-                                setSelectedMemoIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(row.invoiceId)) next.delete(row.invoiceId);
-                                  else next.add(row.invoiceId);
-                                  return next;
-                                });
-                              }}
-                              className="w-4 h-4 accent-[#DC2626] cursor-pointer"
-                            />
-                          ) : (
-                            <span className="text-xs text-[#CBD5E1]">—</span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono font-bold text-[#0F172A]">
-                          <button
-                            type="button"
-                            onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
-                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
-                          >
-                            <span>{row.refNo}</span>
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-[15px] text-[#475569]">
-                          {row.dateDDMMYY}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
-                              row.isMemo
-                                ? 'bg-amber-200 text-amber-950'
-                                : 'bg-blue-200 text-blue-950'
-                            }`}
-                          >
-                            {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
-                          </span>
-                        </td>
-                        {!selectedParty && (
-                          <td className="py-2.5 px-3 text-[#0F172A]">{row.partyName}</td>
-                        )}
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                          {formatINR(row.billAmtPaise)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                          {formatINR(row.paidPaise)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-extrabold text-[#B45309]">
-                          {formatINR(row.pendingBalancePaise)}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        ) : !selectedParty ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
-                  <th className="py-2.5 px-3 w-12 text-center">#</th>
-                  <th className="py-2.5 px-3">Customer / Party Name</th>
-                  <th className="py-2.5 px-3 w-40">Area</th>
-                  <th className="py-2.5 px-3 text-right w-32">Opening</th>
-                  <th className="py-2.5 px-3 text-right w-32">Debits (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-32">Credits (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-36">Closing Balance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                {multiPartySummary.rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="py-8 text-center text-sm text-[#64748B]">
-                      No customers matched your selection.
-                    </td>
-                  </tr>
-                ) : (
-                  multiPartySummary.rows.map((r, idx) => (
-                    <tr
-                      key={r.party.id}
-                      onClick={() => setSelectedPartyIds([r.party.id])}
-                      className="hover:bg-[#F8FAFC] cursor-pointer transition-colors"
-                    >
-                      <td className="py-2 px-3 text-center font-mono text-xs text-[#64748B]">{idx + 1}</td>
-                      <td className="py-2 px-3 font-semibold text-[#2563EB] hover:underline">
-                        {r.party.name}
-                      </td>
-                      <td className="py-2 px-3 text-xs text-[#475569]">{r.party.area_name || '—'}</td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-xs text-[#475569]">
-                        {formatINR(Math.abs(r.openingBalancePaise))} {r.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
-                        {formatINR(r.totalDebitsPaise)}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
-                        {formatINR(r.totalCreditsPaise)}
-                      </td>
-                      <td
-                        className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${
-                          r.closingBalancePaise > 0
-                            ? 'text-[#B45309]'
-                            : r.closingBalancePaise < 0
-                            ? 'text-[#047857]'
-                            : 'text-[#64748B]'
-                        }`}
-                      >
-                        {formatINR(Math.abs(r.closingBalancePaise))} {r.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs">
-              <div className="text-[#475569] font-medium">
-                <span className="font-semibold text-[#0F172A]">Keyboard:</span>{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">↑/↓</kbd> Navigate &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F3</kbd> Toggle Memo &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F1</kbd> Select All Memos &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">Del</kbd> Delete Selected
-              </div>
-              {selectedMemoIds.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setDeletePinOpen(true)}
-                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Selected ({selectedMemoIds.size})</span>
-                </button>
-              )}
-            </div>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-2 w-10 text-center">Sel</th>
-                  <th className="py-2.5 px-3 w-28">Date</th>
-                  <th className="py-2.5 px-3 w-36">Doc #</th>
-                  <th className="py-2.5 px-3">Particulars</th>
-                  <th className="py-2.5 px-3 text-right w-32">Debit (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-32">Credit (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-36">Running Balance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                <tr className="bg-[#F8FAFC]/70 text-xs">
-                  <td className="py-2 px-2 text-center text-[#94A3B8]">—</td>
-                  <td className="py-2 px-3 font-mono text-[#64748B]">{fromDate || 'Opening'}</td>
-                  <td className="py-2 px-3 font-mono font-semibold text-[#475569]">B/F</td>
-                  <td className="py-2 px-3 font-semibold text-[#0F172A]">Opening Balance</td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums text-[#64748B]">—</td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums text-[#64748B]">—</td>
-                  <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-[#0F172A]">
-                    {formatINR(Math.abs(statement.openingBalancePaise))}{' '}
-                    <span className="text-[11px] font-normal text-[#64748B]">
-                      {statement.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
-                    </span>
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+              <tr>
+                <th className="py-1.5 px-2 w-10 text-center">Chk</th>
+                <th className="py-1.5 px-2.5 w-32">RefNo</th>
+                <th className="py-1.5 px-2.5 w-24">RefDate</th>
+                <th className="py-1.5 px-2.5 w-36">Type</th>
+                {!selectedParty && <th className="py-1.5 px-2.5">Party</th>}
+                <th className="py-1.5 px-2.5 text-right w-32">Bill Amt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-36">Paid / Adjusted (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-36">Pending Balance (₹)</th>
+                <th className="py-1.5 px-2.5 w-36">Remarks</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+              {billwiseRows.length === 0 ? (
+                <tr>
+                  <td colSpan={selectedParty ? 8 : 9} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                    No pending Tax Invoices or Estimate Memos matched your filter.
                   </td>
                 </tr>
-
-                {statement.rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="py-8 text-center text-sm text-[#64748B]">
-                      No transactions in this period for {selectedParty.name}.
+              ) : (
+                billwiseRows.map((row, rowIdx) => {
+                  const isSelected = row.isMemo && selectedMemoIds.has(row.invoiceId);
+                  const isFocused = rowIdx === focusedRowIdx;
+                  return (
+                    <tr
+                      key={row.invoiceId}
+                      data-ledger-row-idx={rowIdx}
+                      onClick={() => setFocusedRowIdx(rowIdx)}
+                      className={`font-semibold transition-colors ${
+                        isSelected
+                          ? 'bg-rose-100'
+                          : !row.isMemo
+                            ? 'bg-blue-100/85 hover:bg-blue-100'
+                            : 'bg-white hover:bg-amber-50/70'
+                      } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
+                    >
+                      <td className="py-1.5 px-2 text-center">
+                        {row.isMemo ? (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => {
+                              setFocusedRowIdx(rowIdx);
+                              setSelectedMemoIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.invoiceId)) next.delete(row.invoiceId);
+                                else next.add(row.invoiceId);
+                                return next;
+                              });
+                            }}
+                            className="w-4 h-4 accent-[#DC2626] cursor-pointer"
+                          />
+                        ) : (
+                          <span className="text-xs text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono font-bold">
+                        <button
+                          type="button"
+                          onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
+                          className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                        >
+                          <span>{row.refNo}</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">{row.dateDDMMYY}</td>
+                      <td className="py-1.5 px-2.5">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
+                            row.isMemo ? 'bg-amber-200 text-amber-950' : 'bg-blue-200 text-blue-950'
+                          }`}
+                        >
+                          {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
+                        </span>
+                      </td>
+                      {!selectedParty && <td className="py-1.5 px-2.5">{row.partyName}</td>}
+                      <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(row.billAmtPaise)}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">{formatINR(row.paidPaise)}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-extrabold text-amber-900">
+                        {formatINR(row.pendingBalancePaise)}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-[14px] text-slate-600">—</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        ) : !selectedParty ? (
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+              <tr>
+                <th className="py-1.5 px-2.5 w-12 text-center">#</th>
+                <th className="py-1.5 px-2.5">Customer / Party Name</th>
+                <th className="py-1.5 px-2.5 w-40">Area</th>
+                <th className="py-1.5 px-2.5 text-right w-32">Opening</th>
+                <th className="py-1.5 px-2.5 text-right w-32">DebitAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-32">CreditAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-36">Closing Balance</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+              {multiPartySummary.rows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                    No customers matched your selection.
+                  </td>
+                </tr>
+              ) : (
+                multiPartySummary.rows.map((r, idx) => (
+                  <tr
+                    key={r.party.id}
+                    onClick={() => setSelectedPartyIds([r.party.id])}
+                    className="hover:bg-amber-50/70 cursor-pointer font-semibold"
+                  >
+                    <td className="py-1.5 px-2.5 text-center font-mono text-[14px] text-slate-500">{idx + 1}</td>
+                    <td className="py-1.5 px-2.5 font-bold text-blue-700 hover:underline">{r.party.name}</td>
+                    <td className="py-1.5 px-2.5 text-[15px] text-slate-700">{r.party.area_name || '—'}</td>
+                    <td className="py-1.5 px-2.5 text-right font-mono text-[15px] text-slate-700">
+                      {formatINR(Math.abs(r.openingBalancePaise))} {r.openingBalancePaise < 0 ? 'Cr' : 'Dr'}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(r.totalDebitsPaise)}</td>
+                    <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">
+                      {formatINR(r.totalCreditsPaise)}
+                    </td>
+                    <td
+                      className={`py-1.5 px-2.5 text-right font-mono font-bold ${
+                        r.closingBalancePaise > 0
+                          ? 'text-amber-800'
+                          : r.closingBalancePaise < 0
+                            ? 'text-emerald-800'
+                            : 'text-slate-600'
+                      }`}
+                    >
+                      {formatINR(Math.abs(r.closingBalancePaise))} {r.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
                     </td>
                   </tr>
-                ) : (
-                  statement.rows.map((row, rowIdx) => {
-                    const canDelete = isDeletableMemoRow(row);
-                    const isSelected = Boolean(row.invoiceId && selectedMemoIds.has(row.invoiceId));
-                    const isFocused = rowIdx === focusedRowIdx;
-                    const isTaxRow = row.voucherType === 'TAX_INVOICE';
-                    return (
+                ))
+              )}
+            </tbody>
+          </table>
+        ) : (
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+              <tr>
+                <th className="py-1.5 px-2 w-10 text-center">Chk</th>
+                <th className="py-1.5 px-2.5 w-32">RefNo</th>
+                <th className="py-1.5 px-2.5 w-24">RefDate</th>
+                <th className="py-1.5 px-2.5">Transaction Type</th>
+                <th className="py-1.5 px-2.5 text-right w-32">DebitAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-32">CreditAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-24">Disc (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-36">Closing (₹)</th>
+                <th className="py-1.5 px-2.5 w-40">Remarks</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+              <tr className="bg-slate-50 text-[15px] font-semibold">
+                <td className="py-1.5 px-2 text-center text-slate-400">—</td>
+                <td className="py-1.5 px-2.5 font-mono text-slate-600">B/F</td>
+                <td className="py-1.5 px-2.5 font-mono text-slate-600">{fromDate || 'Opening'}</td>
+                <td className="py-1.5 px-2.5">Opening Balance</td>
+                <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">—</td>
+                <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">—</td>
+                <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">—</td>
+                <td className="py-1.5 px-2.5 text-right font-mono font-bold">
+                  {formatINR(Math.abs(statement.openingBalancePaise))}{' '}
+                  <span className="text-xs text-slate-600">{statement.openingBalancePaise < 0 ? 'Cr' : 'Dr'}</span>
+                </td>
+                <td className="py-1.5 px-2.5 text-slate-500">—</td>
+              </tr>
+
+              {statement.rows.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                    No transactions in this period for {selectedParty.name}.
+                  </td>
+                </tr>
+              ) : (
+                statement.rows.map((row, rowIdx) => {
+                  const canDelete = isDeletableMemoRow(row);
+                  const isSelected = Boolean(row.invoiceId && selectedMemoIds.has(row.invoiceId));
+                  const isFocused = rowIdx === focusedRowIdx;
+                  const isTaxRow = row.voucherType === 'TAX_INVOICE';
+                  return (
                     <tr
                       key={row.id}
+                      data-ledger-row-idx={rowIdx}
                       onClick={() => setFocusedRowIdx(rowIdx)}
-                      className={`transition-colors text-[15px] ${
+                      className={`font-semibold transition-colors ${
                         isSelected
                           ? 'bg-rose-100'
                           : row.isConvertedMemo
-                          ? 'bg-slate-100/70'
-                          : isTaxRow
-                          ? 'bg-blue-100/80 hover:bg-blue-100'
-                          : 'bg-white hover:bg-amber-50/70'
+                            ? 'bg-slate-100/80 text-slate-600'
+                            : isTaxRow
+                              ? 'bg-blue-100/85 hover:bg-blue-100'
+                              : 'bg-white hover:bg-amber-50/70'
                       } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
                     >
-                      <td className="py-2 px-2 text-center">
+                      <td className="py-1.5 px-2 text-center">
                         {canDelete && row.invoiceId ? (
                           <input
                             type="checkbox"
@@ -1285,44 +1316,32 @@ function CustomerLedgerContent() {
                             title="Select Estimate Memo for deletion (F3)"
                           />
                         ) : (
-                          <span className="text-[11px] text-[#CBD5E1]">—</span>
+                          <span className="text-xs text-slate-300">—</span>
                         )}
                       </td>
-                      <td className="py-2 px-3 font-mono text-xs text-[#475569]">
-                        {formatLedgerDateDDMMYY(row.date)}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-semibold text-xs text-[#0F172A]">
+                      <td className="py-1.5 px-2.5 font-mono font-bold">
                         {row.invoiceId ? (
                           <button
                             type="button"
                             onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId!)}`)}
-                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
                             title="Open bill in All Bills"
                           >
                             <span>{row.docNumber}</span>
-                            <ExternalLink className="w-3 h-3" />
+                            <ExternalLink className="w-3.5 h-3.5" />
                           </button>
                         ) : (
                           row.docNumber
                         )}
                       </td>
-                      <td className="py-2 px-3 text-[#0F172A]">
+                      <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">
+                        {formatLedgerDateDDMMYY(row.date)}
+                      </td>
+                      <td className="py-1.5 px-2.5">
                         {row.isConvertedMemo ? (
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-medium text-[#334155]">
-                              Estimate Memo #{row.docNumber}
-                            </span>
-                            {typeof row.memoOriginalAmountPaise === 'number' && row.memoOriginalAmountPaise > 0 && (
-                              <span className="text-xs font-mono text-[#64748B]">
-                                (Orig: {formatINR(row.memoOriginalAmountPaise)})
-                              </span>
-                            )}
-                            {row.paymentStatus && (
-                              <span className="px-1.5 py-0.5 rounded bg-[#F1F5F9] border border-[#E2E8F0] text-[10px] font-semibold text-[#475569]">
-                                {row.paymentStatus}
-                              </span>
-                            )}
-                            <span className="px-2 py-0.5 rounded-full bg-[#EFF6FF] border border-[#DBEAFE] text-[11px] font-semibold text-[#1D4ED8]">
+                            <span>Estimate Memo #{row.docNumber}</span>
+                            <span className="px-2 py-0.5 rounded-full bg-blue-100 border border-blue-300 text-xs font-bold text-blue-900">
                               Converted &rarr; {row.convertedInvoiceNumber || 'Tax Invoice'}
                             </span>
                           </div>
@@ -1330,53 +1349,52 @@ function CustomerLedgerContent() {
                           row.particulars
                         )}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
-                        {row.isConvertedMemo ? (
-                          <span className="text-xs text-[#64748B]" title="Converted to Tax Invoice — ₹0 impact to avoid double-counting">
-                            ₹0.00
-                          </span>
-                        ) : row.debitPaise > 0 ? (
-                          formatINR(row.debitPaise)
-                        ) : (
-                          '—'
-                        )}
+                      <td className="py-1.5 px-2.5 text-right font-mono">
+                        {row.isConvertedMemo
+                          ? '₹0.00'
+                          : row.debitPaise > 0
+                            ? formatINR(row.debitPaise)
+                            : '—'}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
+                      <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">
                         {row.creditPaise > 0 ? formatINR(row.creditPaise) : '—'}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-[#0F172A]">
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-600">—</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-bold">
                         {formatINR(Math.abs(row.runningBalancePaise))}{' '}
-                        <span className="text-[11px] font-semibold text-[#64748B]">
+                        <span className="text-xs text-slate-600">
                           {row.runningBalancePaise < 0 ? 'Cr' : 'Dr'}
                         </span>
                       </td>
+                      <td className="py-1.5 px-2.5 text-[14px] text-slate-600 truncate max-w-[160px]">
+                        {row.isConvertedMemo ? `Converted` : row.paymentStatus || '—'}
+                      </td>
                     </tr>
-                    );
-                  })
-                )}
+                  );
+                })
+              )}
 
-                <tr className="bg-[#F8FAFC] border-t-2 border-[#E2E8F0] font-bold">
-                  <td colSpan={4} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
-                    Period Totals &amp; Closing Balance
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                    {formatINR(statement.totalDebitsPaise)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                    {formatINR(statement.totalCreditsPaise)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                    {formatINR(Math.abs(statement.closingBalancePaise))}{' '}
-                    <span className="text-[11px] font-semibold text-[#64748B]">
-                      {statement.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
-                    </span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+              <tr className="bg-slate-100 border-t-2 border-slate-300 font-bold text-[15px]">
+                <td colSpan={4} className="py-1.5 px-2.5 text-right uppercase tracking-wider text-slate-700">
+                  Period Totals &amp; Closing Balance
+                </td>
+                <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(statement.totalDebitsPaise)}</td>
+                <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">
+                  {formatINR(statement.totalCreditsPaise)}
+                </td>
+                <td className="py-1.5 px-2.5 text-right font-mono text-slate-600">—</td>
+                <td className="py-1.5 px-2.5 text-right font-mono">
+                  {formatINR(Math.abs(statement.closingBalancePaise))}{' '}
+                  <span className="text-xs text-slate-600">
+                    {statement.closingBalancePaise < 0 ? 'Cr' : 'Dr'}
+                  </span>
+                </td>
+                <td className="py-1.5 px-2.5" />
+              </tr>
+            </tbody>
+          </table>
         )}
-      </div>
+      </HighDensityLedgerShell>
       <MemoPinModal
         open={deletePinOpen}
         action="delete"
@@ -1453,7 +1471,7 @@ function CustomerLedgerContent() {
           showBanner(`Deleted ${deletedCount} Estimate Memo${deletedCount === 1 ? '' : 's'} cleanly.`);
         }}
       />
-    </div>
+    </>
   );
 }
 

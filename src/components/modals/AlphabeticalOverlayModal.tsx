@@ -957,6 +957,15 @@ export default function AlphabeticalOverlayModal({
 
   // Reset Step 1 window and activeIndex ONLY when user actively changes Step 1 filter/letter/category
   useEffect(() => {
+    if (
+      type === 'ITEM' &&
+      !deferredFilterQuery.trim() &&
+      selectedLetter === 'ALL' &&
+      selectedCategory === 'ALL' &&
+      lastAddedProductId
+    ) {
+      return;
+    }
     setVisibleCount(WINDOW_BATCH_SIZE);
     setActiveIndex(0);
     if (listContainerRef.current && itemStep === 'PARENTS') {

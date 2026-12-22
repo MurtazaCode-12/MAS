@@ -3,6 +3,23 @@ import Decimal from 'decimal.js';
 // Configure Decimal precision and rounding mode (ROUND_HALF_UP is standard Indian statutory accounting)
 Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
 
+/**
+ * Parses a live keystroke numeric string safely without NaN glitches.
+ * Intermediate tokens like "", "-", ".", or "-." evaluate cleanly as 0.
+ */
+export function parseLiveNumericInput(raw: string | number | null | undefined): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || trimmed === '-' || trimmed === '.' || trimmed === '-.') return 0;
+  try {
+    const d = new Decimal(trimmed);
+    const n = d.toNumber();
+    return Number.isFinite(n) ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export type DocumentClass = 'PAKKA_GST' | 'KACCHA_ESTIMATE' | 'SALES_ORDER' | 'DELIVERY_CHALLAN';
 export type LedgerBook = 'TAX' | 'MEMO';
 

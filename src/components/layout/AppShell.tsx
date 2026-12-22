@@ -29,6 +29,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     pathname === '/super-admin' && (!isStrictSuperAdmin || (Boolean(mfaFactorId) && !isMfaVerified));
   const isAuthPage = AUTH_PAGES.includes(pathname) || isStandaloneSuperAdminGate;
   const isBillingWorkspace = pathname === '/billing' || pathname === '/';
+  const isFullHeightWorkspace =
+    isBillingWorkspace || pathname.startsWith('/ledgers') || pathname === '/invoices';
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
 
   useEffect(() => {
@@ -61,7 +63,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     <AuthGuard>
       <div
         className={`w-full max-w-full flex flex-col bg-slate-100 text-slate-900 overflow-x-clip ${
-          isBillingWorkspace ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
+          isFullHeightWorkspace ? 'h-dvh max-h-dvh overflow-hidden' : 'min-h-screen'
         }`}
       >
         <LicenseWarningBanner />
@@ -85,12 +87,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <CommandPalette />
         <main
           className={`w-full flex-1 flex flex-col min-w-0 max-w-full overflow-x-clip bg-slate-100 pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0 ${
-            isBillingWorkspace ? 'min-h-0 overflow-hidden' : ''
+            isFullHeightWorkspace ? 'min-h-0 overflow-hidden' : ''
           }`}
         >
           {children}
         </main>
-        {!isBillingWorkspace && <KeyboardFooterBar />}
+        {!isFullHeightWorkspace && <KeyboardFooterBar />}
 
         <MobileBottomNav />
         <WhatsAppFallbackToast />

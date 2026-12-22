@@ -1,16 +1,15 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Calendar,
   Download,
   ExternalLink,
   Printer,
   RefreshCw,
-  Trash2,
-  UserCheck,
+  X,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useTenantConfig } from '@/context/TenantConfigContext';
@@ -28,6 +27,7 @@ import {
 } from '@/lib/offline-store';
 import {
   buildBillwiseBalanceRows,
+  buildPerPartyGroupedLedger,
   computeSalespersonLedgerSummary,
   computeSeparateVoucherPendingTotals,
   isEffectiveLedgerVoucher,
@@ -36,6 +36,10 @@ import {
   type LedgerInvoiceInput,
   type LedgerPartyInput,
 } from '@/lib/ledger-utils';
+import PerPartyGroupedLedgerView, {
+  buildPerPartyGroupedExportConfig,
+} from '@/components/ledgers/PerPartyGroupedLedgerView';
+import HighDensityLedgerShell from '@/components/ledgers/HighDensityLedgerShell';
 import MemoPinModal from '@/components/MemoPinModal';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
@@ -74,6 +78,7 @@ function SalespersonLedgerContent() {
   );
   const [voucherScope, setVoucherScope] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
   const [billwiseMode, setBillwiseMode] = useState(false);
+  const [groupedPartyMode, setGroupedPartyMode] = useState(false);
   const [spPickerOpen, setSpPickerOpen] = useState(false);
   const [spQuery, setSpQuery] = useState('');
   const [spHighlightIdx, setSpHighlightIdx] = useState(0);
@@ -82,6 +87,41 @@ function SalespersonLedgerContent() {
   const [focusedRowIdx, setFocusedRowIdx] = useState<number>(0);
   const [selectedMemoIds, setSelectedMemoIds] = useState<Set<string>>(() => new Set());
   const [deletePinOpen, setDeletePinOpen] = useState(false);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const spInputRef = useRef<HTMLInputElement>(null);
+  const [spMenuPos, setSpMenuPos] = useState<{ top: number; left: number; width: number }>({
+    top: 0,
+    left: 0,
+    width: 280,
+  });
+
+  useEffect(() => {
+    if (!spPickerOpen || !spInputRef.current) return;
+    const updatePos = () => {
+      if (!spInputRef.current) return;
+      const r = spInputRef.current.getBoundingClientRect();
+      setSpMenuPos({
+        top: r.bottom + 4,
+        left: Math.max(8, r.left),
+        width: Math.max(r.width, 280),
+      });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+    };
+  }, [spPickerOpen]);
+
+  useEffect(() => {
+    if (!tableScrollRef.current) return;
+    const el = tableScrollRef.current.querySelector(
+      `[data-ledger-row-idx="${focusedRowIdx}"]`
+    ) as HTMLElement | null;
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }, [focusedRowIdx, billwiseMode, selectedSalesperson]);
 
   const {
     data: spDataset,
@@ -267,6 +307,22 @@ function SalespersonLedgerContent() {
     });
   }, [spDataset?.invoices, spDataset?.parties, spDataset?.areas, selectedSalesperson, fromDate, toDate, voucherScope]);
 
+  const groupedSpData = useMemo(() => {
+    if (!selectedSalesperson) {
+      return buildPerPartyGroupedLedger({ invoices: [] });
+    }
+    return buildPerPartyGroupedLedger({
+      invoices: spDataset?.invoices || [],
+      parties: spDataset?.parties || [],
+      areas: spDataset?.areas || [],
+      fromDate: fromDate || undefined,
+      toDate: toDate || undefined,
+      voucherScope,
+      salespersonName: selectedSalesperson,
+      billwiseOnly: billwiseMode,
+    });
+  }, [spDataset?.invoices, spDataset?.parties, spDataset?.areas, selectedSalesperson, fromDate, toDate, voucherScope, billwiseMode]);
+
   const filteredSalespersonOptions = useMemo(() => {
     const q = spQuery.trim().toLowerCase();
     if (!q) return salespersonOptions;
@@ -438,510 +494,482 @@ function SalespersonLedgerContent() {
   };
 
   const handlePrintSalesperson = async () => {
-    const cfg = billwiseMode ? buildSalespersonBillwiseExportConfig() : buildSalespersonExportConfig();
+    const cfg = groupedPartyMode
+      ? buildPerPartyGroupedExportConfig({
+          storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+          title: billwiseMode
+            ? `Salesperson Billwise Balance — ${selectedSalesperson || 'All'}`
+            : `Salesperson Ledger (Party-Grouped) — ${selectedSalesperson || 'All'}`,
+          subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+          filterSummary: `Salesperson: ${selectedSalesperson || 'Unassigned'}`,
+          filename: `Salesperson_Grouped_${(selectedSalesperson || 'All').replace(/[^A-Za-z0-9_-]/g, '_')}_${getTodayISO()}`,
+          data: groupedSpData,
+        })
+      : billwiseMode
+        ? buildSalespersonBillwiseExportConfig()
+        : buildSalespersonExportConfig();
     const res = await printLedgerOrReportTable(cfg);
     if (!res.ok) setExportMsg(res.error || 'Could not print salesperson ledger.');
   };
 
   const handleExportSalespersonPdf = () => {
-    const cfg = billwiseMode ? buildSalespersonBillwiseExportConfig() : buildSalespersonExportConfig();
+    const cfg = groupedPartyMode
+      ? buildPerPartyGroupedExportConfig({
+          storeName: activeStore?.trade_name || activeStore?.name || INITIAL_MOCK_STORE.name,
+          title: billwiseMode
+            ? `Salesperson Billwise Balance — ${selectedSalesperson || 'All'}`
+            : `Salesperson Ledger (Party-Grouped) — ${selectedSalesperson || 'All'}`,
+          subtitle: `Period: ${fromDate || 'Opening'} to ${toDate || getTodayISO()} | Scope: ${voucherScope}`,
+          filterSummary: `Salesperson: ${selectedSalesperson || 'Unassigned'}`,
+          filename: `Salesperson_Grouped_${(selectedSalesperson || 'All').replace(/[^A-Za-z0-9_-]/g, '_')}_${getTodayISO()}`,
+          data: groupedSpData,
+        })
+      : billwiseMode
+        ? buildSalespersonBillwiseExportConfig()
+        : buildSalespersonExportConfig();
     exportLedgerOrReportPdf(cfg);
     setExportMsg(
-      billwiseMode
-        ? `Downloaded Salesperson Billwise Balance PDF (${billwiseRows.length} pending bills).`
-        : `Downloaded Salesperson Ledger PDF for ${selectedSalesperson}.`
+      groupedPartyMode
+        ? `Downloaded Party-Grouped Salesperson PDF (${groupedSpData.groups.length} parties).`
+        : billwiseMode
+          ? `Downloaded Salesperson Billwise Balance PDF (${billwiseRows.length} pending bills).`
+          : `Downloaded Salesperson Ledger PDF for ${selectedSalesperson}.`
     );
     setTimeout(() => setExportMsg(null), 3000);
   };
 
   return (
-    <div className="w-full min-h-[calc(100vh-56px)] bg-[#F8FAFC] text-[#0F172A] px-4 lg:px-6 py-4 space-y-4">
-      {/* Header */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-[6px] bg-[#EFF6FF] border border-blue-200 flex items-center justify-center shrink-0">
-            <UserCheck className="w-5 h-5 text-[#2563EB]" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-[18px] font-bold text-[#0F172A] tracking-tight truncate">
-              Salesperson Ledger
-            </h1>
-            <p className="text-[12px] text-[#64748B]">
-              Salesperson-wise Billed Sales, Collections &amp; Pending Party Balances
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#475569] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Refresh</span>
-          </button>
-          <button
-            type="button"
-            disabled={billwiseMode ? billwiseRows.length === 0 : spSummary.rows.length === 0}
-            onClick={() => void handlePrintSalesperson()}
-            className="h-10 px-3.5 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5 text-[#2563EB]" />
-            <span>Print</span>
-          </button>
-          <button
-            type="button"
-            disabled={billwiseMode ? billwiseRows.length === 0 : spSummary.rows.length === 0}
-            onClick={handleExportSalespersonPdf}
-            className="h-10 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export PDF</span>
-          </button>
-        </div>
-      </div>
-
-      {exportMsg && (
-        <div className="px-4 py-2 rounded-[6px] border bg-[#EFF6FF] border-blue-200 text-[#1D4ED8] text-xs font-medium">
-          {exportMsg}
-        </div>
-      )}
-
-      {fetchError && (
-        <div className="px-4 py-2.5 rounded-[6px] border bg-[#FEF2F2] border-red-200 text-[#B91C1C] text-xs font-medium">
-          {formatUserError(fetchError).message}
-        </div>
-      )}
-
-      {/* Filter Bar */}
-      <div className="bg-amber-100 border-2 border-amber-300 rounded-xl p-3.5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-        <div className="md:col-span-4 space-y-1 relative">
-          <label className="block text-[14px] font-bold text-slate-900">
-            Select Salesperson ({salespersonOptions.length})
-          </label>
-          <div className="relative">
-            <input
-              type="text"
-              value={spPickerOpen ? spQuery : selectedSalesperson}
-              placeholder="Search salesperson..."
-              onFocus={() => {
-                setSpQuery('');
-                setSpHighlightIdx(0);
-                setSpPickerOpen(true);
-              }}
-              onBlur={() => setTimeout(() => setSpPickerOpen(false), 120)}
-              onChange={(e) => {
-                setSpQuery(e.target.value);
-                setSpHighlightIdx(0);
-                setSpPickerOpen(true);
-              }}
-              onKeyDown={(e) => {
-                if (!spPickerOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
-                  e.preventDefault();
-                  setSpPickerOpen(true);
-                  return;
-                }
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setSpHighlightIdx((i) =>
-                    Math.min(Math.max(0, filteredSalespersonOptions.length - 1), i + 1)
-                  );
-                } else if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setSpHighlightIdx((i) => Math.max(0, i - 1));
-                } else if (e.key === 'Enter') {
-                  e.preventDefault();
-                  const target = filteredSalespersonOptions[spHighlightIdx] || filteredSalespersonOptions[0];
-                  if (target) {
-                    setSelectedSalesperson(target.name);
-                    setSpPickerOpen(false);
-                  }
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setSpPickerOpen(false);
-                }
-              }}
-              className="w-full h-[42px] px-3 bg-white border border-[#CBD5E1] rounded-[6px] text-[16px] font-bold text-[#0F172A] mas-focus-ring"
-            />
-            {spPickerOpen && (
-              <div className="absolute left-0 right-0 mt-1 z-40 bg-white border border-[#CBD5E1] rounded-[6px] shadow-xl max-h-64 overflow-y-auto divide-y divide-[#F1F5F9]">
-                {filteredSalespersonOptions.length === 0 ? (
-                  <div className="p-3 text-[15px] text-center text-[#64748B]">No matching salesperson</div>
-                ) : (
-                  filteredSalespersonOptions.map((opt, idx) => (
-                    <button
-                      key={opt.name}
-                      type="button"
-                      onMouseEnter={() => setSpHighlightIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        setSelectedSalesperson(opt.name);
+    <>
+      <HighDensityLedgerShell
+        tableScrollRef={tableScrollRef}
+        band1Left={
+          <>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-24 shrink-0 text-[14px] font-bold text-slate-700">Salesperson</span>
+              <div className="flex-1 min-w-0 relative">
+                <input
+                  ref={spInputRef}
+                  type="text"
+                  value={spPickerOpen ? spQuery : selectedSalesperson}
+                  placeholder="Search salesperson..."
+                  onFocus={() => {
+                    setSpQuery('');
+                    setSpHighlightIdx(0);
+                    setSpPickerOpen(true);
+                  }}
+                  onBlur={() => setTimeout(() => setSpPickerOpen(false), 120)}
+                  onChange={(e) => {
+                    setSpQuery(e.target.value);
+                    setSpHighlightIdx(0);
+                    setSpPickerOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!spPickerOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+                      e.preventDefault();
+                      setSpPickerOpen(true);
+                      return;
+                    }
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setSpHighlightIdx((i) =>
+                        Math.min(Math.max(0, filteredSalespersonOptions.length - 1), i + 1)
+                      );
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setSpHighlightIdx((i) => Math.max(0, i - 1));
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const target = filteredSalespersonOptions[spHighlightIdx] || filteredSalespersonOptions[0];
+                      if (target) {
+                        setSelectedSalesperson(target.name);
                         setSpPickerOpen(false);
-                      }}
-                      className={`w-full text-left px-3 py-2.5 flex items-center justify-between text-[16px] font-bold cursor-pointer ${
-                        idx === spHighlightIdx
-                          ? 'bg-[#DBEAFE] text-[#1E3A8A]'
-                          : opt.name === selectedSalesperson
-                            ? 'bg-[#EFF6FF] text-[#1D4ED8]'
-                            : 'text-[#0F172A] hover:bg-[#EFF6FF]'
-                      }`}
+                      }
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setSpPickerOpen(false);
+                    }
+                  }}
+                  className="w-full h-8 px-2 bg-white border border-slate-300 rounded text-[16px] font-bold text-slate-900 mas-focus-ring"
+                />
+                {spPickerOpen &&
+                  typeof document !== 'undefined' &&
+                  createPortal(
+                    <div
+                      style={{ top: spMenuPos.top, left: spMenuPos.left, width: spMenuPos.width }}
+                      className="fixed z-[90] bg-white border-2 border-slate-300 rounded-md shadow-2xl max-h-64 overflow-y-auto divide-y divide-slate-100"
                     >
-                      <span>{opt.name}</span>
-                      <span className="text-[13px] font-medium text-[#64748B]">
-                        {opt.count} {opt.count === 1 ? 'bill' : 'bills'}
-                      </span>
-                    </button>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="md:col-span-3 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Voucher Scope
-          </label>
-          <div className="inline-flex w-full rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] p-0.5">
-            {([
-              { id: 'ALL', label: 'All' },
-              { id: 'PAKKA_GST', label: 'Tax Invoices' },
-              { id: 'KACCHA_ESTIMATE', label: 'Estimate Memos' },
-            ] as const).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setVoucherScope(opt.id)}
-                className={`flex-1 h-[36px] px-2 rounded-[4px] text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  voucherScope === opt.id
-                    ? opt.id === 'PAKKA_GST'
-                      ? 'bg-[#2563EB] text-white'
-                      : opt.id === 'KACCHA_ESTIMATE'
-                      ? 'bg-[#334155] text-white'
-                      : 'bg-[#0F172A] text-white'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="md:col-span-2 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            From Date
-          </label>
-          <input
-            type="date"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
-            className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-
-        <div className="md:col-span-2 space-y-1">
-          <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            To Date
-          </label>
-          <input
-            type="date"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
-            className="w-full h-[42px] px-2.5 bg-white border border-[#E2E8F0] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-
-        <div className="md:col-span-2 flex flex-wrap items-center gap-1.5">
-          <Calendar className="w-3.5 h-3.5 text-[#64748B]" />
-          <button
-            type="button"
-            onClick={() => {
-              setFromDate('');
-              setToDate('');
-            }}
-            className={`h-[42px] px-2.5 rounded-[6px] border text-xs font-semibold cursor-pointer ${
-              !fromDate && !toDate
-                ? 'bg-[#2563EB] text-white border-[#2563EB]'
-                : 'bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9]'
-            }`}
-          >
-            All
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setFromDate(getFyStartISO());
-              setToDate(getTodayISO());
-            }}
-            className="h-[42px] px-2.5 rounded-[6px] border bg-[#F8FAFC] text-[#475569] border-[#E2E8F0] hover:bg-[#F1F5F9] text-xs font-semibold cursor-pointer"
-          >
-            FY
-          </button>
-          <button
-            type="button"
-            onClick={() => setBillwiseMode((prev) => !prev)}
-            className={`h-[42px] px-3 rounded-[6px] border-2 text-[13px] font-bold transition-colors cursor-pointer ${
-              billwiseMode
-                ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
-                : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
-            }`}
-            title="Show only pending Tax Invoices and Estimate Memos with Balance Due > 0"
-          >
-            {billwiseMode ? '✓ Billwise' : 'Billwise Balance'}
-          </button>
-        </div>
-      </div>
-
-      {/* KPI Cards (incl. Separate Tax Invoice vs Estimate Memo Pending) */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Parties Handled
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {spSummary.partyCount}{' '}
-            <span className="text-xs font-normal text-[#64748B]">
-              ({spSummary.voucherCount} bills)
-            </span>
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Sales
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#0F172A] mt-1">
-            {formatINR(spSummary.totalSalesPaise)}
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Total Collections
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#047857] mt-1">
-            {formatINR(spSummary.totalCollectedPaise)}
-          </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[8px] px-4 py-3">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-            Pending Balance
-          </div>
-          <div className="text-[18px] font-bold font-mono tabular-nums text-[#B45309] mt-1">
-            {formatINR(spSummary.pendingBalancePaise)}
-          </div>
-        </div>
-        <div className="bg-blue-100 border-2 border-blue-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-blue-950">
-            Tax Invoice Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-blue-950 mt-1">
-            {formatINR(pendingSplit.taxInvoicePendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-blue-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.taxInvoiceBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.taxInvoicePaidPaise)}</span>
-          </div>
-        </div>
-        <div className="bg-amber-200/80 border-2 border-amber-400 rounded-xl px-4 py-3">
-          <div className="text-[15px] font-bold uppercase tracking-wider text-amber-950">
-            Estimate Memo Totals
-          </div>
-          <div className="text-[26px] leading-tight font-extrabold font-mono tabular-nums text-amber-950 mt-1">
-            {formatINR(pendingSplit.estimateMemoPendingPaise)}
-            <span className="text-[13px] font-bold ml-1.5 uppercase">Pending</span>
-          </div>
-          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[13px] font-semibold text-amber-900 font-mono tabular-nums">
-            <span>Billed: {formatINR(pendingSplit.estimateMemoBilledPaise)}</span>
-            <span>Paid: {formatINR(pendingSplit.estimateMemoPaidPaise)}</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Vouchers Table OR Billwise Balance Table */}
-      <div className="bg-white border border-[#E2E8F0] rounded-[8px] overflow-hidden">
-        {isLoading ? (
-          <div className="p-4">
-            <SkeletonLoader rows={6} variant="table" />
-          </div>
-        ) : billwiseMode ? (
-          <div className="overflow-x-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-indigo-50 border-b border-indigo-200 text-xs">
-              <div className="text-indigo-950 font-semibold text-[14px]">
-                Billwise Balance — Pending Bills Only ({billwiseRows.length}) &bull;{' '}
-                <span className="text-xs font-medium text-indigo-800">
-                  ↑/↓ Navigate &bull; F3 Toggle Memo &bull; F1 Select All Memos &bull; Del Delete Selected
-                </span>
-              </div>
-              {selectedMemoIds.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setDeletePinOpen(true)}
-                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Selected ({selectedMemoIds.size})</span>
-                </button>
-              )}
-            </div>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-2 w-9 text-center">Sel</th>
-                  <th className="py-2.5 px-3 w-36">RefNo</th>
-                  <th className="py-2.5 px-3 w-28">Date</th>
-                  <th className="py-2.5 px-3 w-36">Type</th>
-                  <th className="py-2.5 px-3">Customer Name</th>
-                  <th className="py-2.5 px-3 w-36">Area</th>
-                  <th className="py-2.5 px-3 text-right w-36">Bill Amt (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-36">Paid (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-40">Pending Balance (₹)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-[16px]">
-                {billwiseRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={9} className="py-8 text-center text-[16px] font-medium text-[#64748B]">
-                      No pending Tax Invoices or Estimate Memos matched for {selectedSalesperson || 'this salesperson'}.
-                    </td>
-                  </tr>
-                ) : (
-                  billwiseRows.map((row, rowIdx) => {
-                    const isSelected = row.isMemo && selectedMemoIds.has(row.invoiceId);
-                    const isFocused = rowIdx === focusedRowIdx;
-                    return (
-                      <tr
-                        key={row.invoiceId}
-                        onClick={() => setFocusedRowIdx(rowIdx)}
-                        className={`font-semibold transition-colors ${
-                          isSelected
-                            ? 'bg-rose-100'
-                            : !row.isMemo
-                              ? 'bg-blue-100/70 hover:bg-blue-100'
-                              : 'bg-white hover:bg-amber-50/70'
-                        } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
-                      >
-                        <td className="py-2.5 px-2 text-center">
-                          {row.isMemo ? (
-                            <input
-                              type="checkbox"
-                              checked={isSelected}
-                              onChange={() => {
-                                setFocusedRowIdx(rowIdx);
-                                setSelectedMemoIds((prev) => {
-                                  const next = new Set(prev);
-                                  if (next.has(row.invoiceId)) next.delete(row.invoiceId);
-                                  else next.add(row.invoiceId);
-                                  return next;
-                                });
-                              }}
-                              className="w-4 h-4 accent-[#DC2626] cursor-pointer"
-                            />
-                          ) : (
-                            <span className="text-xs text-[#CBD5E1]">—</span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono font-bold text-[#0F172A]">
+                      {filteredSalespersonOptions.length === 0 ? (
+                        <div className="p-3 text-[15px] text-center text-slate-500">No matching salesperson</div>
+                      ) : (
+                        filteredSalespersonOptions.map((opt, idx) => (
                           <button
+                            key={opt.name}
                             type="button"
-                            onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
-                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
-                          >
-                            <span>{row.refNo}</span>
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </button>
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-[15px] text-[#475569]">{row.dateDDMMYY}</td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
-                              row.isMemo ? 'bg-amber-200 text-amber-950' : 'bg-blue-200 text-blue-950'
+                            onMouseEnter={() => setSpHighlightIdx(idx)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              setSelectedSalesperson(opt.name);
+                              setSpPickerOpen(false);
+                            }}
+                            className={`w-full text-left px-3 py-2 flex items-center justify-between text-[16px] font-bold cursor-pointer ${
+                              idx === spHighlightIdx
+                                ? 'bg-blue-100 text-blue-950'
+                                : opt.name === selectedSalesperson
+                                  ? 'bg-blue-50 text-blue-800'
+                                  : 'text-slate-900 hover:bg-blue-50'
                             }`}
                           >
-                            {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-[#0F172A]">{row.partyName}</td>
-                        <td className="py-2.5 px-3 text-[14px] text-[#475569]">{row.areaName}</td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                          {formatINR(row.billAmtPaise)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                          {formatINR(row.paidPaise)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-extrabold text-[#B45309]">
-                          {formatINR(row.pendingBalancePaise)}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#F8FAFC] border-b border-[#E2E8F0] text-xs">
-              <div className="text-[#475569] font-medium">
-                <span className="font-semibold text-[#0F172A]">Keyboard:</span>{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">↑/↓</kbd> Navigate &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F3</kbd> Toggle Memo &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">F1</kbd> Select All Memos &bull;{' '}
-                <kbd className="px-1.5 py-0.5 bg-white border border-[#CBD5E1] rounded font-mono text-[11px]">Del</kbd> Delete Selected
+                            <span>{opt.name}</span>
+                            <span className="text-[13px] font-medium text-slate-500">
+                              {opt.count} {opt.count === 1 ? 'bill' : 'bills'}
+                            </span>
+                          </button>
+                        ))
+                      )}
+                    </div>,
+                    document.body
+                  )}
               </div>
-              {selectedMemoIds.size > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setDeletePinOpen(true)}
-                  className="h-8 px-3 bg-[#DC2626] hover:bg-[#B91C1C] text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete Selected ({selectedMemoIds.size})</span>
-                </button>
-              )}
             </div>
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
-                  <th className="py-2.5 px-2 w-9 text-center">Sel</th>
-                  <th className="py-2.5 px-3 w-28">Date</th>
-                  <th className="py-2.5 px-3 w-36">Doc #</th>
-                  <th className="py-2.5 px-3 w-32">Voucher</th>
-                  <th className="py-2.5 px-3">Customer Name</th>
-                  <th className="py-2.5 px-3 w-36">Area</th>
-                  <th className="py-2.5 px-3 text-right w-32">Billed (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-32">Paid (₹)</th>
-                  <th className="py-2.5 px-3 text-right w-32">Balance (₹)</th>
-                  <th className="py-2.5 px-3 text-center w-24">Status</th>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-24 shrink-0 text-[14px] font-bold text-slate-700">Parties</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-semibold text-slate-900 truncate">
+                {spSummary.partyCount} Parties &bull; {spSummary.voucherCount} Bills
+              </div>
+            </div>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-24 shrink-0 text-[14px] font-bold text-slate-700">Scope</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[15px] font-semibold text-slate-900 truncate">
+                {voucherScope === 'ALL'
+                  ? 'Tax Invoices + Estimate Memos'
+                  : voucherScope === 'PAKKA_GST'
+                    ? 'Tax Invoices Only'
+                    : 'Estimate Memos Only'}
+              </div>
+            </div>
+          </>
+        }
+        band1Middle={
+          <>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Tax Bill</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-blue-100 border border-blue-300 rounded flex items-center text-[14px] font-mono font-bold text-blue-950 truncate">
+                {formatINR(pendingSplit.taxInvoiceBilledPaise)}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Memo Bill</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-amber-200/70 border border-amber-400 rounded flex items-center text-[14px] font-mono font-bold text-amber-950 truncate">
+                {formatINR(pendingSplit.estimateMemoBilledPaise)}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 h-8">
+              <span className="w-16 shrink-0 text-[14px] font-bold text-slate-700">Staff</span>
+              <div className="flex-1 min-w-0 h-8 px-2 bg-white/80 border border-amber-300 rounded flex items-center text-[14px] font-bold text-slate-900 truncate">
+                {salespersonOptions.length} Active
+              </div>
+            </div>
+          </>
+        }
+        summaryRows={[
+          { label: 'Opening', value: formatINR(0) },
+          { label: 'Debit (Sales)', value: formatINR(spSummary.totalSalesPaise) },
+          {
+            label: 'Credit (Paid)',
+            value: formatINR(spSummary.totalCollectedPaise),
+            toneClass: 'text-emerald-800',
+          },
+          {
+            label: 'Closing (Due)',
+            value: formatINR(spSummary.pendingBalancePaise),
+            toneClass: 'text-amber-900',
+          },
+        ]}
+        filterBar={
+          <>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">From</span>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => setFromDate(e.target.value)}
+                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">To</span>
+              <input
+                type="date"
+                value={toDate}
+                onChange={(e) => setToDate(e.target.value)}
+                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              />
+            </div>
+
+            <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 shrink-0">
+              {([
+                { id: 'ALL', label: 'All' },
+                { id: 'PAKKA_GST', label: 'Tax Invoice' },
+                { id: 'KACCHA_ESTIMATE', label: 'Estimate Memo' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVoucherScope(opt.id)}
+                  className={`h-8 px-2.5 rounded text-[14px] font-bold whitespace-nowrap cursor-pointer ${
+                    voucherScope === opt.id
+                      ? opt.id === 'PAKKA_GST'
+                        ? 'bg-blue-600 text-white'
+                        : opt.id === 'KACCHA_ESTIMATE'
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-slate-900 text-white'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+              <span>OK</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBillwiseMode((prev) => !prev)}
+              className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                billwiseMode
+                  ? 'bg-indigo-600 text-white border-indigo-700'
+                  : 'bg-white text-indigo-800 border-indigo-300 hover:bg-indigo-50'
+              }`}
+            >
+              {billwiseMode ? '✓ Billwise Balance' : 'Billwise Balance'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setGroupedPartyMode((prev) => !prev)}
+              className={`h-9 px-3 rounded-md border-2 text-[15px] font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+                groupedPartyMode
+                  ? 'bg-slate-900 text-white border-slate-950'
+                  : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
+              }`}
+            >
+              {groupedPartyMode ? '✓ Party-Grouped' : 'Party-Grouped'}
+            </button>
+
+            <button
+              type="button"
+              disabled={billwiseMode ? billwiseRows.length === 0 : spSummary.rows.length === 0}
+              onClick={() => void handlePrintSalesperson()}
+              className="h-9 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[15px] font-bold text-slate-900 inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Printer className="w-4 h-4 text-blue-600" />
+              <span>Print</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={billwiseMode ? billwiseRows.length === 0 : spSummary.rows.length === 0}
+              onClick={handleExportSalespersonPdf}
+              className="h-9 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>PDF</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => router.push('/')}
+              className="ml-auto h-9 px-3 bg-slate-800 hover:bg-slate-900 text-white rounded-md text-[15px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+              <span>Close</span>
+            </button>
+          </>
+        }
+        banner={
+          <>
+            {exportMsg && (
+              <div className="px-3 py-1.5 border-b bg-blue-50 border-blue-200 text-blue-800 text-[14px] font-semibold">
+                {exportMsg}
+              </div>
+            )}
+            {fetchError && (
+              <div className="px-3 py-1.5 border-b bg-red-50 border-red-200 text-red-700 text-[14px] font-semibold">
+                {formatUserError(fetchError).message}
+              </div>
+            )}
+          </>
+        }
+        selectedDeleteCount={selectedMemoIds.size}
+        onDeleteSelected={() => setDeletePinOpen(true)}
+        taxInvoiceTotalLabel="Tax Invoice Pending"
+        taxInvoiceTotalPaise={pendingSplit.taxInvoicePendingPaise}
+        estimateMemoTotalLabel="Estimate Memo Pending"
+        estimateMemoTotalPaise={pendingSplit.estimateMemoPendingPaise}
+      >
+        {isLoading ? (
+          <div className="p-4">
+            <SkeletonLoader rows={8} variant="table" />
+          </div>
+        ) : groupedPartyMode ? (
+          <PerPartyGroupedLedgerView
+            data={groupedSpData}
+            onOpenInvoice={(invId) => router.push(`/invoices?invoiceId=${encodeURIComponent(invId)}`)}
+            selectedMemoIds={selectedMemoIds}
+            onToggleMemo={(invId) => {
+              setSelectedMemoIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(invId)) next.delete(invId);
+                else next.add(invId);
+                return next;
+              });
+            }}
+            onDeleteSelected={() => setDeletePinOpen(true)}
+            emptyMessage={`No Tax Invoices or Estimate Memos matched for ${selectedSalesperson || 'this salesperson'}.`}
+          />
+        ) : billwiseMode ? (
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+              <tr>
+                <th className="py-1.5 px-2 w-10 text-center">Chk</th>
+                <th className="py-1.5 px-2.5 w-32">RefNo</th>
+                <th className="py-1.5 px-2.5 w-24">RefDate</th>
+                <th className="py-1.5 px-2.5 w-36">Type</th>
+                <th className="py-1.5 px-2.5">Customer Name</th>
+                <th className="py-1.5 px-2.5 w-32">Area</th>
+                <th className="py-1.5 px-2.5 text-right w-32">Bill Amt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-32">Paid (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-36">Pending Balance (₹)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+              {billwiseRows.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                    No pending Tax Invoices or Estimate Memos matched for {selectedSalesperson || 'this salesperson'}.
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0] text-sm">
-                {spSummary.rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={10} className="py-8 text-center text-sm text-[#64748B]">
-                      No bills matched {selectedSalesperson || 'this salesperson'} in the selected period.
-                    </td>
-                  </tr>
-                ) : (
-                  spSummary.rows.map((row, rowIdx) => {
-                    const canDelete = isDeletableSpMemo(row);
-                    const isSelected = selectedMemoIds.has(row.invoiceId);
-                    const isFocused = rowIdx === focusedRowIdx;
-                    const isTaxRow = row.invoiceType === 'PAKKA_GST';
-                    return (
+              ) : (
+                billwiseRows.map((row, rowIdx) => {
+                  const isSelected = row.isMemo && selectedMemoIds.has(row.invoiceId);
+                  const isFocused = rowIdx === focusedRowIdx;
+                  return (
                     <tr
                       key={row.invoiceId}
+                      data-ledger-row-idx={rowIdx}
                       onClick={() => setFocusedRowIdx(rowIdx)}
-                      className={`transition-colors text-[15px] ${
+                      className={`font-semibold transition-colors ${
+                        isSelected
+                          ? 'bg-rose-100'
+                          : !row.isMemo
+                            ? 'bg-blue-100/85 hover:bg-blue-100'
+                            : 'bg-white hover:bg-amber-50/70'
+                      } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
+                    >
+                      <td className="py-1.5 px-2 text-center">
+                        {row.isMemo ? (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => {
+                              setFocusedRowIdx(rowIdx);
+                              setSelectedMemoIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.invoiceId)) next.delete(row.invoiceId);
+                                else next.add(row.invoiceId);
+                                return next;
+                              });
+                            }}
+                            className="w-4 h-4 accent-[#DC2626] cursor-pointer"
+                          />
+                        ) : (
+                          <span className="text-xs text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono font-bold">
+                        <button
+                          type="button"
+                          onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
+                          className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                        >
+                          <span>{row.refNo}</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">{row.dateDDMMYY}</td>
+                      <td className="py-1.5 px-2.5">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-xs font-bold ${
+                            row.isMemo ? 'bg-amber-200 text-amber-950' : 'bg-blue-200 text-blue-950'
+                          }`}
+                        >
+                          {row.isMemo ? 'Estimate Memo' : 'Tax Invoice'}
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-2.5">{row.partyName}</td>
+                      <td className="py-1.5 px-2.5 text-[14px] text-slate-700">{row.areaName}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(row.billAmtPaise)}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">{formatINR(row.paidPaise)}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-extrabold text-amber-900">
+                        {formatINR(row.pendingBalancePaise)}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        ) : (
+          <table className="w-full text-left border-collapse">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-slate-900 text-[15px] font-bold">
+              <tr>
+                <th className="py-1.5 px-2 w-10 text-center">Chk</th>
+                <th className="py-1.5 px-2.5 w-32">RefNo</th>
+                <th className="py-1.5 px-2.5 w-24">RefDate</th>
+                <th className="py-1.5 px-2.5 w-32">Type</th>
+                <th className="py-1.5 px-2.5">Customer Name</th>
+                <th className="py-1.5 px-2.5 w-32">Area</th>
+                <th className="py-1.5 px-2.5 text-right w-32">DebitAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-32">CreditAmt (₹)</th>
+                <th className="py-1.5 px-2.5 text-right w-32">Balance (₹)</th>
+                <th className="py-1.5 px-2.5 text-center w-24">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900 tabular-nums">
+              {spSummary.rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-8 text-center text-[16px] font-semibold text-slate-500">
+                    No bills matched {selectedSalesperson || 'this salesperson'} in the selected period.
+                  </td>
+                </tr>
+              ) : (
+                spSummary.rows.map((row, rowIdx) => {
+                  const canDelete = isDeletableSpMemo(row);
+                  const isSelected = selectedMemoIds.has(row.invoiceId);
+                  const isFocused = rowIdx === focusedRowIdx;
+                  const isTaxRow = row.invoiceType === 'PAKKA_GST';
+                  return (
+                    <tr
+                      key={row.invoiceId}
+                      data-ledger-row-idx={rowIdx}
+                      onClick={() => setFocusedRowIdx(rowIdx)}
+                      className={`font-semibold transition-colors ${
                         isSelected
                           ? 'bg-rose-100'
                           : isTaxRow
-                          ? 'bg-blue-100/80 hover:bg-blue-100'
-                          : 'bg-white hover:bg-amber-50/70'
+                            ? 'bg-blue-100/85 hover:bg-blue-100'
+                            : 'bg-white hover:bg-amber-50/70'
                       } ${isFocused ? 'ring-2 ring-inset ring-slate-900' : ''}`}
                     >
-                      <td className="py-2 px-2 text-center">
+                      <td className="py-1.5 px-2 text-center">
                         {canDelete ? (
                           <input
                             type="checkbox"
@@ -959,41 +987,37 @@ function SalespersonLedgerContent() {
                             title="Select Estimate Memo for deletion (F3)"
                           />
                         ) : (
-                          <span className="text-[11px] text-[#CBD5E1]">—</span>
+                          <span className="text-xs text-slate-300">—</span>
                         )}
                       </td>
-                      <td className="py-2 px-3 font-mono text-xs text-[#475569]">
-                        {row.invoiceDate}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-semibold text-xs">
+                      <td className="py-1.5 px-2.5 font-mono font-bold">
                         <button
                           type="button"
                           onClick={() => router.push(`/invoices?invoiceId=${encodeURIComponent(row.invoiceId)}`)}
-                          className="inline-flex items-center gap-1 text-[#2563EB] hover:underline cursor-pointer"
+                          className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
                         >
                           <span>{row.invoiceNumber}</span>
-                          <ExternalLink className="w-3 h-3" />
+                          <ExternalLink className="w-3.5 h-3.5" />
                         </button>
                       </td>
-                      <td className="py-2 px-3">
+                      <td className="py-1.5 px-2.5 font-mono text-[15px] text-slate-700">{row.invoiceDate}</td>
+                      <td className="py-1.5 px-2.5">
                         <span
-                          className={`px-2 py-0.5 rounded text-[11px] font-semibold whitespace-nowrap ${
-                            row.invoiceType === 'PAKKA_GST'
-                              ? 'bg-[#EFF6FF] text-[#2563EB] border border-[#DBEAFE]'
-                              : 'bg-[#F8FAFC] text-[#475569] border border-[#E2E8F0]'
+                          className={`px-2 py-0.5 rounded text-xs font-bold whitespace-nowrap ${
+                            isTaxRow ? 'bg-blue-200 text-blue-950' : 'bg-amber-200 text-amber-950'
                           }`}
                         >
-                          {row.invoiceType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
+                          {isTaxRow ? 'Tax Invoice' : 'Estimate Memo'}
                         </span>
                       </td>
-                      <td className="py-2 px-3 font-semibold text-[#0F172A]">
+                      <td className="py-1.5 px-2.5 font-bold">
                         {row.partyId ? (
                           <button
                             type="button"
                             onClick={() =>
                               router.push(`/ledgers/customer?partyId=${encodeURIComponent(row.partyId)}`)
                             }
-                            className="hover:text-[#2563EB] hover:underline text-left cursor-pointer"
+                            className="hover:text-blue-700 hover:underline text-left cursor-pointer"
                           >
                             {row.partyName}
                           </button>
@@ -1001,60 +1025,39 @@ function SalespersonLedgerContent() {
                           row.partyName
                         )}
                       </td>
-                      <td className="py-2 px-3 text-xs text-[#475569]">{row.areaName}</td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#0F172A]">
-                        {formatINR(row.totalPaise)}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-[#047857]">
+                      <td className="py-1.5 px-2.5 text-[14px] text-slate-700">{row.areaName}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono">{formatINR(row.totalPaise)}</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-emerald-800">
                         {row.paidAmountPaise > 0 ? formatINR(row.paidAmountPaise) : '—'}
                       </td>
                       <td
-                        className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${
-                          row.balanceAmountPaise > 0 ? 'text-[#B45309]' : 'text-[#64748B]'
+                        className={`py-1.5 px-2.5 text-right font-mono font-bold ${
+                          row.balanceAmountPaise > 0 ? 'text-amber-800' : 'text-slate-600'
                         }`}
                       >
                         {formatINR(row.balanceAmountPaise)}
                       </td>
-                      <td className="py-2 px-3 text-center">
+                      <td className="py-1.5 px-2.5 text-center">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                          className={`px-2 py-0.5 rounded-full text-xs font-bold ${
                             row.paymentStatus === 'PAID'
                               ? 'mas-pill-paid'
                               : row.paymentStatus === 'PARTIAL'
-                              ? 'mas-pill-partial'
-                              : 'bg-[#F1F5F9] text-[#475569]'
+                                ? 'mas-pill-partial'
+                                : 'bg-slate-200 text-slate-800'
                           }`}
                         >
                           {row.paymentStatus}
                         </span>
                       </td>
                     </tr>
-                    );
-                  })
-                )}
-
-                {spSummary.rows.length > 0 && (
-                  <tr className="bg-[#F8FAFC] border-t-2 border-[#E2E8F0] font-bold">
-                    <td colSpan={6} className="py-2.5 px-3 text-right text-xs uppercase tracking-wider text-[#475569]">
-                      Salesperson Totals ({spSummary.voucherCount} Bills)
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#0F172A]">
-                      {formatINR(spSummary.totalSalesPaise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#047857]">
-                      {formatINR(spSummary.totalCollectedPaise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-[#B45309]">
-                      {formatINR(spSummary.pendingBalancePaise)}
-                    </td>
-                    <td />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         )}
-      </div>
+      </HighDensityLedgerShell>
       <MemoPinModal
         open={deletePinOpen}
         action="delete"
@@ -1132,7 +1135,7 @@ function SalespersonLedgerContent() {
           setTimeout(() => setExportMsg(null), 3500);
         }}
       />
-    </div>
+    </>
   );
 }
 

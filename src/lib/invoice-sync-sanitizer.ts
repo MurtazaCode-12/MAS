@@ -230,8 +230,9 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     0,
     toFiniteInt(raw.paid_amount_paise ?? raw.paid_paise ?? raw.amount_received_paise, 0)
   );
-  const paidPaise = paymentMode === 'CREDIT' ? 0 : Math.min(rawPaid, grandTotalPaise);
-  const balancePaise = Math.max(0, grandTotalPaise - paidPaise);
+  const maxAllowedPaid = Math.max(0, grandTotalPaise);
+  const paidPaise = paymentMode === 'CREDIT' ? 0 : Math.min(rawPaid, maxAllowedPaid);
+  const balancePaise = Math.max(0, maxAllowedPaid - paidPaise);
   const normalizedPaymentStatus: 'PAID' | 'PARTIAL' | 'UNPAID' =
     balancePaise === 0 ? 'PAID' : paidPaise > 0 ? 'PARTIAL' : 'UNPAID';
 
@@ -240,13 +241,16 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
       ? 0
       : Math.max(0, toFiniteInt(raw.cash_tendered_paise, paidPaise));
   const changeReturnedPaise =
-    paymentMode === 'CREDIT' ? 0 : Math.max(0, cashTenderedPaise - grandTotalPaise);
+    paymentMode === 'CREDIT' ? 0 : Math.max(0, cashTenderedPaise - maxAllowedPaid);
 
   const transporterName =
     String(raw.transport_name || raw.transporter_name || '').trim() || null;
 
+  const { balance_due_paise: _omitGeneratedBalanceDue, ...restRaw } = raw;
+  void _omitGeneratedBalanceDue;
+
   return {
-    ...raw,
+    ...restRaw,
     store_id: resolvedStoreId,
     party_id: isValidPgUuid(raw.party_id) ? raw.party_id.trim() : raw.party_id || null,
     invoice_type: invoiceType,
@@ -305,7 +309,6 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     paid_amount_paise: paidPaise,
     amount_received_paise: paidPaise,
     balance_amount_paise: balancePaise,
-    balance_due_paise: balancePaise,
     cash_tendered_paise: cashTenderedPaise,
     change_returned_paise: changeReturnedPaise,
     transport_name: transporterName,
