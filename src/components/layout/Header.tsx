@@ -65,7 +65,8 @@ const ROUTE_TITLES: Record<string, string> = {
   '/banking': 'Tally & Bank',
   '/reports': 'Reports',
   '/reports/product-wise': 'Product-Wise Report',
-  '/ledgers/customer': 'Customer Ledger',
+  '/ledgers': 'Master Ledger',
+  '/ledgers/customer': 'Master Ledger',
   '/ledgers/area': 'Area Ledger',
   '/ledgers/salesperson': 'Salesperson Ledger',
   '/taxation': 'GST Filings',
@@ -209,6 +210,9 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     document.addEventListener('mousedown', handleOutsideClick);
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[data-dropdown-open="true"], [role="dialog"][aria-modal="true"]')) {
+        return;
+      }
       if (e.key === 'Escape') {
         setUserMenuOpen(false);
         setSyncPopoverOpen(false);
@@ -373,15 +377,11 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       id: 'ledgers',
       label: 'Ledgers',
       icon: BookOpen,
-      matchPaths: ['/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/aging', '/reports', '/reports/product-wise', '/trial-balance'],
+      matchPaths: ['/ledgers', '/ledgers/customer', '/ledgers/area', '/ledgers/salesperson', '/ledgers/bills', '/bills', '/reports', '/reports/product-wise'],
       items: [
-        { label: 'Customer-Based Ledger', href: '/ledgers/customer', permissionKey: 'reports.view' },
-        { label: 'Area-Based Ledger', href: '/ledgers/area', permissionKey: 'reports.view' },
-        { label: 'Salesperson-Based Ledger', href: '/ledgers/salesperson', permissionKey: 'reports.view' },
-        { label: 'Bill-Wise Aging & Recovery', href: '/aging', permissionKey: 'reports.view' },
-        { label: 'Product-Wise Sales Report', href: '/reports/product-wise', permissionKey: 'reports.view' },
-        { label: 'P&L & Sales Reports', href: '/reports', permissionKey: 'reports.view' },
-        { label: 'Trial Balance', href: '/trial-balance', permissionKey: 'reports.view' },
+        { label: 'Master Ledger', href: '/ledgers', permissionKey: 'reports.view' },
+        { label: 'Product-Wise Ledger', href: '/reports/product-wise', permissionKey: 'reports.view' },
+        { label: 'Monthly Collections', href: '/reports', permissionKey: 'reports.view' },
       ],
     },
     {
@@ -436,7 +436,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     const onGlobalAltM = (e: KeyboardEvent) => {
       if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'm') {
         const hasOpenModal = Boolean(
-          document.querySelector('[role="dialog"], .fixed.inset-0')
+          document.querySelector('[data-dropdown-open="true"], [role="dialog"][aria-modal="true"], [role="dialog"], .fixed.inset-0')
         );
         if (hasOpenModal) return;
         const firstGroup = menuGroups[0];

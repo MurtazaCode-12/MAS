@@ -115,7 +115,9 @@ export function hasActiveNavigationOverlay(
   }
 
   if (typeof document !== 'undefined') {
-    const activeDialog = document.querySelector('[role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])');
+    const activeDialog = document.querySelector(
+      '[data-dropdown-open="true"], [role="dialog"][aria-modal="true"], [role="dialog"]:not([hidden]), [aria-modal="true"]:not([hidden])'
+    );
     if (activeDialog) return true;
   }
 

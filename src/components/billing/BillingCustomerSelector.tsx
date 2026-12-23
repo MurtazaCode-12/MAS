@@ -21,6 +21,11 @@ import PartyLogoAvatar from '@/components/customers/PartyLogoAvatar';
 import MobileAlphabetScrubber from '@/components/billing/MobileAlphabetScrubber';
 import { formatINR } from '@/lib/money';
 import { useStaffRole } from '@/context/StaffRoleContext';
+import { useTypeAheadJump } from '@/hooks/useTypeAheadJump';
+import { filterCustomerRecords } from '@/components/CustomerPicker';
+import { computeCenteredOverlayWindow } from '@/lib/catalog-filter';
+
+const CUSTOMER_WINDOW_SIZE = 60;
 
 export type CustomerViewMode = 'LIST' | 'TILES';
 
@@ -249,8 +254,11 @@ export default function BillingCustomerSelector({
   const router = useRouter();
   const { hasPermission, verifyApprovalPin, getApprovalPinStatus } = useStaffRole();
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
   const [pinConfigured, setPinConfigured] = useState<boolean | null>(null);
+  const [windowStart, setWindowStart] = useState(0);
+  const [visibleCount, setVisibleCount] = useState(CUSTOMER_WINDOW_SIZE);
 
   const [viewMode, setViewMode] = useState<CustomerViewMode>(() => {
     if (typeof window !== 'undefined') {
@@ -324,24 +332,38 @@ export default function BillingCustomerSelector({
     }
   }, [isOpen, initialQuery]);
 
-  // Strict A -> Z sorted filtered list
+  // Strict A -> Z sorted + multi-word filtered list across Name, Area, and Phone
   const displayedList = useMemo(() => {
     const sorted = [...customers].sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
     );
-    const q = deferredQuery.trim().toLowerCase();
-    if (!q) return sorted;
-    return sorted.filter(
-      (c) =>
-        (c.searchKey && c.searchKey.includes(q)) ||
-        c.name.toLowerCase().includes(q) ||
-        (c.trade_name && c.trade_name.toLowerCase().includes(q)) ||
-        (c.code && c.code.toLowerCase().includes(q)) ||
-        (c.phone && c.phone.includes(q)) ||
-        (c.district_name && c.district_name.toLowerCase().includes(q)) ||
-        (c.area_name && c.area_name.toLowerCase().includes(q))
-    );
+    return filterCustomerRecords(sorted, deferredQuery);
   }, [customers, deferredQuery]);
+
+  const typeAhead = useTypeAheadJump({
+    items: displayedList,
+    activeIndex,
+    timeoutMs: 1800,
+    enabled: isOpen && !showPinOverride && !lockError,
+    getPrimaryLabel: (c) => c.name || '',
+    getSecondaryText: (c) =>
+      [c.area_name, c.district_name, c.phone, c.code, c.trade_name].filter(Boolean).join(' '),
+    onJump: (jumpIdx) => {
+      const win = computeCenteredOverlayWindow(displayedList.length, jumpIdx, CUSTOMER_WINDOW_SIZE);
+      setWindowStart(win.start);
+      setVisibleCount(win.end);
+      setActiveIndex(jumpIdx);
+    },
+  });
+
+  useEffect(() => {
+    if (!isOpen || displayedList.length === 0) return;
+    if (activeIndex < windowStart || activeIndex >= visibleCount) {
+      const win = computeCenteredOverlayWindow(displayedList.length, activeIndex, CUSTOMER_WINDOW_SIZE);
+      setWindowStart(win.start);
+      setVisibleCount(win.end);
+    }
+  }, [activeIndex, windowStart, visibleCount, displayedList.length, isOpen]);
 
   // Precompute A-Z jump positions
   const letterIndexMap = useMemo(() => {
@@ -473,6 +495,10 @@ export default function BillingCustomerSelector({
           setLockError(null);
           return;
         }
+        if (typeAhead.buffer.length > 0) {
+          typeAhead.clearBuffer();
+          return;
+        }
         if (filterQuery.length > 0) {
           setFilterQuery('');
           return;
@@ -493,6 +519,12 @@ export default function BillingCustomerSelector({
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
+        if (document.activeElement === searchInputRef.current) {
+          searchInputRef.current?.blur();
+          listContainerRef.current?.focus();
+          setActiveIndex(0);
+          return;
+        }
         setActiveIndex((prev) => Math.min(displayedList.length - 1, prev + stepCols));
         return;
       }
@@ -537,18 +569,22 @@ export default function BillingCustomerSelector({
         return;
       }
 
-      // Single-letter A-Z instant jump when search box is NOT focused (e.g. after Arrow nav)
-      if (
-        document.activeElement !== searchInputRef.current &&
-        e.key.length === 1 &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        !e.metaKey &&
-        /^[a-zA-Z]$/.test(e.key)
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        jumpToLetter(e.key.toUpperCase());
+      // Type-ahead jump when search box is NOT focused (1800ms auto-reset)
+      if (document.activeElement !== searchInputRef.current) {
+        if (e.key === 'Backspace' && typeAhead.buffer.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          typeAhead.popBufferChar();
+          return;
+        }
+        if (e.key === '/') {
+          e.preventDefault();
+          e.stopPropagation();
+          typeAhead.clearBuffer();
+          searchInputRef.current?.focus();
+          return;
+        }
+        typeAhead.handleTypeAheadKeyDown(e);
       }
     };
 
@@ -568,7 +604,7 @@ export default function BillingCustomerSelector({
     onClose,
     handleConfirmSelection,
     handleExecutePinOverride,
-    jumpToLetter,
+    typeAhead,
   ]);
 
   const activeLetterDisplay = useMemo(() => {
@@ -845,7 +881,36 @@ export default function BillingCustomerSelector({
 
         {/* Main Content: List View OR 3/2/1-Col Tiles View + Mobile Vertical A-Z Scrubber */}
         <div className="flex-1 overflow-hidden relative bg-white flex">
-          <div className="flex-1 overflow-y-auto pr-9 md:pr-0">
+          <div
+            ref={listContainerRef}
+            tabIndex={-1}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (visibleCount >= displayedList.length) return;
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 220) {
+                setVisibleCount((prev) => Math.min(displayedList.length, prev + CUSTOMER_WINDOW_SIZE));
+              }
+            }}
+            className="flex-1 overflow-y-auto pr-9 md:pr-0 outline-none relative"
+          >
+          {typeAhead.buffer.length > 0 && (
+            <div className="sticky top-2 z-20 flex justify-end px-4 pointer-events-none">
+              <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FFF7ED] border border-[#FDBA74] text-[#9A3412] text-xs font-semibold shadow-sm">
+                <span>Jumping: &ldquo;{typeAhead.buffer}&rdquo;</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    typeAhead.clearBuffer();
+                    listContainerRef.current?.focus();
+                  }}
+                  className="w-4 h-4 rounded-full bg-[#FED7AA] hover:bg-[#FDBA74] text-[#9A3412] inline-flex items-center justify-center font-bold cursor-pointer leading-none"
+                  aria-label="Clear jump"
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+          )}
           {displayedList.length === 0 ? (
             <div className="py-20 text-center space-y-2 text-slate-500">
               <Users className="w-10 h-10 text-slate-300 mx-auto" />
@@ -872,7 +937,14 @@ export default function BillingCustomerSelector({
                 <div className="w-36 text-right tabular-nums">Balance (Dr/Cr)</div>
                 <div className="w-24 text-right">Status</div>
               </div>
-              {displayedList.map((cust, idx) => (
+              {displayedList
+                .slice(
+                  filterQuery.trim() ? 0 : windowStart,
+                  Math.max((filterQuery.trim() ? 0 : windowStart) + CUSTOMER_WINDOW_SIZE, visibleCount)
+                )
+                .map((cust, sliceIdx) => {
+                const idx = (filterQuery.trim() ? 0 : windowStart) + sliceIdx;
+                return (
                 <div
                   key={cust.id}
                   ref={(el) => {
@@ -886,11 +958,19 @@ export default function BillingCustomerSelector({
                     onHover={() => setActiveIndex(idx)}
                   />
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 bg-[#F8FAFC] min-h-full content-start">
-              {displayedList.map((cust, idx) => (
+              {displayedList
+                .slice(
+                  filterQuery.trim() ? 0 : windowStart,
+                  Math.max((filterQuery.trim() ? 0 : windowStart) + CUSTOMER_WINDOW_SIZE, visibleCount)
+                )
+                .map((cust, sliceIdx) => {
+                const idx = (filterQuery.trim() ? 0 : windowStart) + sliceIdx;
+                return (
                 <div
                   key={cust.id}
                   ref={(el) => {
@@ -904,7 +984,8 @@ export default function BillingCustomerSelector({
                     onHover={() => setActiveIndex(idx)}
                   />
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
           </div>

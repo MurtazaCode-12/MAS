@@ -9,6 +9,7 @@ import { verifyMemoPinInput } from '@/components/MemoPinModal';
 import {
   applyOfflineMemoDelete,
   getLinkedReceiptImpact,
+  markInvoicesDeletedLocally,
   type LinkedReceiptImpact,
 } from '@/lib/offline-store';
 import { formatINR } from '@/lib/formatters';
@@ -177,6 +178,7 @@ export default function PinDeleteBillModal({
           inputRef.current?.focus();
           return;
         }
+        await markInvoicesDeletedLocally(storeId, [invoiceId]);
       } else {
         await applyOfflineMemoDelete({
           storeId,

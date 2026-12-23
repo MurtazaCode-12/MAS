@@ -127,6 +127,7 @@ import { formatBillingItemLabel, formatFullItemName } from '@/lib/item-display';
 import { useAuth } from '@/context/AuthContext';
 import BillSearchModal, { LoadedBillingInvoiceRecord } from '@/components/billing/BillSearchModal';
 import PinDeleteBillModal from '@/components/billing/PinDeleteBillModal';
+import { emitInvoicesDeleted, subscribeInvoicesDeleted } from '@/lib/invoice-delete-events';
 import MemoPinModal from '@/components/MemoPinModal';
 import DateInputDDMMYY from '@/components/DateInputDDMMYY';
 import { consumeInMemoryMemoModifyUnlock } from '@/lib/memo-pin';
@@ -706,6 +707,7 @@ export default function BillingScreen() {
   }, []);
   const [showBillSearchModal, setShowBillSearchModal] = useState<boolean>(false);
   const [showPinDeleteModal, setShowPinDeleteModal] = useState<boolean>(false);
+  const deletedInvoiceIdsRef = useRef<Set<string>>(new Set());
   const [billSearchDeleteTarget, setBillSearchDeleteTarget] =
     useState<LoadedBillingInvoiceRecord | null>(null);
   const [modifyPinUnlock, setModifyPinUnlock] = useState<{
@@ -782,6 +784,18 @@ export default function BillingScreen() {
   }, [selectedParty]);
 
   const activeStoreId = activeStore?.id || INITIAL_MOCK_STORE.id;
+
+  useEffect(() => {
+    return subscribeInvoicesDeleted(({ storeId, deletedIds }) => {
+      if (!activeStoreId || storeId !== activeStoreId) return;
+      for (const id of deletedIds) {
+        deletedInvoiceIdsRef.current.add(id);
+      }
+      if (editingInvoiceId && deletedIds.includes(editingInvoiceId)) {
+        void handleResetBill();
+      }
+    });
+  }, [activeStoreId, editingInvoiceId]);
 
   const resolvedCounterCashParty = useMemo(() => {
     const match = parties.find(
@@ -2897,7 +2911,9 @@ export default function BillingScreen() {
         }
       }
 
-      const sortedList = Array.from(mergedMap.values()).sort((a, b) => {
+      const sortedList = Array.from(mergedMap.values())
+        .filter((row) => !deletedInvoiceIdsRef.current.has(row.id))
+        .sort((a, b) => {
         const dCmp = a.invoice_date.localeCompare(b.invoice_date);
         if (dCmp !== 0) return dCmp;
         const cCmp = a.created_at.localeCompare(b.created_at);
@@ -3781,8 +3797,8 @@ export default function BillingScreen() {
   const handleOpenSelectedPartyLedger = () => {
     const path =
       !isCounterCashParty && selectedParty?.id
-        ? `/ledgers/customer?party=${encodeURIComponent(selectedParty.id)}`
-        : '/ledgers/customer';
+        ? `/ledgers?partyId=${encodeURIComponent(selectedParty.id)}`
+        : '/ledgers';
     router.push(path);
   };
 
@@ -7439,6 +7455,9 @@ export default function BillingScreen() {
               : selectedParty?.name || 'Counter Cash Customer'
           }
           onDeleted={(deletedNo) => {
+            const deletedId = billSearchDeleteTarget
+              ? billSearchDeleteTarget.id
+              : editingInvoiceId || '';
             const deletedType = billSearchDeleteTarget
               ? billSearchDeleteTarget.invoice_type
               : invoiceType;
@@ -7449,6 +7468,10 @@ export default function BillingScreen() {
               editingInvoiceId &&
                 (!billSearchDeleteTarget || billSearchDeleteTarget.id === editingInvoiceId)
             );
+            if (deletedId) {
+              deletedInvoiceIdsRef.current.add(deletedId);
+              emitInvoicesDeleted(activeStoreId, [deletedId]);
+            }
             setShowPinDeleteModal(false);
             setBillSearchDeleteTarget(null);
             void syncAccountingState(queryClient, activeStoreId, {

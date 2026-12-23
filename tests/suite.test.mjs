@@ -4446,18 +4446,20 @@ describe('Prompt 63: Party/Item Cleanup, Billing Flow, Monthly Memo & A5 Memo Te
     }
 
     const customerLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/ledgers/customer/page.tsx'), 'utf8');
-    assert.equal(customerLedgerSrc.includes("neq('status', 'VOIDED')"), true);
-    assert.equal(customerLedgerSrc.includes("neq('status', 'CANCELLED')"), true);
-    assert.equal(customerLedgerSrc.includes('includeConvertedMemos: true'), true);
+    assert.equal(customerLedgerSrc.includes('LegacyLedgerRedirect'), true);
+    const unifiedUtilsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/unified-ledger-utils.ts'), 'utf8');
+    assert.equal(unifiedUtilsSrc.includes("st === 'VOIDED'"), true);
+    assert.equal(unifiedUtilsSrc.includes("st === 'CANCELLED'"), true);
+    assert.equal(unifiedUtilsSrc.includes('isConverted'), true);
 
     for (const rel of [
       'src/app/ledgers/area/page.tsx',
       'src/app/ledgers/salesperson/page.tsx',
+      'src/app/ledgers/bills/page.tsx',
+      'src/app/bills/page.tsx',
     ]) {
       const src = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
-      assert.equal(src.includes("neq('status', 'VOIDED')"), true);
-      assert.equal(src.includes("neq('status', 'CANCELLED')"), true);
-      assert.equal(src.includes("or('is_converted.is.null,is_converted.eq.false')"), true);
+      assert.equal(src.includes('LegacyLedgerRedirect'), true);
     }
 
     const billingSrc = fs.readFileSync(
@@ -5287,12 +5289,14 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     const appShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/layout/AppShell.tsx'), 'utf8');
     const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/billing/BillingScreen.tsx'), 'utf8');
     const custLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/app/ledgers/customer/page.tsx'), 'utf8');
+    const unifiedLedgerSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/unified-ledger-utils.ts'), 'utf8');
 
     assert.equal(appShellSrc.includes('h-dvh max-h-dvh overflow-hidden'), true);
     for (const label of ['Save (F4)', 'Modify', 'Ledger', 'WhatsApp', 'PDF', 'Delete', 'Other Charges / Freight', 'Net Total']) {
       assert.equal(billingSrc.includes(label), true, `Billing must include ${label}`);
     }
-    assert.equal(custLedgerSrc.includes('includeConvertedMemos: true'), true);
+    assert.equal(custLedgerSrc.includes('LegacyLedgerRedirect'), true);
+    assert.equal(unifiedLedgerSrc.includes('isConverted'), true);
   });
 
   test('70. Post-Save Auto-Preview, 1:1 Iframe Print Dispatch, Duplicate-Save Guard & Manual New Reset contracts', () => {
@@ -6646,5 +6650,228 @@ describe('Test 84: 2-Level Type-Ahead Jump, 1800ms Auto-Reset, Repeated-Letter C
     );
     assert.match(hookSrc, /timeoutMs\s*=\s*1800/);
     assert.match(hookSrc, /return\s*\(\)\s*=>\s*\{\s*clearTimer\(\);\s*\};/);
+  });
+});
+
+describe('Test 85: Return-Bill Signed Stock Reversal, Unified Master Ledger Modes & Auto Paper Size', () => {
+  test('computeSignedStockReversalDelta, buildUnifiedLedgerData (STANDARD/BILL_WISE/AMOUNT_WISE), and resolveLedgerPrintPaperSize work accurately', () => {
+    const { computeSignedStockReversalDelta } = loadTsModule('src/lib/invoice-delete-events.ts');
+    const {
+      buildUnifiedLedgerData,
+      resolveLedgerPrintPaperSize,
+    } = loadTsModule('src/lib/unified-ledger-utils.ts');
+
+    // 1. Signed stock reversal delta
+    assert.equal(computeSignedStockReversalDelta({ quantity: 5, ratePaise: 10000 }), 5);
+    assert.equal(computeSignedStockReversalDelta({ quantity: -2, ratePaise: 10000 }), -2);
+    assert.equal(computeSignedStockReversalDelta({ quantity: 2, ratePaise: -15000 }), -2);
+
+    // 2. Auto paper size (A5 for 1 customer, A4 for 0/2+/Area, respects manual override)
+    assert.equal(
+      resolveLedgerPrintPaperSize({
+        selectedCustomerIds: ['c1'],
+        selectedAreaIds: [],
+        selectedSalespersons: [],
+      }),
+      'A5'
+    );
+    assert.equal(
+      resolveLedgerPrintPaperSize({
+        selectedCustomerIds: ['c1', 'c2'],
+        selectedAreaIds: [],
+        selectedSalespersons: [],
+      }),
+      'A4'
+    );
+    assert.equal(
+      resolveLedgerPrintPaperSize({
+        selectedCustomerIds: ['c1'],
+        selectedAreaIds: ['A1'],
+        selectedSalespersons: [],
+      }),
+      'A4'
+    );
+    assert.equal(
+      resolveLedgerPrintPaperSize({
+        selectedCustomerIds: ['c1'],
+        selectedAreaIds: [],
+        selectedSalespersons: [],
+        manualOverride: 'A4',
+      }),
+      'A4'
+    );
+
+    const parties = [{ id: 'p1', name: 'SHREE TRADERS' }];
+    const invoices = [
+      {
+        id: 'i1',
+        party_id: 'p1',
+        invoice_number: '10',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-05',
+        grand_total_paise: 50000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'i2',
+        party_id: 'p1',
+        invoice_number: '2',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-01',
+        grand_total_paise: 20000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'i3',
+        party_id: 'p1',
+        invoice_number: '1',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-01',
+        grand_total_paise: 90000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: true,
+        converted_invoice_id: 'i4',
+      },
+      {
+        id: 'i4',
+        party_id: 'p1',
+        invoice_number: 'INV-1',
+        invoice_type: 'PAKKA_GST',
+        invoice_date: '2026-12-02',
+        grand_total_paise: 90000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: false,
+      },
+      {
+        id: 'i5',
+        party_id: 'p1',
+        invoice_number: '99',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-03',
+        grand_total_paise: 30000,
+        paid_amount_paise: 0,
+        status: 'CANCELLED',
+        is_converted: false,
+      },
+    ];
+
+    // 3. STANDARD: separate Tax & Memo subtotals, zero double-counting of converted memo i3
+    const std = buildUnifiedLedgerData({ parties, invoices, receipts: [], viewMode: 'STANDARD' });
+    assert.equal(std.groups.length, 1);
+    assert.equal(std.groups[0].taxInvoiceTotalPaise, 90000);
+    assert.equal(std.groups[0].estimateMemoTotalPaise, 70000);
+    assert.equal(std.groups[0].closingBalancePaise, 160000);
+
+    // 4. BILL_WISE: oldest-to-newest excluding cancelled & converted memos
+    const bw = buildUnifiedLedgerData({ parties, invoices, receipts: [], viewMode: 'BILL_WISE' });
+    assert.deepEqual(
+      bw.flatRows.map((r) => r.refNo),
+      ['2', 'INV-1', '10']
+    );
+
+    // 5. AMOUNT_WISE: High-to-Low & Low-to-High
+    const awDesc = buildUnifiedLedgerData({
+      parties,
+      invoices,
+      receipts: [],
+      viewMode: 'AMOUNT_WISE',
+      amountSortDirection: 'DESC',
+    });
+    assert.deepEqual(
+      awDesc.flatRows.map((r) => r.pendingBalancePaise),
+      [90000, 50000, 20000]
+    );
+    const awAsc = buildUnifiedLedgerData({
+      parties,
+      invoices,
+      receipts: [],
+      viewMode: 'AMOUNT_WISE',
+      amountSortDirection: 'ASC',
+    });
+    assert.deepEqual(
+      awAsc.flatRows.map((r) => r.pendingBalancePaise),
+      [20000, 50000, 90000]
+    );
+  });
+});
+
+describe('Test 86: Master Ledger Safe Columns, Quick Search & MultiSelect Enter+Spacebar Flow', () => {
+  test('Master Ledger omits converted_to_invoice_number/customer_name/deleted_at, resolves converted_invoice_id in memory, filters Quick Search, and handles MultiSelect keyboard state machine', () => {
+    const {
+      buildUnifiedLedgerData,
+      filterLedgerRowsByQuickSearch,
+    } = loadTsModule('src/lib/unified-ledger-utils.ts');
+    const { resolveMultiSelectKeyAction } = loadTsModule('src/lib/multi-select-utils.ts');
+
+    // 1. Source guard: zero converted_to_invoice_number, customer_name, or deleted_at in Master Ledger
+    const ledgerPageSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/app/ledgers/page.tsx'),
+      'utf8'
+    );
+    assert.equal(ledgerPageSrc.includes('converted_to_invoice_number'), false);
+    assert.equal(ledgerPageSrc.includes('customer_name'), false);
+    assert.equal(ledgerPageSrc.includes('deleted_at'), false);
+    assert.equal(ledgerPageSrc.includes('converted_invoice_id'), true);
+
+    // 2. In-memory converted_invoice_id resolution + Rs.0 balance impact
+    const parties = [{ id: 'p1', name: 'SHREE RAM TRADERS', area_name: 'Market Yard' }];
+    const invoices = [
+      {
+        id: 'm1',
+        party_id: 'p1',
+        invoice_number: '12',
+        invoice_type: 'KACCHA_ESTIMATE',
+        invoice_date: '2026-12-10',
+        grand_total_paise: 45000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: true,
+        converted_invoice_id: 't1',
+        notes: 'Old memo',
+      },
+      {
+        id: 't1',
+        party_id: 'p1',
+        invoice_number: 'INV-105',
+        invoice_type: 'PAKKA_GST',
+        invoice_date: '2026-12-11',
+        grand_total_paise: 45000,
+        paid_amount_paise: 0,
+        status: 'ACTIVE',
+        is_converted: false,
+        notes: 'Brass fittings',
+      },
+    ];
+    const res = buildUnifiedLedgerData({ parties, invoices, receipts: [], viewMode: 'STANDARD' });
+    assert.equal(res.groups[0].rows[0].convertedToNumber, 'INV-105');
+    assert.equal(res.groups[0].estimateMemoTotalPaise, 0);
+    assert.equal(res.groups[0].taxInvoiceTotalPaise, 45000);
+    assert.equal(res.groups[0].closingBalancePaise, 45000);
+
+    // 3. Quick Search across RefNo, Party, Amount, Remarks
+    assert.equal(filterLedgerRowsByQuickSearch(res.flatRows, 'INV-105').length, 2);
+    assert.equal(filterLedgerRowsByQuickSearch(res.flatRows, 'Converted').length, 1);
+    assert.equal(filterLedgerRowsByQuickSearch(res.flatRows, '450').length, 2);
+    assert.equal(filterLedgerRowsByQuickSearch(res.flatRows, 'brass').length, 1);
+
+    // 4. MultiSelect keyboard state machine
+    assert.equal(
+      resolveMultiSelectKeyAction({ key: ' ', isInsideInput: true, inputValue: 'SHREE' }),
+      'ALLOW_INPUT'
+    );
+    assert.equal(
+      resolveMultiSelectKeyAction({ key: ' ', isInsideInput: false, inputValue: '' }),
+      'TOGGLE_KEEP_OPEN'
+    );
+    assert.equal(
+      resolveMultiSelectKeyAction({ key: 'Enter', isInsideInput: false, inputValue: '' }),
+      'CONFIRM_CLOSE'
+    );
   });
 });

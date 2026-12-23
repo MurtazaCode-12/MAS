@@ -34,6 +34,7 @@ import { buildCatalogEntriesFromProducts } from '@/lib/catalog-filter';
 
 // Singleton in-memory snapshot for zero-wait synchronous access anywhere
 export interface MasterDataSnapshot {
+  storeId: string;
   products: CachedProduct[];
   parties: CachedParty[];
   categories: CachedProductCategory[];
@@ -46,6 +47,7 @@ export interface MasterDataSnapshot {
 }
 
 export const masterDataMemoryStore: MasterDataSnapshot = {
+  storeId: '',
   products: [],
   parties: [],
   categories: INITIAL_MOCK_CATEGORIES,
@@ -282,22 +284,82 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
   );
   const routes = useMemo(() => routesQuery.data ?? [], [routesQuery.data]);
 
+  // Strict tenant isolation: clear singleton memory store on activeStoreId switch and pre-warm from IndexedDB (< 20ms)
+  useEffect(() => {
+    if (masterDataMemoryStore.storeId !== activeStoreId) {
+      masterDataMemoryStore.storeId = activeStoreId;
+      masterDataMemoryStore.products = [];
+      masterDataMemoryStore.parties = [];
+      masterDataMemoryStore.customerOverlayRecords = [];
+      masterDataMemoryStore.itemOverlayRecords = [];
+      masterDataMemoryStore.isReady = false;
+    }
+    if (!canFetchCatalog || !activeStoreId) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [cachedProds, cachedParties] = await Promise.all([
+          getCachedProducts(),
+          getCachedParties(),
+        ]);
+        if (cancelled) return;
+        const storeProds = cachedProds
+          .filter((p) => !p.store_id || p.store_id === activeStoreId)
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+        const storeParties = cachedParties
+          .filter((p) => !p.store_id || p.store_id === activeStoreId)
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+        if (storeProds.length > 0 && !queryClient.getQueryData(['products', activeStoreId])) {
+          queryClient.setQueryData(['products', activeStoreId], storeProds);
+        }
+        if (storeParties.length > 0 && !queryClient.getQueryData(['parties', activeStoreId])) {
+          queryClient.setQueryData(['parties', activeStoreId], storeParties);
+        }
+      } catch {
+        // Non-fatal if IndexedDB is unavailable
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStoreId, canFetchCatalog, queryClient]);
+
   // TanStack Query In-Memory Catalog Index (staleTime: Infinity, gcTime: 60 mins)
   const productsQuery = useQuery<CachedProduct[]>({
     queryKey: ['products', activeStoreId],
     queryFn: async () => {
+      const normalizeProductsList = (list: CachedProduct[]) =>
+        list
+          .filter((p) => !p.store_id || p.store_id === activeStoreId)
+          .map((p) => {
+            const pid = isValidUUID(p.id) ? p.id : generateUUID();
+            return {
+              ...p,
+              id: pid,
+              sizes: p.sizes?.map((s) => ({ ...s, id: isValidUUID(s.id) ? s.id : generateUUID(), product_id: pid })),
+              variants: p.variants?.map((v) => ({ ...v, id: isValidUUID(v.id) ? v.id : generateUUID(), product_id: pid })),
+            };
+          })
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+      const cached = await getCachedProducts();
+      const storeCached = cached.filter((p) => !p.store_id || p.store_id === activeStoreId);
+      if (storeCached.length > 0) {
+        // Return IndexedDB immediately (< 20ms) and refresh silently from Supabase in background
+        void syncMasterDataFromSupabase(activeStoreId, { scopes: ['products'] })
+          .then(async () => {
+            const fresh = await getCachedProducts();
+            queryClient.setQueryData(['products', activeStoreId], normalizeProductsList(fresh));
+          })
+          .catch(() => undefined);
+        return normalizeProductsList(storeCached);
+      }
+
       await syncMasterDataFromSupabase(activeStoreId, { scopes: ['products'] }).catch(() => undefined);
       const list = await getCachedProducts();
-      const normalized = list.map((p) => {
-        const pid = isValidUUID(p.id) ? p.id : generateUUID();
-        return {
-          ...p,
-          id: pid,
-          sizes: p.sizes?.map((s) => ({ ...s, id: isValidUUID(s.id) ? s.id : generateUUID(), product_id: pid })),
-          variants: p.variants?.map((v) => ({ ...v, id: isValidUUID(v.id) ? v.id : generateUUID(), product_id: pid })),
-        };
-      });
-      return normalized.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      return normalizeProductsList(list);
     },
     enabled: canFetchCatalog,
     staleTime: Infinity,
@@ -305,15 +367,36 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
     refetchInterval: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    placeholderData: () => (masterDataMemoryStore.products.length > 0 ? masterDataMemoryStore.products : undefined),
+    placeholderData: () =>
+      masterDataMemoryStore.storeId === activeStoreId && masterDataMemoryStore.products.length > 0
+        ? masterDataMemoryStore.products
+        : undefined,
   });
 
   const partiesQuery = useQuery<CachedParty[]>({
     queryKey: ['parties', activeStoreId],
     queryFn: async () => {
+      const sortParties = (list: CachedParty[]) =>
+        list
+          .filter((p) => !p.store_id || p.store_id === activeStoreId)
+          .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+      const cached = await getCachedParties();
+      const storeCached = cached.filter((p) => !p.store_id || p.store_id === activeStoreId);
+      if (storeCached.length > 0) {
+        // Return IndexedDB immediately (< 20ms) and refresh silently from Supabase in background
+        void syncMasterDataFromSupabase(activeStoreId, { scopes: ['parties'] })
+          .then(async () => {
+            const fresh = await getCachedParties();
+            queryClient.setQueryData(['parties', activeStoreId], sortParties(fresh));
+          })
+          .catch(() => undefined);
+        return sortParties(storeCached);
+      }
+
       await syncMasterDataFromSupabase(activeStoreId, { scopes: ['parties'] }).catch(() => undefined);
       const list = await getCachedParties();
-      return [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      return sortParties(list);
     },
     enabled: canFetchCatalog,
     staleTime: Infinity,
@@ -321,12 +404,15 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
     refetchInterval: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    placeholderData: () => (masterDataMemoryStore.parties.length > 0 ? masterDataMemoryStore.parties : undefined),
+    placeholderData: () =>
+      masterDataMemoryStore.storeId === activeStoreId && masterDataMemoryStore.parties.length > 0
+        ? masterDataMemoryStore.parties
+        : undefined,
   });
 
-  const products = productsQuery.data ?? masterDataMemoryStore.products;
-  const parties = partiesQuery.data ?? masterDataMemoryStore.parties;
-  const isReady = productsQuery.isFetched || partiesQuery.isFetched || masterDataMemoryStore.isReady;
+  const products = productsQuery.data ?? (masterDataMemoryStore.storeId === activeStoreId ? masterDataMemoryStore.products : []);
+  const parties = partiesQuery.data ?? (masterDataMemoryStore.storeId === activeStoreId ? masterDataMemoryStore.parties : []);
+  const isReady = productsQuery.isFetched || partiesQuery.isFetched || (masterDataMemoryStore.storeId === activeStoreId && masterDataMemoryStore.isReady);
 
   // Pre-computed overlay records memoized for <5ms local A-Z filtering
   const customerOverlayRecords = useMemo(() => {
@@ -339,6 +425,7 @@ export function MasterDataProvider({ children }: { children: React.ReactNode }) 
 
   // Keep synchronous singleton snapshot updated
   useEffect(() => {
+    masterDataMemoryStore.storeId = activeStoreId;
     masterDataMemoryStore.products = products;
     masterDataMemoryStore.parties = parties;
     masterDataMemoryStore.categories = categories;

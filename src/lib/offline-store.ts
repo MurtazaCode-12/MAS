@@ -10,6 +10,7 @@ import {
 import { sanitizeInvoiceSyncPayload, logMasSyncError } from './invoice-sync-sanitizer';
 import { stripPartyCodePrefix } from './party-name';
 import { mergeTypeAndSize } from './item-display';
+import { computeSignedStockReversalDelta, emitInvoicesDeleted } from './invoice-delete-events';
 export { isNetworkOfflineError, sanitizeInvoiceSyncPayload, logMasSyncError };
 
 export const UOM_MAP: Record<string, string> = {
@@ -5166,6 +5167,43 @@ export async function getLinkedReceiptImpact(
 }
 
 /**
+ * Immediately marks deleted invoice IDs as CANCELLED in local IndexedDB caches and broadcasts
+ * `mas:invoices-deleted` so Billing Prev/Next history and open screens clean up instantaneously.
+ */
+export async function markInvoicesDeletedLocally(
+  storeId: string,
+  invoiceIds: string[]
+): Promise<void> {
+  const cleanIds = Array.from(new Set(invoiceIds.map((id) => String(id || '').trim()).filter(Boolean)));
+  if (!storeId || cleanIds.length === 0) return;
+  try {
+    const db = await getDB();
+    const nowIso = new Date().toISOString();
+    for (const id of cleanIds) {
+      await db.delete('offline_invoices', id).catch(() => undefined);
+      const existingCached = await db.get('cached_invoices', id).catch(() => undefined);
+      if (existingCached) {
+        await db
+          .put('cached_invoices', {
+            ...existingCached,
+            status: 'CANCELLED',
+            payment_status: 'CANCELLED',
+            paid_amount_paise: 0,
+            balance_amount_paise: 0,
+            balance_due_paise: 0,
+            voided_at: nowIso,
+            updated_at: nowIso,
+          })
+          .catch(() => undefined);
+      }
+    }
+  } catch {
+    // Non-fatal if IndexedDB is unavailable
+  }
+  emitInvoicesDeleted(storeId, cleanIds);
+}
+
+/**
  * Applies a PIN-verified Estimate Memo deletion locally in IndexedDB (mirroring Case A
  * single-bill receipt cancellation, Case B multi-bill receipt reduction with zero On-Account
  * leftover, and signed stock delta restoration) and queues `invoice_delete` for server sync
@@ -5199,7 +5237,11 @@ export async function applyOfflineMemoDelete(params: {
         if (!pid) continue;
         const cachedProd = await prodTx.store.get(pid);
         if (!cachedProd) continue;
-        const delta = Number(ln?.base_quantity_deducted ?? ln?.quantity ?? 0);
+        const delta = computeSignedStockReversalDelta({
+          baseQuantityDeducted: ln?.base_quantity_deducted,
+          quantity: ln?.quantity_billed ?? ln?.quantity,
+          ratePaise: ln?.unit_rate_paise ?? ln?.rate_paise,
+        });
         if (!Number.isFinite(delta) || delta === 0) continue;
         await prodTx.store.put({
           ...cachedProd,
@@ -5254,6 +5296,7 @@ export async function applyOfflineMemoDelete(params: {
     const idem = offlineRec.payload?.idempotency_key || params.invoiceId;
     await db.delete('pending_sync_queue', `invoice:${idem}`).catch(() => undefined);
     emitMasterQueueUpdated({ storeId: params.storeId, action: 'deleted_offline_memo' });
+    emitInvoicesDeleted(params.storeId, [params.invoiceId]);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { invoiceId: params.invoiceId } }));
       window.dispatchEvent(
@@ -5277,6 +5320,7 @@ export async function applyOfflineMemoDelete(params: {
       updated_at: nowIso,
     });
   }
+  emitInvoicesDeleted(params.storeId, [params.invoiceId]);
 
   const cleanPayload = buildOfflineMemoDeleteQueuePayload(params);
   await db.delete('pending_sync_queue', `invoice_update:${params.invoiceId}`).catch(() => undefined);
