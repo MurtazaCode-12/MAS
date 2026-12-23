@@ -16,6 +16,8 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { formatUserError } from '@/lib/format-user-error';
 import {
   applyOfflineMemoDelete,
@@ -689,20 +691,18 @@ function SalespersonLedgerContent() {
           <>
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="text-[14px] font-bold text-slate-800">From</span>
-              <input
-                type="date"
+              <DateInputDDMMYY
                 value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+                onChange={(nextIso) => setFromDate(nextIso)}
+                className="h-9 w-32 bg-white border border-slate-300 rounded mas-focus-ring"
               />
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <span className="text-[14px] font-bold text-slate-800">To</span>
-              <input
-                type="date"
+              <DateInputDDMMYY
                 value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
-                className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+                onChange={(nextIso) => setToDate(nextIso)}
+                className="h-9 w-32 bg-white border border-slate-300 rounded mas-focus-ring"
               />
             </div>
 
@@ -865,8 +865,12 @@ function SalespersonLedgerContent() {
                     <tr
                       key={row.invoiceId}
                       data-ledger-row-idx={rowIdx}
-                      onClick={() => setFocusedRowIdx(rowIdx)}
-                      className={`font-semibold transition-colors ${
+                      onClick={(e) => {
+                        setFocusedRowIdx(rowIdx);
+                        if (shouldIgnoreRowClick(e)) return;
+                        router.push(`/?edit=${encodeURIComponent(row.invoiceId)}`);
+                      }}
+                      className={`font-semibold transition-colors cursor-pointer ${
                         isSelected
                           ? 'bg-rose-100'
                           : !row.isMemo
@@ -960,8 +964,12 @@ function SalespersonLedgerContent() {
                     <tr
                       key={row.invoiceId}
                       data-ledger-row-idx={rowIdx}
-                      onClick={() => setFocusedRowIdx(rowIdx)}
-                      className={`font-semibold transition-colors ${
+                      onClick={(e) => {
+                        setFocusedRowIdx(rowIdx);
+                        if (shouldIgnoreRowClick(e)) return;
+                        router.push(`/?edit=${encodeURIComponent(row.invoiceId)}`);
+                      }}
+                      className={`font-semibold transition-colors cursor-pointer ${
                         isSelected
                           ? 'bg-rose-100'
                           : isTaxRow
@@ -1070,7 +1078,11 @@ function SalespersonLedgerContent() {
         }
         onClose={() => setDeletePinOpen(false)}
         onVerified={async ({ rawPin, pinHash, deferredToServerBcrypt }) => {
-          const idsToDelete = Array.from(selectedMemoIds);
+          const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          const idsToDelete = Array.from(selectedMemoIds).filter((id) => uuidRe.test(id));
+          if (idsToDelete.length === 0) {
+            throw new Error('No valid Estimate Memo IDs selected for deletion.');
+          }
           const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
           let deletedCount = 0;
 
@@ -1087,10 +1099,17 @@ function SalespersonLedgerContent() {
                 p_store_id: storeId,
                 p_invoice_id: invId,
                 p_approval_pin: deferredToServerBcrypt ? rawPin : null,
-                p_reason: 'Deleted from Salesperson Ledger with Delete Memo PIN',
+                p_reason: '',
                 p_delete_pin_hash: deferredToServerBcrypt ? null : pinHash,
               });
               if (error) {
+                console.error('[MAS Delete Error]', {
+                  code: error.code,
+                  message: error.message,
+                  details: error.details,
+                  hint: error.hint,
+                  ids: idsToDelete,
+                });
                 throw new Error(formatUserError(error).message);
               }
               if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
@@ -1102,7 +1121,7 @@ function SalespersonLedgerContent() {
                 storeId,
                 invoiceId: invId,
                 invoiceNumber: matchedDocNo,
-                reason: 'Deleted from Salesperson Ledger (Offline)',
+                reason: '',
                 deletePinHash: pinHash,
               });
               deletedCount += 1;

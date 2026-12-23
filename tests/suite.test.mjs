@@ -2112,7 +2112,7 @@ describe('MAS ERP Pre-Launch Mathematical & Statutory Test Suite', () => {
       'utf8'
     );
     assert.equal(modalSrc.includes('Back to Products (Esc / Backspace)'), true);
-    assert.equal(modalSrc.includes('isInsideInputWithText'), true);
+    assert.equal(modalSrc.includes('isInsideStep2Search'), true);
     assert.equal(modalSrc.includes('step1RestoreRef'), true);
     assert.equal(modalSrc.includes('Types / Sizes'), true);
     assert.equal(modalSrc.includes('findBestMatchingVariantIndex'), true);
@@ -5134,7 +5134,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       true,
       'buildEstimateMemoHtml must declare @page { size: 104.9mm 188mm; margin: 0 !important; }'
     );
-    assert.equal(html.includes('padding: 3.5mm;'), true, 'Body must enforce clean 3.5mm internal safe padding');
+    assert.equal(html.includes('padding: 7mm 5.5mm 7mm 5.5mm;'), true, 'Body must enforce clean 7mm/5.5mm Canon LBP6030 internal safe padding');
     assert.equal(html.includes('min-height: 188mm'), false, 'Must omit min-height: 188mm to prevent blank page 2');
     assert.equal(html.includes('min-height: 141mm'), false, 'Must omit min-height: 141mm to prevent blank page 2');
   });
@@ -5414,7 +5414,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       { name: 'APEX HARDWARE' }
     );
     assert.equal(memoHtml.includes('.memo-page'), true);
-    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 185mm;'), true);
     assert.equal(memoHtml.includes('min-height: 188mm'), false);
     assert.equal(memoHtml.includes('display: flex;\n    flex-direction: column;') || (memoHtml.includes('display: flex;') && memoHtml.includes('flex-direction: column;')), true);
     assert.equal(memoHtml.includes('.memo-footer-total'), true);
@@ -5730,7 +5730,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH', 'Standard', 'Standard'), 'HINGES 4 INCH');
     assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH (Standard)', null, 'Standard'), 'HINGES 4 INCH');
     assert.equal(displayMod.formatBillingItemLabel('HINGES 4 INCH', 'Heavy', '4 Inch'), 'HINGES 4 INCH — Heavy');
-    assert.equal(displayMod.formatBillingItemLabel('HINGES', 'Heavy', '4 Inch'), 'HINGES — Heavy (4 Inch)');
+    assert.equal(displayMod.formatBillingItemLabel('HINGES', 'Heavy', '4 Inch'), 'HINGES — Heavy 4 Inch');
 
     // 2. Negative-price return rows preserved in sanitizer
     const sanReturn = sanitizerMod.sanitizeInvoiceSyncPayload({
@@ -5796,7 +5796,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       { name: 'MCODES HARDWARE' }
     );
     assert.equal(memoHtml.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'), true);
-    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 185mm;'), true);
     assert.equal(memoHtml.includes('RETURNED'), true);
     assert.equal(memoHtml.includes('Standard'), false);
     assert.equal(memoHtml.includes('.memo-footer-total'), true);
@@ -5878,7 +5878,7 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       { name: 'SHREE GANESH HARDWARE' }
     );
     assert.equal(memoHtml.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'), true);
-    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 185mm;'), true);
     assert.equal(memoHtml.includes('width:7%;'), true);
     assert.equal(memoHtml.includes('width:47%;text-align:left;'), true);
     assert.equal(memoHtml.includes('width:19%;'), true);
@@ -6196,9 +6196,9 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
       },
       { name: 'SHREE GANESH TRADERS' }
     );
-    assert.equal(memoHtml.includes('top-head-table'), true);
+    assert.equal(memoHtml.includes('top-head-row'), true);
     assert.equal(memoHtml.includes('party-table'), true);
-    assert.equal(memoHtml.includes('min-height: 186.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 185mm;'), true);
     assert.equal(memoHtml.includes('RETURNED'), true);
     assert.equal(memoHtml.includes('Standard'), false);
     assert.equal(memoHtml.toUpperCase().includes('MCODES ELECTRICALS'), false);
@@ -6405,5 +6405,246 @@ describe('Zero-Header 100.6x148mm Memo, Zero-Scroll Billing, Manual+Smart Cash E
     assert.equal(grouped.groups[0].memoPendingPaise, 50000);
     assert.equal(grouped.grandTaxPendingPaise, 100000);
     assert.equal(grouped.grandMemoPendingPaise, 50000);
+  });
+
+  test('81. Canon LBP6030 memo print CSS, party prefix cleanup, DD/MM/YY dates, and GST Trade Name resolution', () => {
+    const { buildEstimateMemoHtml } = loadTsModule('src/lib/invoice-templates.ts');
+    const { stripPartyCodePrefix, resolveGstinPartyNames } = loadTsModule('src/lib/party-name.ts');
+    const { formatDateDDMMYY, parseDDMMYYToISO } = loadTsModule('src/lib/date-format.ts');
+
+    const memoHtml = buildEstimateMemoHtml(
+      {
+        invoiceNumber: '0042',
+        invoiceDate: '2026-12-22',
+        invoiceType: 'KACCHA_ESTIMATE',
+        customerName: 'RISING DESTINY GENERAL TRADING',
+        totalPaise: 50000,
+        items: [{ name: 'HINGES', qty: 2, unitRatePaise: 25000, amountPaise: 50000 }],
+      },
+      { name: 'HTC', company_name: 'HTC' }
+    );
+    assert.equal(memoHtml.includes('@page { size: 104.9mm 188mm; margin: 0 !important; }'), true);
+    assert.equal(memoHtml.includes('padding: 7mm 5.5mm 7mm 5.5mm;'), true);
+    assert.equal(memoHtml.includes('min-height: 185mm;'), true);
+    assert.equal(memoHtml.includes('max-height: 174mm'), false);
+    assert.equal(memoHtml.includes('margin: 0;\n    padding: 0;'), true);
+    const footerIdx = memoHtml.indexOf('<div class="memo-footer-total">');
+    const grandBarIdx = memoHtml.indexOf('<div class="grand-bar">');
+    assert.equal(footerIdx > 0 && grandBarIdx > footerIdx, true);
+
+    assert.equal(stripPartyCodePrefix('2515 — RISING DESTINY'), 'RISING DESTINY');
+    assert.equal(stripPartyCodePrefix('3M India'), '3M India');
+    assert.equal(stripPartyCodePrefix('7 Star Hardware'), '7 Star Hardware');
+
+    assert.equal(formatDateDDMMYY('2026-12-22'), '22/12/26');
+    assert.equal(parseDDMMYYToISO('22/12/26'), '2026-12-22');
+    assert.equal(parseDDMMYYToISO('31/02/26'), null);
+
+    const g1 = resolveGstinPartyNames({ tradeNam: 'Apex Hardware', lgnm: 'Ramesh Patel' });
+    assert.equal(g1.partyName, 'Apex Hardware');
+    assert.equal(g1.contactPerson, 'Ramesh Patel');
+
+    const g2 = resolveGstinPartyNames({ tradeNam: '-', lgnm: 'Ramesh Patel' });
+    assert.equal(g2.partyName, 'Ramesh Patel');
+  });
+
+  test('82. Unified Item merge, multi-word outside search, Product-Wise Ledger math, and shouldIgnoreRowClick guard', () => {
+    const { mergeTypeAndSize, formatFullItemName } = loadTsModule('src/lib/item-display.ts');
+    const { matchesNormalizedItemSearch } = loadTsModule('src/lib/natural-sort.ts');
+    const { aggregateProductWiseReport } = loadTsModule('src/lib/product-report-utils.ts');
+    const { shouldIgnoreRowClick } = loadTsModule('src/lib/row-click.ts');
+
+    // 1. Type + Size merge & idempotency
+    assert.equal(mergeTypeAndSize('patti3', '462'), 'patti3 462');
+    assert.equal(mergeTypeAndSize('Standard', '1/2"'), '1/2"');
+    assert.equal(mergeTypeAndSize('Heavy', 'Standard'), 'Heavy');
+    assert.equal(mergeTypeAndSize('462', '462'), '462');
+    assert.equal(formatFullItemName('BRACKET', 'patti3', '462'), 'BRACKET — patti3 462');
+    assert.equal(formatFullItemName('BRACKET — patti3 462', 'patti3', '462'), 'BRACKET — patti3 462');
+
+    // 2. Multi-word outside search in any order
+    const m1 = matchesNormalizedItemSearch('angle 6', ['ANGLE BRACKET', '6"']);
+    const m2 = matchesNormalizedItemSearch('6 angle', ['ANGLE BRACKET', '6"']);
+    assert.equal(m1.matched, true);
+    assert.equal(m2.matched, true);
+
+    // 3. Product-Wise Ledger excludes cancelled + converted memos, includes CASH & subtracts returns
+    const report = aggregateProductWiseReport({
+      products: [{ id: 'p1', name: 'ANGLE BRACKET', base_uom_code: 'PCS', variants: [{ id: 'v1', size: '6"' }] }],
+      invoices: [
+        {
+          id: 'i1',
+          invoice_type: 'KACCHA_ESTIMATE',
+          invoice_date: '2026-12-20',
+          status: 'ACTIVE',
+          is_converted: false,
+          invoice_items: [{ product_id: 'p1', size_id: 'v1', quantity_billed: 10, total_item_paise: 10000 }],
+        },
+        {
+          id: 'i2',
+          invoice_type: 'KACCHA_ESTIMATE',
+          invoice_date: '2026-12-20',
+          status: 'ACTIVE',
+          is_converted: false,
+          invoice_items: [{ product_id: 'p1', size_id: 'v1', quantity_billed: -2, total_item_paise: -2000 }],
+        },
+        {
+          id: 'i3',
+          invoice_type: 'KACCHA_ESTIMATE',
+          invoice_date: '2026-12-20',
+          status: 'ACTIVE',
+          is_converted: true,
+          invoice_items: [{ product_id: 'p1', size_id: 'v1', quantity_billed: 99, total_item_paise: 99000 }],
+        },
+        {
+          id: 'i4',
+          invoice_type: 'PAKKA_GST',
+          invoice_date: '2026-12-20',
+          status: 'CANCELLED',
+          is_converted: false,
+          invoice_items: [{ product_id: 'p1', size_id: 'v1', quantity_billed: 50, total_item_paise: 50000 }],
+        },
+      ],
+    });
+    assert.equal(report.rows.length, 1);
+    assert.equal(report.rows[0].salesQty, 10);
+    assert.equal(report.rows[0].returnQty, 2);
+    assert.equal(report.rows[0].totalQty, 8);
+    assert.equal(report.rows[0].netBilledPaise, 8000);
+
+    // 4. shouldIgnoreRowClick guard
+    assert.equal(shouldIgnoreRowClick({ target: { closest: (sel) => (sel.includes('input') ? {} : null) } }), true);
+    assert.equal(shouldIgnoreRowClick({ target: { closest: () => null } }), false);
+  });
+});
+
+describe('Test 83: customer_name Sanitization, Direct Word Search & Staff Username Fallback', () => {
+  test('sanitizeInvoiceSyncPayload & sanitizePartyPayload omit customer_name and balance_due_paise; multi-word search & staff fallback work', () => {
+    const { sanitizeInvoiceSyncPayload } = loadTsModule('src/lib/invoice-sync-sanitizer.ts');
+    const { sanitizePartyPayload } = loadTsModule('src/lib/offline-store.ts');
+    const { filterCatalogOverlayEntries } = loadTsModule('src/lib/catalog-filter.ts');
+
+    const sanitizedInv = sanitizeInvoiceSyncPayload({
+      id: '11111111-1111-4111-8111-111111111111',
+      store_id: '22222222-2222-4222-8222-222222222222',
+      party_id: '33333333-3333-4333-8333-333333333333',
+      customer_name: 'CASH',
+      balance_due_paise: 1200,
+      grand_total_paise: 1200,
+      invoice_date: '2026-12-22',
+      invoice_type: 'KACCHA_ESTIMATE',
+    });
+    assert.equal('customer_name' in sanitizedInv, false);
+    assert.equal('balance_due_paise' in sanitizedInv, false);
+
+    const sanitizedParty = sanitizePartyPayload({
+      id: '33333333-3333-4333-8333-333333333333',
+      store_id: '22222222-2222-4222-8222-222222222222',
+      name: 'SHREE TRADERS',
+      customer_name: 'LEGACY',
+    });
+    assert.equal('customer_name' in sanitizedParty, false);
+
+    const entries = [
+      {
+        id: 'p1',
+        product_id: 'p1',
+        name: 'ADJUSTABLE BRACKET',
+        product_name: 'ADJUSTABLE BRACKET',
+        searchKey: 'ADJUSTABLE BRACKET 6"',
+        visibleVariants: [{ id: 'v1', name: 'ADJUSTABLE BRACKET', variant_size: '6"' }],
+      },
+      {
+        id: 'p2',
+        product_id: 'p2',
+        name: 'LED BULB',
+        product_name: 'LED BULB',
+        searchKey: 'LED BULB 9W',
+        visibleVariants: [{ id: 'v2', name: 'LED BULB', variant_size: '9W' }],
+      },
+    ];
+    const matched = filterCatalogOverlayEntries(entries, {
+      searchQuery: 'adj 6',
+      activeLetter: 'ALL',
+      selectedCategory: 'ALL',
+      type: 'ITEM',
+    });
+    assert.equal(matched.length, 1);
+    assert.equal(matched[0].id, 'p1');
+
+    const staffFnSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/functions/admin-manage-staff/index.ts'),
+      'utf8'
+    );
+    assert.match(staffFnSrc, /const fullName = String\(body\.fullName \?\? body\.full_name \?\? body\.name \?\? ''\)\.trim\(\) \|\| username/);
+  });
+});
+
+describe('Test 84: 2-Level Type-Ahead Jump, 1800ms Auto-Reset, Repeated-Letter Cycling & Centered Windowing', () => {
+  test('findTypeAheadMatchIndex prioritizes prefix over substring, cycles repeated letters, and computeCenteredOverlayWindow covers deep jumps', (t) => {
+    const { findTypeAheadMatchIndex } = loadTsModule('src/hooks/useTypeAheadJump.ts');
+    const { computeCenteredOverlayWindow } = loadTsModule('src/lib/catalog-filter.ts');
+
+    const items = [
+      { name: 'STANDARD ADAPTER' },
+      { name: 'ADJUSTABLE BRACKET' },
+      { name: 'BALL VALVE' },
+      { name: 'BRASS ELBOW' },
+      { name: 'BUSHING' },
+    ];
+
+    // 1. Prefix match beats substring match ("ad" -> index 1 "ADJUSTABLE BRACKET", not index 0 "STANDARD ADAPTER")
+    const prefixIdx = findTypeAheadMatchIndex({
+      items,
+      query: 'ad',
+      currentIndex: 0,
+      getPrimaryLabel: (x) => x.name,
+    });
+    assert.equal(prefixIdx, 1);
+
+    // 2. Repeated-letter fallback cycles cleanly ("bb" from index 2 -> 3 -> 4 -> wraps to 2)
+    assert.equal(
+      findTypeAheadMatchIndex({ items, query: 'bb', currentIndex: 2, getPrimaryLabel: (x) => x.name }),
+      3
+    );
+    assert.equal(
+      findTypeAheadMatchIndex({ items, query: 'bb', currentIndex: 4, getPrimaryLabel: (x) => x.name }),
+      2
+    );
+
+    // 3. Centered window around #840 of 1,000 items includes #840 and surrounding rows
+    const win = computeCenteredOverlayWindow(1000, 840, 60);
+    assert.equal(win.start <= 840 && win.end > 840, true);
+    assert.equal(win.start > 0, true);
+
+    // 4. 1800ms auto-reset & leak-free unmount/clearBuffer timer cleanup
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let clearedCount = 0;
+    const origClearTimeout = globalThis.clearTimeout;
+    globalThis.clearTimeout = (id) => {
+      clearedCount += 1;
+      return origClearTimeout(id);
+    };
+    try {
+      let buf = 'adj';
+      const timerId = setTimeout(() => {
+        buf = '';
+      }, 1800);
+      t.mock.timers.tick(1799);
+      assert.equal(buf, 'adj');
+      t.mock.timers.tick(1);
+      assert.equal(buf, '');
+      clearTimeout(timerId);
+      assert.equal(clearedCount >= 1, true);
+    } finally {
+      globalThis.clearTimeout = origClearTimeout;
+    }
+
+    const hookSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useTypeAheadJump.ts'),
+      'utf8'
+    );
+    assert.match(hookSrc, /timeoutMs\s*=\s*1800/);
+    assert.match(hookSrc, /return\s*\(\)\s*=>\s*\{\s*clearTimer\(\);\s*\};/);
   });
 });

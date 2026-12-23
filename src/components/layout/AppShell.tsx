@@ -30,7 +30,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const isAuthPage = AUTH_PAGES.includes(pathname) || isStandaloneSuperAdminGate;
   const isBillingWorkspace = pathname === '/billing' || pathname === '/';
   const isFullHeightWorkspace =
-    isBillingWorkspace || pathname.startsWith('/ledgers') || pathname === '/invoices';
+    isBillingWorkspace ||
+    pathname.startsWith('/ledgers') ||
+    pathname === '/invoices' ||
+    pathname === '/reports/product-wise';
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(false);
 
   useEffect(() => {

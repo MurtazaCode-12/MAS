@@ -107,6 +107,7 @@ export interface MemoPinModalProps {
   open: boolean;
   action: MemoPinAction;
   memoLabel?: string;
+  entityLabel?: string;
   storeId: string;
   invoiceIds?: string[];
   linkedReceiptImpact?: LinkedReceiptImpact | null;
@@ -124,6 +125,7 @@ export default function MemoPinModal({
   open,
   action,
   memoLabel,
+  entityLabel,
   storeId,
   invoiceIds,
   linkedReceiptImpact,
@@ -264,8 +266,10 @@ export default function MemoPinModal({
           <div className={`flex items-center gap-2 ${isDelete ? 'text-rose-950' : 'text-slate-900'}`}>
             {isDelete ? <Trash2 className="w-5 h-5 shrink-0" /> : <Pencil className="w-5 h-5 shrink-0" />}
             <div>
-              <h2 className="text-[16px] font-bold leading-tight">Enter {actionLabel}</h2>
-              {memoLabel ? (
+              <h2 className="text-[16px] font-bold leading-tight">
+                {isDelete && entityLabel ? entityLabel : `Enter ${actionLabel}`}
+              </h2>
+              {memoLabel && (!isDelete || !entityLabel) ? (
                 <p className={`text-[14px] font-semibold ${isDelete ? 'text-rose-900' : 'text-slate-700'}`}>
                   {memoLabel}
                 </p>

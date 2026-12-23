@@ -7,6 +7,9 @@ import { useTenantConfig } from '@/context/TenantConfigContext';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
 import AutoCompleteInput, { AutoCompleteOption } from '@/components/AutoCompleteInput';
 import WhatsAppMultiNumberModal from '@/components/modals/WhatsAppMultiNumberModal';
+import MemoPinModal from '@/components/MemoPinModal';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { CachedParty, getCachedServerInvoicesForOffline, generateUUID, queueOrSaveReceiptVoucher } from '@/lib/offline-store';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
@@ -40,6 +43,7 @@ import {
   Loader2,
   X,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 
 interface SavedReceiptListItem {
@@ -98,6 +102,7 @@ function CashEntryWorkspace() {
   const [searchList, setSearchList] = useState<SavedReceiptListItem[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [receiptToDelete, setReceiptToDelete] = useState<{ id: string; receipt_number: string } | null>(null);
 
   const [waModalState, setWaModalState] = useState<{
     candidates: PartyPhoneCandidate[];
@@ -598,18 +603,12 @@ function CashEntryWorkspace() {
             <span className="text-[#64748B] font-medium">Receipt No:</span>
             <span className="font-mono font-bold text-[#0F172A]">{receiptNumber}</span>
           </div>
-          <div className="flex items-center gap-1.5 bg-white border border-[#E2E8F0] rounded-[6px] px-2 h-9">
-            <span className="text-xs font-mono font-semibold text-[#0F172A] px-1">
-              {formatShortDateDDMMYY(receiptDate)}
-            </span>
-            <input
-              type="date"
-              aria-label="Receipt Date"
-              value={receiptDate}
-              onChange={(e) => setReceiptDate(e.target.value)}
-              className="text-xs font-mono text-[#475569] focus:outline-none bg-transparent"
-            />
-          </div>
+          <DateInputDDMMYY
+            aria-label="Receipt Date"
+            value={receiptDate}
+            onChange={(nextIso) => setReceiptDate(nextIso)}
+            className="h-9 w-36 bg-white border border-[#E2E8F0] rounded-[6px]"
+          />
 
           <button
             type="button"
@@ -819,7 +818,12 @@ function CashEntryWorkspace() {
                 return (
                 <tr
                   key={r.invoiceId}
-                  className={`h-12 ${
+                  onClick={(e) => {
+                    if (!shouldIgnoreRowClick(e)) {
+                      handleToggleRowCheckbox(idx, !isRowChecked);
+                    }
+                  }}
+                  className={`h-12 cursor-pointer transition-colors ${
                     isRowChecked
                       ? 'bg-emerald-100/80'
                       : 'bg-white even:bg-emerald-50/40 hover:bg-emerald-100/50'
@@ -987,35 +991,51 @@ function CashEntryWorkspace() {
                 <div className="p-8 text-center text-sm text-[#64748B]">No saved receipts found.</div>
               ) : (
                 filteredSearchList.map((r) => (
-                  <button
+                  <div
                     key={r.id}
-                    type="button"
-                    onClick={() => void handleLoadSavedReceipt(r)}
-                    className="w-full text-left px-4 py-2.5 hover:bg-[#EFF6FF] flex items-center justify-between gap-3 cursor-pointer"
+                    className="w-full px-4 py-2.5 hover:bg-[#EFF6FF] flex items-center justify-between gap-3"
                   >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-sm text-[#0F172A]">{r.receipt_number}</span>
-                        <span className="text-xs font-mono text-[#64748B]">
-                          {formatShortDateDDMMYY(r.receipt_date)}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-[#F1F5F9] text-[11px] font-semibold text-[#475569]">
-                          {r.payment_mode}
-                        </span>
-                      </div>
-                      <div className="text-sm font-medium text-[#0F172A] mt-0.5">
-                        {r.party?.name || parties.find((p) => p.id === r.party_id)?.name || 'Party'}
-                      </div>
-                    </div>
-                    <div className="text-right font-mono tabular-nums">
-                      <div className="text-sm font-bold text-[#0F172A]">{formatINR(r.net_total_paise)}</div>
-                      {r.excess_on_account_paise > 0 && (
-                        <div className="text-[11px] text-[#047857]">
-                          On-Acct: {formatINR(r.excess_on_account_paise)}
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadSavedReceipt(r)}
+                      className="flex-1 text-left flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-bold text-sm text-[#0F172A]">{r.receipt_number}</span>
+                          <span className="text-xs font-mono text-[#64748B]">
+                            {formatShortDateDDMMYY(r.receipt_date)}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#F1F5F9] text-[11px] font-semibold text-[#475569]">
+                            {r.payment_mode}
+                          </span>
                         </div>
-                      )}
-                    </div>
-                  </button>
+                        <div className="text-sm font-medium text-[#0F172A] mt-0.5">
+                          {r.party?.name || parties.find((p) => p.id === r.party_id)?.name || 'Party'}
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums">
+                        <div className="text-sm font-bold text-[#0F172A]">{formatINR(r.net_total_paise)}</div>
+                        {r.excess_on_account_paise > 0 && (
+                          <div className="text-[11px] text-[#047857]">
+                            On-Acct: {formatINR(r.excess_on_account_paise)}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                    {!isReadOnlyLicense && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReceiptToDelete({ id: r.id, receipt_number: r.receipt_number })
+                        }
+                        className="p-2 rounded-[6px] border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 cursor-pointer shrink-0"
+                        title={`Delete Cash Receipt #${r.receipt_number}`}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 ))
               )}
             </div>
@@ -1035,6 +1055,50 @@ function CashEntryWorkspace() {
           onClose={() => setWaModalState(null)}
         />
       )}
+
+      <MemoPinModal
+        open={Boolean(receiptToDelete)}
+        action="delete"
+        entityLabel={receiptToDelete ? `Delete Cash Receipt #${receiptToDelete.receipt_number}` : 'Delete Cash Receipt'}
+        storeId={activeStoreId || ''}
+        storedHash={activeStore?.memo_delete_pin_hash ?? null}
+        isLegacyDeleteBcrypt={Boolean(activeStore?.is_legacy_delete_bcrypt)}
+        onClose={() => setReceiptToDelete(null)}
+        onVerified={async ({ rawPin, pinHash, deferredToServerBcrypt }) => {
+          if (!receiptToDelete || !activeStoreId) return;
+          if (!supabase || !isSupabaseConfigured() || !navigator.onLine) {
+            throw new Error('Internet connection is required to delete a saved Cash Receipt.');
+          }
+          const { data, error } = await supabase.rpc('delete_receipt_voucher_with_pin_atomic', {
+            p_store_id: activeStoreId,
+            p_receipt_id: receiptToDelete.id,
+            p_approval_pin: deferredToServerBcrypt ? rawPin : null,
+            p_reason: '',
+            p_delete_pin_hash: deferredToServerBcrypt ? null : pinHash,
+          });
+          if (error) {
+            console.error('[MAS Delete Error]', {
+              code: error.code,
+              message: error.message,
+              details: error.details,
+              hint: error.hint,
+              ids: [receiptToDelete.id],
+            });
+            throw new Error(formatUserError(error).message);
+          }
+          if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
+            throw new Error((data as any).message || 'Could not delete Cash Receipt.');
+          }
+          setSearchList((prev) => prev.filter((item) => item.id !== receiptToDelete.id));
+          if (loadedReceiptId === receiptToDelete.id) {
+            setLoadedReceiptId(null);
+          }
+          const deletedNum = receiptToDelete.receipt_number;
+          setReceiptToDelete(null);
+          await syncAccountingState(queryClient, activeStoreId, { scope: 'RECEIPT_DELETED' });
+          setFlashMsg({ type: 'success', text: `✓ Cash Receipt #${deletedNum} deleted cleanly.` });
+        }}
+      />
     </div>
   );
 }

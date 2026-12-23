@@ -128,6 +128,7 @@ import { useAuth } from '@/context/AuthContext';
 import BillSearchModal, { LoadedBillingInvoiceRecord } from '@/components/billing/BillSearchModal';
 import PinDeleteBillModal from '@/components/billing/PinDeleteBillModal';
 import MemoPinModal from '@/components/MemoPinModal';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
 import { consumeInMemoryMemoModifyUnlock } from '@/lib/memo-pin';
 import CheckoutBillModal from '@/components/modals/CheckoutBillModal';
 import PakkaGSTInvoiceModal from '@/components/modals/PakkaGSTInvoiceModal';
@@ -1281,45 +1282,8 @@ export default function BillingScreen() {
           setTimeout(() => setAlertMessage(null), 4000);
           await clearDuplicateBillingDraft();
         } else {
-          // Check for auto-draft recovery via IndexedDB (Power / Wi-Fi Drop Protection)
-          const chosenDraft = await getActiveBillingDraft();
-          if (chosenDraft && chosenDraft.items && chosenDraft.items.length > 0) {
-            const initialCatalog = products.length > 0 ? products : await getCachedProducts();
-            const repairedDraftItems = repairCartLineItems(chosenDraft.items, initialCatalog, initialCatalog.length > 0);
-            if (repairedDraftItems.length > 0) {
-              setItems(repairedDraftItems);
-              if (chosenDraft.party) {
-                setSelectedParty(chosenDraft.party);
-                setCustomerSearchQuery(chosenDraft.party.name);
-              }
-              if (chosenDraft.invoiceType) {
-                setInvoiceType(chosenDraft.invoiceType);
-                if (chosenDraft.invoiceType === 'PAKKA_GST') {
-                  setFreightGstRate(savedTaxFreightGstRateRef.current || 18);
-                  setTransportGstRate(savedTaxTransportGstRateRef.current || 18);
-                  setApplyFreightTransportGst(chosenDraft.applyFreightTransportGst ?? true);
-                } else {
-                  setFreightGstRate(0);
-                  setTransportGstRate(0);
-                  setApplyFreightTransportGst(false);
-                }
-              }
-              if (chosenDraft.invoiceDate) setInvoiceDate(chosenDraft.invoiceDate);
-              if (chosenDraft.invoiceDiscountType) setInvoiceDiscountType(chosenDraft.invoiceDiscountType);
-              if (chosenDraft.invoiceDiscountValue) setInvoiceDiscountValue(chosenDraft.invoiceDiscountValue);
-              if (chosenDraft.freightChargesRupees) setFreightChargesRupees(chosenDraft.freightChargesRupees);
-              if (chosenDraft.transportChargesRupees) setTransportChargesRupees(chosenDraft.transportChargesRupees);
-              if (chosenDraft.packingChargesRupees) setPackingChargesRupees(chosenDraft.packingChargesRupees);
-              if (chosenDraft.transporterName) setTransporterName(chosenDraft.transporterName);
-              if (chosenDraft.lrNumber) setLrNumber(chosenDraft.lrNumber);
-              if (chosenDraft.vehicleNumber) setVehicleNumber(chosenDraft.vehicleNumber);
-              if (chosenDraft.bookingStation) setBookingStation(chosenDraft.bookingStation);
-              if (chosenDraft.billRemarks) setBillRemarks(chosenDraft.billRemarks);
-              setShowRestoredDraftBanner(true);
-            } else {
-              await clearActiveBillingDraft();
-            }
-          }
+          // Always discard any stale unsaved billing draft on open (never touch pending_sync_queue)
+          await clearActiveBillingDraft();
         }
       }
 
@@ -1354,45 +1318,17 @@ export default function BillingScreen() {
     return () => window.removeEventListener('mas-open-scan-bill', handleOpenScanEvent);
   }, [isReadOnlyLicense]);
 
-  // Non-Blocking IndexedDB Draft Auto-Save (1000ms debounce + change check)
-  const lastSerializedDraftRef = useRef<string>('');
-
+  // Discard any unsaved billing draft on navigate away or window close (never touch pending_sync_queue)
   useEffect(() => {
-    if (items.length === 0) return;
-
-    const timer = setTimeout(() => {
-      try {
-        const payload = {
-          items,
-          party: selectedParty,
-          customerSearchQuery,
-          invoiceDate,
-          invoiceType,
-          posMode,
-          invoiceDiscountType,
-          invoiceDiscountValue,
-          freightChargesRupees,
-          transportChargesRupees,
-          applyFreightTransportGst,
-          packingChargesRupees,
-          transporterName,
-          lrNumber,
-          vehicleNumber,
-          bookingStation,
-          billRemarks,
-        };
-        const serialized = JSON.stringify(payload);
-        if (serialized !== lastSerializedDraftRef.current) {
-          lastSerializedDraftRef.current = serialized;
-          saveActiveBillingDraft({ ...payload, savedAt: Date.now() });
-        }
-      } catch (e) {
-        // Ignore
-      }
-    }, 1000);
-
-    return () => clearTimeout(timer);
-  }, [items, selectedParty, customerSearchQuery, invoiceDate, invoiceType, posMode, invoiceDiscountType, invoiceDiscountValue, freightChargesRupees, transportChargesRupees, applyFreightTransportGst, packingChargesRupees, transporterName, lrNumber, vehicleNumber, bookingStation, billRemarks]);
+    const clearDraftOnly = () => {
+      void clearActiveBillingDraft();
+    };
+    window.addEventListener('beforeunload', clearDraftOnly);
+    return () => {
+      window.removeEventListener('beforeunload', clearDraftOnly);
+      void clearActiveBillingDraft();
+    };
+  }, []);
 
   const activeMasterRatePaise = useMemo(() => {
     if (!matchedProduct) return 0;
@@ -3999,7 +3935,6 @@ export default function BillingScreen() {
       party_name: effectiveParty.name,
       party_phone: effectiveParty.phone || null,
       party_code: effectiveParty.code || null,
-      customer_name: effectiveParty.name,
       invoice_type: invoiceType,
       pos_mode: posMode,
       invoice_number: invoiceNumber,
@@ -5206,11 +5141,10 @@ export default function BillingScreen() {
                         </div>
                         <div>
                           <label className="block text-[11px] font-semibold text-[#334155] mb-1">Customer PO Date</label>
-                          <input
-                            type="date"
+                          <DateInputDDMMYY
                             value={customerPoDate}
-                            onChange={(e) => setCustomerPoDate(e.target.value)}
-                            className="w-full h-8 px-2 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                            onChange={(nextIso) => setCustomerPoDate(nextIso)}
+                            className="w-full h-8 border border-[#CBD5E1] rounded-[6px] bg-white"
                           />
                         </div>
                       </div>
@@ -5299,20 +5233,17 @@ export default function BillingScreen() {
               />
 
               {/* Date */}
-              <input
-                ref={refDate}
-                type="date"
+              <DateInputDDMMYY
+                inputRef={refDate}
                 disabled={isSavedOnScreen}
                 aria-label="Invoice Date"
                 value={invoiceDate}
-                onChange={(e) => {
-                  const nextDate = e.target.value;
+                onChange={(nextDate) => {
                   setInvoiceDate(nextDate);
                   if (items.length === 0) {
                     void generateNewInvoiceNumber(invoiceType, nextDate);
                   }
                 }}
-                onFocus={(e) => e.target.select()}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();

@@ -592,10 +592,10 @@ export function buildEstimateMemoHtml(
   .memo-page {
     display: flex;
     flex-direction: column;
-    width: 100%;
-    max-width: 104.9mm;
-    min-height: 186.5mm;
-    padding: 3.5mm;
+    width: 104.9mm;
+    min-height: 185mm;
+    height: auto;
+    padding: 7mm 5.5mm 7mm 5.5mm;
     box-sizing: border-box;
     overflow-x: hidden;
     background: #ffffff;
@@ -609,48 +609,52 @@ export function buildEstimateMemoHtml(
   .bold { font-weight: 800; }
   .c { text-align: center; }
   .r { text-align: right; }
-  .top-head-table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
+  .top-head-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 3mm;
     border-bottom: 2px solid #000000;
+    padding-bottom: 4px;
     margin-bottom: 5px;
   }
-  .top-head-table td {
-    border: none !important;
-    padding: 0 0 5px 0;
-    vertical-align: top;
-  }
   .top-head-left {
-    width: 62%;
-    padding-right: 6px !important;
+    flex: 1 1 auto;
+    min-width: 0;
   }
   .top-head-right {
-    width: 38%;
+    flex: 0 0 auto;
     text-align: right;
     white-space: nowrap;
   }
   .store-name {
+    margin: 0;
+    padding: 0;
     font-size: 18.5px;
     font-weight: 800;
     color: #000000;
     text-transform: uppercase;
     letter-spacing: 0.02em;
-    line-height: 1.15;
+    line-height: 1.1;
     word-break: break-word;
   }
   .doc-meta {
+    margin: 0;
+    padding: 0;
     text-align: right;
     font-size: 11px;
     font-weight: 700;
     color: #000000;
-    line-height: 1.25;
+    line-height: 1.1;
     white-space: nowrap;
   }
   .doc-no {
+    margin: 0 0 2px 0;
+    padding: 0;
     font-size: 13px;
     font-weight: 800;
     color: #000000;
+    line-height: 1.1;
   }
   .party-box {
     background: #f5f5f5 !important;
@@ -731,6 +735,7 @@ export function buildEstimateMemoHtml(
   .var-sub { font-size: 9.5px; color: #1E293B; margin-top: 1px; }
   .memo-footer-total {
     margin-top: auto;
+    flex-shrink: 0;
     padding-top: 3mm;
     break-inside: avoid;
     page-break-inside: avoid;
@@ -765,20 +770,18 @@ export function buildEstimateMemoHtml(
   <div class="memo-page">
     <div class="memo-body">
       ${data.isDuplicate ? '<div style="border:1px solid #000;text-align:center;font-weight:800;font-size:10px;padding:2px;margin-bottom:4px;">DUPLICATE COPY</div>' : ''}
-      <table class="top-head-table">
-        <tr>
-          <td class="top-head-left">
-            <div class="store-name">${storeName}</div>
-          </td>
-          <td class="top-head-right">
-            <div class="doc-meta mono">
-              <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
-              <div>Date: ${memoDateDisplay}</div>
-              ${memoTimeDisplay ? `<div>Time: ${memoTimeDisplay}</div>` : ''}
-            </div>
-          </td>
-        </tr>
-      </table>
+      <div class="top-head-row">
+        <div class="top-head-left">
+          <h1 class="store-name">${storeName}</h1>
+        </div>
+        <div class="top-head-right">
+          <div class="doc-meta mono">
+            <div class="doc-no">Memo No: ${cleanHtmlText(data.invoiceNumber)}</div>
+            <div style="margin:0 0 2px 0;padding:0;line-height:1.1;">Date: ${memoDateDisplay}</div>
+            ${memoTimeDisplay ? `<div style="margin:0;padding:0;line-height:1.1;">Time: ${memoTimeDisplay}</div>` : ''}
+          </div>
+        </div>
+      </div>
 
       <div class="party-box">
         <table class="party-table">

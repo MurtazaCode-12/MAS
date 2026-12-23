@@ -130,8 +130,15 @@ serve(async (req: Request) => {
     // ACTION 1: CREATE / INVITE STAFF (Username + 4+ char PIN/Password)
     // =========================================================================
     if (action === 'CREATE' || action === 'INVITE') {
-      const fullName = String(body.fullName ?? body.full_name ?? body.name ?? '').trim();
       const rawUsername = String(body.username ?? '').trim();
+      let username: string;
+      try {
+        username = normalizeUsername(rawUsername);
+      } catch (uErr) {
+        return jsonResponse({ error: (uErr as Error).message }, 400);
+      }
+
+      const fullName = String(body.fullName ?? body.full_name ?? body.name ?? '').trim() || username;
       const rawSecret = String(body.pinOrPassword ?? body.pin_or_password ?? body.password ?? '');
       const rawEmail = String(body.email ?? '').trim().toLowerCase();
       const phone = String(body.phone ?? '').trim() || null;
@@ -142,17 +149,6 @@ serve(async (req: Request) => {
       const permissionsJson = sanitizePermissions(
         (body.permissionsJson ?? body.permissions_json) as Record<string, unknown> | null | undefined
       );
-
-      if (!fullName) {
-        return jsonResponse({ error: 'Staff full name is required.' }, 400);
-      }
-
-      let username: string;
-      try {
-        username = normalizeUsername(rawUsername);
-      } catch (uErr) {
-        return jsonResponse({ error: (uErr as Error).message }, 400);
-      }
 
       const secretCheck = validateStaffPinOrPassword(rawSecret);
       if (!secretCheck.valid) {

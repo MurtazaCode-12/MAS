@@ -775,7 +775,6 @@ export function buildScannedInvoiceRpcPayload(params: {
     party_name: params.party.name,
     party_phone: params.party.phone || null,
     party_code: params.party.code || null,
-    customer_name: params.party.name,
     invoice_type: summary.dbInvoiceType,
     pos_mode: 'RETAIL',
     invoice_number: cleanBillRef,

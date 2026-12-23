@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { resolveGstinPartyNames, stripPartyCodePrefix } from '@/lib/party-name';
 import {
   ShieldCheck,
   Eye,
@@ -596,8 +597,12 @@ export default function PartyRegistrationForm({
         if (res.success) {
           lastVerifiedGstinRef.current = clean;
 
-          const officialLegal = (res.legalName || res.tradeName || '').trim();
-          const resolvedTrade = (res.tradeName || officialLegal).trim();
+          const gstNames = resolveGstinPartyNames({
+            tradeName: res.tradeName,
+            tradeNam: (res as any).data?.tradeNam,
+            legalName: res.legalName,
+            lgnm: (res as any).data?.lgnm,
+          });
           const resolvedPan = res.pan || validation.pan || extractPanFromGstin(clean) || '';
 
           const combinedOfficeAddr =
@@ -625,13 +630,13 @@ export default function PartyRegistrationForm({
           const mobile1RemainsEmpty = !fields.whatsappNo.trim() && !apiPhone;
 
           updateFields((prev) => {
-            const nextCompanyName = officialLegal || resolvedTrade || prev.name;
+            const nextCompanyName = gstNames.partyName || prev.name;
             const nextFullAddress = combinedOfficeAddr || prev.officeAddress;
             const nextMobile1 = prev.whatsappNo || apiPhone;
             return {
               ...prev,
               name: nextCompanyName,
-              legalName: nextCompanyName,
+              legalName: gstNames.legalName || nextCompanyName,
               displayName: '',
               panNo: resolvedPan || prev.panNo,
               gstStatus: res.gstStatus || prev.gstStatus,
@@ -849,6 +854,17 @@ export default function PartyRegistrationForm({
       const resolvedSalespersonId =
         fields.salespersonId.trim() || matchedSalesperson?.id || undefined;
 
+      const cleanedPartyName = stripPartyCodePrefix(fields.name, {
+        isSystemCash: Boolean(party?.is_system_cash),
+      });
+      const resolvedLegalName =
+        (fields.legalName || '').trim() || cleanedPartyName;
+      const gstContactPerson =
+        verifiedGstinProfile?.legalName &&
+        verifiedGstinProfile.legalName.trim().toLowerCase() !== cleanedPartyName.toLowerCase()
+          ? verifiedGstinProfile.legalName.trim()
+          : undefined;
+
       const savedParty: CachedParty = {
         ...(party || {}),
         id: newPartyId,
@@ -856,10 +872,10 @@ export default function PartyRegistrationForm({
         code: party?.code || resolvedAcCode,
         ac_code: resolvedAcCode,
         short_code: fields.shortCode.trim() || undefined,
-        name: fields.name.trim(),
+        name: cleanedPartyName,
         display_name: undefined,
-        trade_name: fields.name.trim(),
-        legal_name: fields.name.trim(),
+        trade_name: cleanedPartyName,
+        legal_name: resolvedLegalName,
         party_type: fields.accountType,
         account_type: fields.accountType,
         group_name: fields.accountType === 'SUPPLIER' ? 'Sundry Creditors' : 'Sundry Debtors',

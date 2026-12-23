@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
 import { ModuleErrorBoundary } from '@/components/ModuleErrorBoundary';
-import MultiSelectFilter, { MultiSelectOption } from '@/components/filters/MultiSelectFilter';
+import HighDensityLedgerShell from '@/components/ledgers/HighDensityLedgerShell';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { getCachedServerInvoicesForOffline } from '@/lib/offline-store';
 import {
@@ -20,13 +22,34 @@ import {
 } from '@/lib/ledger-report-export';
 import { formatINR } from '@/lib/money';
 import { compareNatural } from '@/lib/natural-sort';
-import { BarChart3, Printer, Download, RefreshCw, AlertTriangle } from 'lucide-react';
+import { formatDateDDMMYY } from '@/lib/date-format';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
+import { Search, Printer, Download, RefreshCw, AlertTriangle, X } from 'lucide-react';
+
+interface ProductLedgerRow {
+  key: string;
+  productId: string;
+  productName: string;
+  itemName: string;
+  itemCode: string;
+  category: string;
+  uomCode: string;
+  currentStock: number;
+  billCount: number;
+  salesQty: number;
+  returnQty: number;
+  netQty: number;
+  taxAmountPaise: number;
+  memoAmountPaise: number;
+  totalAmountPaise: number;
+}
 
 function ProductWiseReportWorkspace() {
+  const router = useRouter();
   const { activeStore } = useTenantConfig();
   const { products } = useMasterData();
   const activeStoreId = activeStore?.id || '';
-  const storeName = activeStore?.trade_name || activeStore?.name || 'MCODES ENTERPRISE';
+  const storeName = activeStore?.trade_name || activeStore?.name || 'MAS Enterprise';
 
   const now = new Date();
   const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -35,8 +58,9 @@ function ProductWiseReportWorkspace() {
   const [monthFilter, setMonthFilter] = useState<string>(defaultMonth);
   const [fromDate, setFromDate] = useState<string>(defaultRange.from);
   const [toDate, setToDate] = useState<string>(defaultRange.to);
-  const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [voucherType, setVoucherType] = useState<'ALL' | 'PAKKA_GST' | 'KACCHA_ESTIMATE'>('ALL');
+  const [itemSearchQuery, setItemSearchQuery] = useState<string>('');
+  const [showZeroSales, setShowZeroSales] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const handleMonthChange = (nextMonth: string) => {
@@ -48,326 +72,427 @@ function ProductWiseReportWorkspace() {
     }
   };
 
-  const { data: invoices = [], isLoading, refetch, error } = useQuery<ProductReportInvoiceInput[]>({
-    queryKey: ['product-wise-report', activeStoreId, fromDate, toDate],
+  const {
+    data: ledgerPayload,
+    isLoading,
+    refetch,
+    error,
+  } = useQuery<{
+    rows: ProductLedgerRow[];
+    taxTotalPaise: number;
+    memoTotalPaise: number;
+    totalQty: number;
+    totalAmountPaise: number;
+  }>({
+    queryKey: ['product-wise-ledger', activeStoreId, fromDate, toDate, voucherType],
     enabled: Boolean(activeStoreId),
     queryFn: async () => {
-      const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
+      const isOnline =
+        typeof navigator === 'undefined' ? true : navigator.onLine && isSupabaseConfigured();
       if (isOnline && supabase) {
-        let q = supabase
-          .from('invoices')
-          .select(
-            'id, invoice_number, invoice_date, invoice_type, status, voided_at, is_converted, invoice_items(product_id, variant_id, size_id, product_name, description, quantity_billed, quantity, total_item_paise, total_paise, taxable_value_paise, cgst_paise, sgst_paise, igst_paise)'
-          )
-          .eq('store_id', activeStoreId)
-          .neq('status', 'CANCELLED')
-          .neq('status', 'VOIDED')
-          .or('is_converted.is.null,is_converted.eq.false')
-          .order('invoice_date', { ascending: false })
-          .limit(2000);
-        if (fromDate) q = q.gte('invoice_date', fromDate);
-        if (toDate) q = q.lte('invoice_date', toDate);
-        const { data, error: qErr } = await q;
-        if (!qErr && Array.isArray(data)) {
-          return data as ProductReportInvoiceInput[];
+        const { data, error: rpcErr } = await supabase.rpc('get_product_wise_ledger', {
+          p_store_id: activeStoreId,
+          p_from_date: fromDate || null,
+          p_to_date: toDate || null,
+          p_voucher_filter: voucherType,
+          p_product_id: null,
+          p_item_query: null,
+        });
+        if (!rpcErr && data && typeof data === 'object') {
+          const rawRows = Array.isArray((data as any).rows) ? (data as any).rows : [];
+          const mapped: ProductLedgerRow[] = rawRows.map((r: any, idx: number) => ({
+            key: `${r.product_id || 'p'}::${r.size_id || r.item_name || idx}`,
+            productId: String(r.product_id || ''),
+            productName: String(r.product_name || 'Item'),
+            itemName: String(r.item_name || ''),
+            itemCode: String(r.item_code || ''),
+            category: String(r.category || ''),
+            uomCode: String(r.uom_code || 'PCS'),
+            currentStock: Number(r.current_stock ?? 0) || 0,
+            billCount: Number(r.bill_count ?? 0) || 0,
+            salesQty: Number(r.sales_qty ?? 0) || 0,
+            returnQty: Number(r.return_qty ?? 0) || 0,
+            netQty: Number(r.net_qty ?? 0) || 0,
+            taxAmountPaise: Number(r.tax_amount_paise ?? 0) || 0,
+            memoAmountPaise: Number(r.memo_amount_paise ?? 0) || 0,
+            totalAmountPaise: Number(r.total_amount_paise ?? 0) || 0,
+          }));
+          return {
+            rows: mapped,
+            taxTotalPaise: Number((data as any).tax_total_paise ?? 0) || 0,
+            memoTotalPaise: Number((data as any).memo_total_paise ?? 0) || 0,
+            totalQty: Number((data as any).total_qty ?? 0) || 0,
+            totalAmountPaise: Number((data as any).total_amount_paise ?? 0) || 0,
+          };
         }
       }
+
+      // Offline fallback against IndexedDB
       const cached = await getCachedServerInvoicesForOffline(activeStoreId);
-      return (cached || []) as ProductReportInvoiceInput[];
-    },
-  });
-
-  const productTypeOptions: MultiSelectOption[] = useMemo(() => {
-    const seen = new Map<string, MultiSelectOption>();
-    for (const p of products) {
-      if (p.category_name) {
-        const key = p.category_name.trim();
-        if (key && !seen.has(`cat:${key.toLowerCase()}`)) {
-          seen.set(`cat:${key.toLowerCase()}`, { value: key, label: key, sublabel: 'Category' });
-        }
-      }
-      for (const v of p.variants || []) {
-        const vt = String(v.variant_type || '').trim();
-        if (vt && vt.toLowerCase() !== 'standard' && !seen.has(`vt:${vt.toLowerCase()}`)) {
-          seen.set(`vt:${vt.toLowerCase()}`, { value: vt, label: vt, sublabel: 'Type' });
-        }
-      }
-    }
-    return Array.from(seen.values()).sort((a, b) => compareNatural(a.label, b.label));
-  }, [products]);
-
-  const report = useMemo(
-    () =>
-      aggregateProductWiseReport({
-        invoices,
+      const agg = aggregateProductWiseReport({
+        invoices: (cached || []) as ProductReportInvoiceInput[],
         products,
         fromDate,
         toDate,
-        selectedProductTypes: selectedTypes,
         voucherTypeFilter: voucherType,
-      }),
-    [invoices, products, fromDate, toDate, selectedTypes, voucherType]
-  );
+        includeZeroSaleItems: true,
+      });
+      return {
+        rows: agg.rows.map((r) => ({
+          key: r.key,
+          productId: r.productId,
+          productName: r.productName,
+          itemName: r.variantLabel,
+          itemCode: '',
+          category: r.categoryName,
+          uomCode: r.uomCode,
+          currentStock: Number(r.currentStock ?? 0) || 0,
+          billCount: r.billCount,
+          salesQty: r.salesQty,
+          returnQty: r.returnQty,
+          netQty: r.totalQty,
+          taxAmountPaise: r.taxAmountPaise,
+          memoAmountPaise: r.memoAmountPaise,
+          totalAmountPaise: r.netBilledPaise,
+        })),
+        taxTotalPaise: agg.totalTaxAmountPaise,
+        memoTotalPaise: agg.totalMemoAmountPaise,
+        totalQty: agg.totalQty,
+        totalAmountPaise: agg.totalNetBilledPaise,
+      };
+    },
+  });
 
-  const buildExportConfig = (): LedgerReportExportConfig => {
-    const typeLabel =
-      selectedTypes.length > 0 ? selectedTypes.join(', ') : 'All Product Types & Categories';
-    return {
-      storeName,
-      title: 'Product-Wise Sales Report',
-      subtitle: `Period: ${fromDate || 'Start'} to ${toDate || 'Today'} | Mode: ${
-        voucherType === 'PAKKA_GST'
-          ? 'Tax Invoice Only'
-          : voucherType === 'KACCHA_ESTIMATE'
-            ? 'Estimate Memo Only'
-            : 'Tax Invoice + Estimate Memo'
-      }`,
-      filterSummary: `Types/Categories: ${typeLabel}`,
-      filename: `Product_Wise_Report_${fromDate}_${toDate}`,
-      columns: [
-        { label: 'Product Name', widthPct: 28, align: 'LEFT' },
-        { label: 'Type / Variant', widthPct: 16, align: 'LEFT' },
-        { label: 'Category', widthPct: 14, align: 'LEFT' },
-        { label: 'Qty', widthPct: 10, align: 'RIGHT' },
-        { label: 'Taxable Rs.', widthPct: 11, align: 'RIGHT' },
-        { label: 'GST Rs.', widthPct: 9, align: 'RIGHT' },
-        { label: 'Net Billed Rs.', widthPct: 12, align: 'RIGHT' },
-      ],
-      rows: report.rows.map((r) => [
-        r.productName,
-        r.variantLabel,
-        r.categoryName,
-        `${r.totalQty} ${r.uomCode}`,
-        formatINR(r.taxableValuePaise),
-        formatINR(r.gstTaxPaise),
-        formatINR(r.netBilledPaise),
-      ]),
-      totalsRow: [
-        `TOTAL (${report.rows.length} Items)`,
-        '',
-        '',
-        String(report.totalQty),
-        formatINR(report.totalTaxablePaise),
-        formatINR(report.totalTaxPaise),
-        formatINR(report.totalNetBilledPaise),
-      ],
-    };
-  };
+  const filteredRows = useMemo(() => {
+    const base = ledgerPayload?.rows || [];
+    const words = itemSearchQuery
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
 
-  const handlePrint = async () => {
-    const res = await printLedgerOrReportTable(buildExportConfig());
-    if (!res.ok) setFeedback(res.error || 'Could not print report.');
-  };
+    return base
+      .filter((r) => {
+        if (!showZeroSales && words.length === 0 && r.billCount === 0 && r.netQty === 0) {
+          return false;
+        }
+        if (words.length === 0) return true;
+        const hay = `${r.productName} ${r.itemName} ${r.itemCode} ${r.category}`.toLowerCase();
+        return words.every((w) => hay.includes(w));
+      })
+      .sort((a, b) => {
+        const pCmp = compareNatural(a.productName, b.productName);
+        if (pCmp !== 0) return pCmp;
+        return compareNatural(a.itemName, b.itemName);
+      });
+  }, [ledgerPayload?.rows, itemSearchQuery, showZeroSales]);
 
-  const handleExportPdf = () => {
-    exportLedgerOrReportPdf(buildExportConfig());
-    setFeedback('Downloaded Product-Wise Sales Report PDF.');
-    setTimeout(() => setFeedback(null), 3000);
-  };
+  const totals = useMemo(() => {
+    let salesQty = 0;
+    let returnQty = 0;
+    let netQty = 0;
+    let taxPaise = 0;
+    let memoPaise = 0;
+    let netPaise = 0;
+    for (const r of filteredRows) {
+      salesQty += r.salesQty;
+      returnQty += r.returnQty;
+      netQty += r.netQty;
+      taxPaise += r.taxAmountPaise;
+      memoPaise += r.memoAmountPaise;
+      netPaise += r.totalAmountPaise;
+    }
+    return { salesQty, returnQty, netQty, taxPaise, memoPaise, netPaise };
+  }, [filteredRows]);
+
+  const buildExportConfig = (): LedgerReportExportConfig => ({
+    storeName,
+    title: 'Product-Wise Sales Ledger',
+    subtitle: `Period: ${fromDate ? formatDateDDMMYY(fromDate) : 'Start'} to ${
+      toDate ? formatDateDDMMYY(toDate) : 'Today'
+    } | Mode: ${
+      voucherType === 'PAKKA_GST'
+        ? 'Tax Invoice Only'
+        : voucherType === 'KACCHA_ESTIMATE'
+        ? 'Estimate Memo Only'
+        : 'All (Tax + Memo)'
+    }`,
+    filterSummary: itemSearchQuery.trim()
+      ? `Search: "${itemSearchQuery.trim()}" | ${filteredRows.length} items`
+      : `${filteredRows.length} items`,
+    filename: `Product_Wise_Ledger_${fromDate || 'all'}_to_${toDate || 'all'}`,
+    columns: [
+      { label: 'Product', align: 'LEFT', widthPct: 22 },
+      { label: 'Item', align: 'LEFT', widthPct: 18 },
+      { label: 'Bills', align: 'RIGHT', widthPct: 6 },
+      { label: 'Sales Qty', align: 'RIGHT', widthPct: 10 },
+      { label: 'Returns', align: 'RIGHT', widthPct: 8 },
+      { label: 'Net Qty', align: 'RIGHT', widthPct: 10 },
+      { label: 'Tax Inv ₹', align: 'RIGHT', widthPct: 9 },
+      { label: 'Memo ₹', align: 'RIGHT', widthPct: 8 },
+      { label: 'Net Total ₹', align: 'RIGHT', widthPct: 9 },
+    ],
+    rows: filteredRows.map((r) => [
+      r.productName,
+      r.itemName || '—',
+      String(r.billCount),
+      `${r.salesQty} ${r.uomCode}`,
+      r.returnQty > 0 ? `${r.returnQty} ${r.uomCode}` : '0',
+      `${r.netQty} ${r.uomCode}`,
+      formatINR(r.taxAmountPaise),
+      formatINR(r.memoAmountPaise),
+      formatINR(r.totalAmountPaise),
+    ]),
+    totalsRow: [
+      'TOTAL',
+      `${filteredRows.length} items`,
+      '',
+      String(totals.salesQty),
+      String(totals.returnQty),
+      String(totals.netQty),
+      formatINR(totals.taxPaise),
+      formatINR(totals.memoPaise),
+      formatINR(totals.netPaise),
+    ],
+  });
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-amber-50/50 text-[15px]">
-      {/* Header */}
-      <div className="bg-amber-100 border-b-2 border-amber-300 px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-amber-200 border border-amber-400 flex items-center justify-center text-amber-950">
-            <BarChart3 className="w-5 h-5" />
+    <div className="flex-1 min-h-0 flex flex-col bg-amber-50/40 text-slate-900 overflow-hidden select-none">
+      <HighDensityLedgerShell
+        banner={
+          feedback || error ? (
+            <div className="px-4 py-1.5 bg-amber-100 border-b border-amber-300 text-[13px] font-semibold text-slate-900 flex items-center gap-2">
+              {error && <AlertTriangle className="w-4 h-4 text-red-700" />}
+              <span>{error ? String((error as any)?.message || error) : feedback}</span>
+            </div>
+          ) : undefined
+        }
+        band1Left={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-64 sm:w-80">
+              <Search className="w-4 h-4 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={itemSearchQuery}
+                onChange={(e) => setItemSearchQuery(e.target.value)}
+                placeholder="Search Product, Item, Code..."
+                className="w-full h-9 pl-8 pr-7 bg-white border-2 border-amber-300 rounded-md text-[15px] font-semibold text-slate-900 mas-focus-ring"
+              />
+              {itemSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setItemSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <label className="inline-flex items-center gap-1.5 px-2.5 h-9 rounded-md border border-amber-300 bg-white text-[13px] font-bold text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showZeroSales}
+                onChange={(e) => setShowZeroSales(e.target.checked)}
+                className="accent-amber-600 w-4 h-4"
+              />
+              <span>Show Zero-Sale Items</span>
+            </label>
           </div>
-          <div>
-            <h1 className="text-[18px] font-bold text-slate-900">Product-Wise Sales Report</h1>
-            <p className="text-[14px] text-slate-700 font-medium">
-              Billed quantities, taxable value, GST &amp; net sales grouped by product and variant (excludes cancelled &amp; converted drafts)
-            </p>
+        }
+        band1Middle={
+          <div className="flex items-center gap-2 text-[14px] font-semibold text-slate-800">
+            <span className="font-bold text-slate-900 tabular-nums">
+              {filteredRows.length} Items
+            </span>
+            <span className="text-slate-400">&bull;</span>
+            <span className="font-mono font-bold text-slate-900 tabular-nums">
+              Net Qty: {totals.netQty}
+            </span>
+            {totals.returnQty > 0 && (
+              <span className="px-2 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-900 text-[12px] font-bold tabular-nums">
+                Returns: {totals.returnQty}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className="h-8 w-8 bg-white hover:bg-amber-50 border border-amber-300 rounded-md text-slate-700 inline-flex items-center justify-center cursor-pointer"
+              title="Refresh Ledger"
+            >
+              <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-amber-700' : ''}`} />
+            </button>
           </div>
-        </div>
+        }
+        summaryRows={[
+          { label: 'Sales Qty', value: String(totals.salesQty), toneClass: 'text-slate-900' },
+          { label: 'Net Sold Qty', value: String(totals.netQty), toneClass: 'text-emerald-700' },
+          { label: 'Net Amount', value: formatINR(totals.netPaise), toneClass: 'text-slate-950' },
+        ]}
+        filterBar={
+          <div className="flex items-center gap-2 flex-nowrap overflow-x-auto w-full">
+            <input
+              type="month"
+              value={monthFilter}
+              onChange={(e) => handleMonthChange(e.target.value)}
+              className="h-9 px-2.5 bg-white border border-slate-300 rounded-md text-[14px] font-mono font-semibold text-slate-900 mas-focus-ring shrink-0"
+              aria-label="Quick Month Filter"
+            />
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">From</span>
+              <DateInputDDMMYY
+                value={fromDate}
+                onChange={(nextIso) => {
+                  setFromDate(nextIso);
+                  setMonthFilter('');
+                }}
+                className="h-9 w-32 bg-white border border-slate-300 rounded-md mas-focus-ring"
+              />
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="text-[14px] font-bold text-slate-800">To</span>
+              <DateInputDDMMYY
+                value={toDate}
+                onChange={(nextIso) => {
+                  setToDate(nextIso);
+                  setMonthFilter('');
+                }}
+                className="h-9 w-32 bg-white border border-slate-300 rounded-md mas-focus-ring"
+              />
+            </div>
+            <div className="inline-flex rounded-md border border-slate-300 overflow-hidden text-[13px] font-bold bg-white shrink-0">
+              {([
+                { id: 'ALL', label: 'All' },
+                { id: 'PAKKA_GST', label: 'Tax Invoice' },
+                { id: 'KACCHA_ESTIMATE', label: 'Estimate Memo' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVoucherType(opt.id)}
+                  className={`h-9 px-2.5 border-r border-slate-300 last:border-r-0 cursor-pointer ${
+                    voucherType === opt.id ? 'bg-slate-900 text-white' : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="h-9 px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void handlePrint()}
-            disabled={report.rows.length === 0}
-            className="h-9 px-3 bg-white hover:bg-[#F1F5F9] border border-[#E2E8F0] disabled:opacity-45 rounded-[6px] text-xs font-semibold text-[#0F172A] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleExportPdf}
-            disabled={report.rows.length === 0}
-            className="h-9 px-3 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white rounded-[6px] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export PDF</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Filters */}
-      <div className="bg-amber-100/80 border-b-2 border-amber-300 px-4 lg:px-6 py-3 grid grid-cols-1 md:grid-cols-12 gap-3 shrink-0">
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">Month (YYYY-MM)</label>
-          <input
-            type="month"
-            value={monthFilter}
-            onChange={(e) => handleMonthChange(e.target.value)}
-            className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">From Date</label>
-          <input
-            type="date"
-            value={fromDate}
-            onChange={(e) => {
-              setFromDate(e.target.value);
-              setMonthFilter('');
-            }}
-            className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">To Date</label>
-          <input
-            type="date"
-            value={toDate}
-            onChange={(e) => {
-              setToDate(e.target.value);
-              setMonthFilter('');
-            }}
-            className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-mono text-[#0F172A] mas-focus-ring"
-          />
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">Document Type</label>
-          <select
-            value={voucherType}
-            onChange={(e) => setVoucherType(e.target.value as any)}
-            className="w-full h-[38px] px-2.5 bg-white border border-[#CBD5E1] rounded-[6px] text-xs font-semibold text-[#0F172A] mas-focus-ring"
-          >
-            <option value="ALL">All (Tax + Memo)</option>
-            <option value="PAKKA_GST">Tax Invoice Only</option>
-            <option value="KACCHA_ESTIMATE">Estimate Memo Only</option>
-          </select>
-        </div>
-        <div className="md:col-span-4">
-          <label className="block text-[11px] font-semibold uppercase text-[#475569] mb-1">
-            Product Type / Category Filter
-          </label>
-          <MultiSelectFilter
-            label="Types"
-            options={productTypeOptions}
-            selectedValues={selectedTypes}
-            onChange={setSelectedTypes}
-            placeholder="Filter categories or variant types..."
-            allLabel="All Product Types"
-          />
-        </div>
-      </div>
-
-      {(feedback || error) && (
-        <div className="px-4 lg:px-6 py-2 bg-[#EFF6FF] border-b border-blue-200 text-xs font-semibold text-[#1D4ED8] flex items-center gap-2">
-          {error && <AlertTriangle className="w-4 h-4 text-[#B91C1C]" />}
-          <span>{error ? String((error as any)?.message || error) : feedback}</span>
-        </div>
-      )}
-
-      {/* Summary Strip */}
-      <div className="px-4 lg:px-6 py-2.5 bg-[#F8FAFC] border-b border-[#E2E8F0] grid grid-cols-2 sm:grid-cols-4 gap-3 shrink-0">
-        <div className="bg-white border border-[#E2E8F0] rounded-[6px] px-3 py-2">
-          <div className="text-[11px] font-semibold uppercase text-[#64748B]">Products Billed</div>
-          <div className="text-base font-mono font-bold text-[#0F172A]">{report.rows.length}</div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[6px] px-3 py-2">
-          <div className="text-[11px] font-semibold uppercase text-[#64748B]">Total Quantity</div>
-          <div className="text-base font-mono font-bold tabular-nums text-[#0F172A]">{report.totalQty}</div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[6px] px-3 py-2">
-          <div className="text-[11px] font-semibold uppercase text-[#64748B]">GST Collected</div>
-          <div className="text-base font-mono font-bold tabular-nums text-[#2563EB]">
-            {formatINR(report.totalTaxPaise)}
+            <button
+              type="button"
+              onClick={() => {
+                if (filteredRows.length === 0) return;
+                void printLedgerOrReportTable(buildExportConfig(), 'A4');
+              }}
+              disabled={filteredRows.length === 0}
+              className="h-9 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[13px] font-bold text-slate-900 inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer shrink-0"
+            >
+              <Printer className="w-4 h-4" />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (filteredRows.length === 0) return;
+                exportLedgerOrReportPdf(buildExportConfig());
+                setFeedback('✓ Exported Product-Wise Sales Ledger PDF.');
+                setTimeout(() => setFeedback(null), 3000);
+              }}
+              disabled={filteredRows.length === 0}
+              className="h-9 px-3 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[13px] font-bold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer shrink-0"
+            >
+              <Download className="w-4 h-4" />
+              <span>PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => router.push('/')}
+              className="ml-auto h-9 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-[13px] font-bold text-slate-800 cursor-pointer shrink-0"
+            >
+              Close
+            </button>
           </div>
-        </div>
-        <div className="bg-white border border-[#E2E8F0] rounded-[6px] px-3 py-2">
-          <div className="text-[11px] font-semibold uppercase text-[#64748B]">Net Billed Amount</div>
-          <div className="text-base font-mono font-bold tabular-nums text-[#047857]">
-            {formatINR(report.totalNetBilledPaise)}
-          </div>
-        </div>
-      </div>
-
-      {/* Table */}
-      <div className="flex-1 min-h-0 overflow-auto bg-white">
-        {report.rows.length === 0 ? (
-          <div className="p-12 text-center text-sm text-[#64748B]">
-            {isLoading ? 'Loading product sales data...' : 'No product sales matched the selected date range or filters.'}
+        }
+        taxInvoiceTotalLabel="Tax Invoice Sales"
+        taxInvoiceTotalPaise={totals.taxPaise}
+        estimateMemoTotalLabel="Estimate Memo Sales"
+        estimateMemoTotalPaise={totals.memoPaise}
+      >
+        {filteredRows.length === 0 ? (
+          <div className="p-12 text-center text-[15px] text-slate-600 font-semibold">
+            {isLoading
+              ? 'Loading complete Product-Wise Ledger...'
+              : 'No product sales matched the selected date range or filters.'}
           </div>
         ) : (
-          <table className="w-full border-collapse text-left min-w-[900px]">
-            <thead className="sticky top-0 z-10 bg-amber-200/70 border-b-2 border-amber-300 text-[15px] font-bold text-slate-900">
+          <table className="w-full border-collapse text-left min-w-[960px]">
+            <thead className="sticky top-0 z-10 bg-amber-200 border-b-2 border-amber-400 text-[15px] font-bold text-slate-900 select-none">
               <tr className="h-10">
-                <th className="py-2 px-3 border-r border-[#E2E8F0]">Product</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0]">Type / Size</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0]">Category</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right">Bills</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right">Total Qty</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right">Avg Rate</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right">Taxable</th>
-                <th className="py-2 px-3 border-r border-[#E2E8F0] text-right">GST Tax</th>
-                <th className="py-2 px-3 text-right">Net Billed</th>
+                <th className="py-2 px-3 border-r border-amber-300">Product</th>
+                <th className="py-2 px-3 border-r border-amber-300">Item</th>
+                <th className="py-2 px-3 border-r border-amber-300">Category</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Bills</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Sales Qty</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Returns</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Net Sold</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Tax Inv ₹</th>
+                <th className="py-2 px-3 border-r border-amber-300 text-right">Memo ₹</th>
+                <th className="py-2 px-3 text-right">Net Total ₹</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E2E8F0] text-sm">
-              {report.rows.map((r) => (
-                <tr key={r.key} className="h-10 hover:bg-[#F8FAFC]">
-                  <td className="px-3 font-semibold text-[#0F172A] border-r border-[#E2E8F0]">
+            <tbody className="divide-y divide-slate-200 text-[16px] text-slate-900">
+              {filteredRows.map((r) => (
+                <tr
+                  key={r.key}
+                  onClick={(e) => {
+                    if (shouldIgnoreRowClick(e) || !r.productId) return;
+                    router.push(`/products?open=${encodeURIComponent(r.productId)}`);
+                  }}
+                  className="h-11 hover:bg-amber-50 cursor-pointer transition-colors"
+                >
+                  <td className="px-3 font-bold text-slate-950 border-r border-slate-200">
                     {r.productName}
                   </td>
-                  <td className="px-3 text-xs text-[#475569] border-r border-[#E2E8F0]">
-                    {r.variantLabel}
+                  <td className="px-3 font-semibold text-blue-900 border-r border-slate-200">
+                    {r.itemName || '—'}
                   </td>
-                  <td className="px-3 text-xs text-[#64748B] border-r border-[#E2E8F0]">
-                    {r.categoryName}
+                  <td className="px-3 text-[14px] text-slate-600 border-r border-slate-200">
+                    {r.category || 'General'}
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums border-r border-[#E2E8F0]">
+                  <td className="px-3 text-right font-mono tabular-nums border-r border-slate-200">
                     {r.billCount}
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums font-semibold border-r border-[#E2E8F0]">
-                    {r.totalQty} <span className="text-[11px] font-normal text-[#64748B]">{r.uomCode}</span>
+                  <td className="px-3 text-right font-mono tabular-nums border-r border-slate-200">
+                    {r.salesQty} <span className="text-[12px] font-sans text-slate-500">{r.uomCode}</span>
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums text-[#475569] border-r border-[#E2E8F0]">
-                    {formatINR(r.avgRatePaise)}
+                  <td className="px-3 text-right font-mono tabular-nums text-rose-700 border-r border-slate-200">
+                    {r.returnQty > 0 ? r.returnQty : '0'}
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums border-r border-[#E2E8F0]">
-                    {formatINR(r.taxableValuePaise)}
+                  <td className="px-3 text-right font-mono tabular-nums font-bold text-emerald-800 border-r border-slate-200">
+                    {r.netQty} <span className="text-[12px] font-sans text-slate-500">{r.uomCode}</span>
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums text-[#2563EB] border-r border-[#E2E8F0]">
-                    {formatINR(r.gstTaxPaise)}
+                  <td className="px-3 text-right font-mono tabular-nums text-blue-900 border-r border-slate-200">
+                    {formatINR(r.taxAmountPaise)}
                   </td>
-                  <td className="px-3 text-right font-mono tabular-nums font-bold text-[#0F172A]">
-                    {formatINR(r.netBilledPaise)}
+                  <td className="px-3 text-right font-mono tabular-nums text-amber-900 border-r border-slate-200">
+                    {formatINR(r.memoAmountPaise)}
+                  </td>
+                  <td className="px-3 text-right font-mono tabular-nums font-extrabold text-slate-950">
+                    {formatINR(r.totalAmountPaise)}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
-      </div>
+      </HighDensityLedgerShell>
     </div>
   );
 }
 
 export default function ProductWiseReportPage() {
   return (
-    <ModuleErrorBoundary moduleName="Product-Wise Sales Report">
+    <ModuleErrorBoundary moduleName="Product-Wise Sales Ledger">
       <ProductWiseReportWorkspace />
     </ModuleErrorBoundary>
   );

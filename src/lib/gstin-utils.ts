@@ -3,6 +3,7 @@
 // Never embeds API secrets in client bundles or makes direct external paid API calls from the browser.
 
 import { supabase, isSupabaseConfigured } from './supabase';
+import { resolveGstinPartyNames } from './party-name';
 
 export const GST_STATE_MAP: Record<string, string> = {
   '01': 'Jammu and Kashmir',
@@ -299,6 +300,14 @@ export async function fetchGstinDetails(
 
     if (data && data.success && data.data) {
       const d: NormalizedGstinRecord = data.data;
+      const names = resolveGstinPartyNames({
+        tradeName: d.tradeName,
+        tradeNam: (d as any).tradeNam,
+        trade_name: (d as any).trade_name,
+        legalName: d.legalName,
+        lgnm: (d as any).lgnm,
+        legal_name: (d as any).legal_name,
+      });
       const addrLine1 = d.addressLine1 || [d.building, d.street].filter(Boolean).join(', ');
       const addrLine2 =
         d.addressLine2 || [d.locality, d.district !== d.city ? d.district : ''].filter(Boolean).join(', ');
@@ -309,13 +318,15 @@ export async function fetchGstinDetails(
         source: data.source,
         data: {
           ...d,
+          tradeName: names.tradeName,
+          legalName: names.legalName,
           addressLine1: addrLine1,
           addressLine2: addrLine2,
           area: resolvedArea,
         },
         gstin: d.gstin || cleanGstin,
-        legalName: d.legalName,
-        tradeName: d.tradeName || d.legalName,
+        legalName: names.legalName,
+        tradeName: names.partyName,
         gstStatus: (d.status || 'Active').toUpperCase(),
         taxpayerType: d.taxpayerType,
         einvoiceEnabled: Boolean(

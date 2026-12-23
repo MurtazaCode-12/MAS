@@ -38,6 +38,8 @@ import { printHtmlDocument } from '@/lib/print-engine';
 import { generateInvoicePdfBlob } from '@/lib/pdf-blob-generator';
 import { sendDocumentOnWhatsApp } from '@/lib/whatsapp-share';
 import BillingCustomerSelector from '@/components/billing/BillingCustomerSelector';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
+import MemoPinModal from '@/components/MemoPinModal';
 import AlphabeticalOverlayModal, {
   CustomerOverlayRecord,
   ItemOverlayRecord,
@@ -109,6 +111,7 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [flash, setFlash] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [docToDelete, setDocToDelete] = useState<Record<string, any> | null>(null);
 
   // Editor state
   const [isEditing, setIsEditing] = useState(false);
@@ -622,11 +625,10 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#0F172A] mb-1">Document Date</label>
-                <input
-                  type="date"
+                <DateInputDDMMYY
                   value={docDate}
-                  onChange={(e) => setDocDate(e.target.value)}
-                  className="w-full h-10 px-3 border border-[#CBD5E1] rounded-[6px] text-sm font-mono text-[#0F172A]"
+                  onChange={(nextIso) => setDocDate(nextIso)}
+                  className="w-full h-10 bg-white border border-[#CBD5E1] rounded-[6px]"
                 />
               </div>
               <div>
@@ -681,11 +683,10 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="block text-xs font-semibold text-[#0F172A] mb-1">Customer PO Date</label>
-                  <input
-                    type="date"
+                  <DateInputDDMMYY
                     value={customerPoDate}
-                    onChange={(e) => setCustomerPoDate(e.target.value)}
-                    className="w-full h-10 px-2 border border-[#CBD5E1] rounded-[6px] text-xs text-[#0F172A]"
+                    onChange={(nextIso) => setCustomerPoDate(nextIso)}
+                    className="w-full h-10 bg-white border border-[#CBD5E1] rounded-[6px]"
                   />
                 </div>
                 <div>
@@ -1112,6 +1113,16 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
                             <span>Convert to Tax Invoice</span>
                           </button>
                         )}
+                        {!doc.is_converted && doc.status === 'ACTIVE' && !isReadOnlyLicense && (
+                          <button
+                            type="button"
+                            onClick={() => setDocToDelete(doc)}
+                            className="h-8 px-2 rounded-[5px] border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 inline-flex items-center cursor-pointer"
+                            title={`Delete ${doc.doc_number}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1121,6 +1132,38 @@ export default function B2BDocumentsWorkspace({ docType }: { docType: B2BDocType
           </table>
         </div>
       </div>
+      <MemoPinModal
+        open={Boolean(docToDelete)}
+        action="delete"
+        entityLabel={docToDelete ? `Delete ${docToDelete.doc_type} #${docToDelete.doc_number}` : 'Delete Document'}
+        storeId={activeStore?.id || ''}
+        storedHash={activeStore?.memo_delete_pin_hash ?? null}
+        isLegacyDeleteBcrypt={Boolean(activeStore?.is_legacy_delete_bcrypt)}
+        onClose={() => setDocToDelete(null)}
+        onVerified={async () => {
+          if (!docToDelete || !activeStore?.id) return;
+          if (supabase && isSupabaseConfigured() && navigator.onLine) {
+            const { error } = await supabase
+              .from('b2b_documents')
+              .update({ status: 'CANCELLED', updated_at: new Date().toISOString() })
+              .eq('id', docToDelete.id)
+              .eq('store_id', activeStore.id);
+            if (error) throw new Error(formatUserError(error).message);
+            await supabase.from('audit_logs').insert({
+              store_id: activeStore.id,
+              entity_name: 'b2b_documents',
+              entity_id: docToDelete.id,
+              table_name: 'b2b_documents',
+              record_id: docToDelete.id,
+              action: 'B2B_DOC_DELETED_WITH_PIN',
+              new_state: { doc_number: docToDelete.doc_number, doc_type: docToDelete.doc_type },
+              timestamp: new Date().toISOString(),
+            });
+          }
+          setDocs((prev) => prev.filter((d) => d.id !== docToDelete.id));
+          setDocToDelete(null);
+        }}
+      />
     </div>
   );
 }

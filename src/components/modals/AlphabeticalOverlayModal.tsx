@@ -20,7 +20,9 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { formatINR } from '@/lib/money';
+import { mergeTypeAndSize } from '@/lib/item-display';
 import { useStaffRole } from '@/context/StaffRoleContext';
+import { useTypeAheadJump } from '@/hooks/useTypeAheadJump';
 import MobileAlphabetScrubber from '@/components/billing/MobileAlphabetScrubber';
 import {
   LETTER_FILTER_OPTIONS,
@@ -414,8 +416,8 @@ const VariantPickerRow = React.memo(function VariantPickerRow({
   const isTax = activeVoucherType === 'PAKKA_GST';
   const activeModeRate = isTax ? variant.taxable_rate_paise : variant.memo_rate_paise;
   const hasPrevRate = Boolean(prevRate && prevRate.rate_paise > 0);
-  const typeLabel = variant.variant_type?.trim() || 'Standard';
-  const sizeLabel = variant.size_name?.trim() || 'Standard';
+  const unifiedItemLabel =
+    mergeTypeAndSize(variant.variant_type, variant.size_name) || variant.product_name;
 
   return (
     <div
@@ -428,14 +430,9 @@ const VariantPickerRow = React.memo(function VariantPickerRow({
           : 'bg-white hover:bg-[#F1F5F9] text-[#0F172A]'
       }`}
     >
-      {/* Type */}
-      <div className="w-40 shrink-0 text-[13px] font-medium text-[#0F172A] truncate">
-        {typeLabel}
-      </div>
-
-      {/* Size */}
-      <div className="flex-1 min-w-0 text-[14px] font-semibold text-[#2563EB] truncate">
-        {sizeLabel}
+      {/* Unified Item */}
+      <div className="flex-1 min-w-0 text-[15px] font-semibold text-[#0F172A] truncate">
+        {unifiedItemLabel}
       </div>
 
       {/* Unit */}
@@ -506,8 +503,8 @@ const VariantPickerMobileCard = React.memo(function VariantPickerMobileCard({
   const isTax = activeVoucherType === 'PAKKA_GST';
   const activeModeRate = isTax ? variant.taxable_rate_paise : variant.memo_rate_paise;
   const hasPrevRate = Boolean(prevRate && prevRate.rate_paise > 0);
-  const typeLabel = variant.variant_type?.trim() || 'Standard';
-  const sizeLabel = variant.size_name?.trim() || 'Standard';
+  const unifiedItemLabel =
+    mergeTypeAndSize(variant.variant_type, variant.size_name) || variant.product_name;
 
   return (
     <div
@@ -522,10 +519,8 @@ const VariantPickerMobileCard = React.memo(function VariantPickerMobileCard({
     >
       <div className="flex items-start justify-between gap-2 min-w-0">
         <div className="min-w-0 flex-1">
-          <div className="font-semibold text-[14px] text-[#0F172A] truncate">
-            <span>{typeLabel}</span>
-            <span className="mx-1 text-[#94A3B8]">&bull;</span>
-            <span className="text-[#2563EB]">{sizeLabel}</span>
+          <div className="font-semibold text-[15px] text-[#0F172A] truncate">
+            {unifiedItemLabel}
           </div>
           <div className="text-[11px] font-mono text-[#475569] truncate">
             {variant.uom_code || 'PCS'}{variant.hsn_code ? ` • HSN ${variant.hsn_code}` : ''}
@@ -762,10 +757,10 @@ export default function AlphabeticalOverlayModal({
   const router = useRouter();
   const { verifyApprovalPin, getApprovalPinStatus } = useStaffRole();
 
+  const modalContainerRef = useRef<HTMLDivElement>(null);
   const listContainerRef = useRef<HTMLDivElement>(null);
   const variantListContainerRef = useRef<HTMLDivElement>(null);
   const pinInputRef = useRef<HTMLInputElement>(null);
-  const searchBarRef = useRef<HTMLInputElement>(null);
   const step2SearchRef = useRef<HTMLInputElement>(null);
 
   // 1. Group Items by Parent Product (Step 1) or Sorted Customers
@@ -902,6 +897,78 @@ export default function AlphabeticalOverlayModal({
   const isItemListView = type === 'ITEM' && activeItemViewMode === 'LIST';
   const effectiveCols = isItemListView ? 1 : gridCols;
 
+  const getLevel1PrimaryLabel = useCallback(
+    (entry: CustomerOverlayRecord | ParentProductGroup<ItemOverlayRecord>) =>
+      (entry as ParentProductGroup<ItemOverlayRecord>).product_name || entry.name || '',
+    []
+  );
+  const getLevel1SecondaryText = useCallback(
+    (entry: CustomerOverlayRecord | ParentProductGroup<ItemOverlayRecord>) => {
+      const anyEntry = entry as any;
+      return [
+        anyEntry.hsn_code,
+        anyEntry.item_code,
+        anyEntry.variant_code,
+        anyEntry.sku,
+        anyEntry.phone,
+        anyEntry.searchKey,
+      ]
+        .filter(Boolean)
+        .join(' ');
+    },
+    []
+  );
+
+  const handleLevel1Jump = useCallback(
+    (jumpIdx: number) => {
+      const win = computeCenteredOverlayWindow(displayedList.length, jumpIdx, WINDOW_BATCH_SIZE);
+      setWindowStart(win.start);
+      setVisibleCount(win.end);
+      setActiveIndex(jumpIdx);
+    },
+    [displayedList.length]
+  );
+
+  const level1TypeAhead = useTypeAheadJump({
+    items: displayedList,
+    activeIndex,
+    onJump: handleLevel1Jump,
+    getPrimaryLabel: getLevel1PrimaryLabel,
+    getSecondaryText: getLevel1SecondaryText,
+    timeoutMs: 1800,
+    enabled: isOpen && itemStep === 'PARENTS' && !showPinOverride && !lockError,
+  });
+
+  const getLevel2PrimaryLabel = useCallback(
+    (v: ItemOverlayRecord) => mergeTypeAndSize(v.variant_type, v.size_name) || v.name || '',
+    []
+  );
+  const getLevel2SecondaryText = useCallback(
+    (v: ItemOverlayRecord) =>
+      [v.variant_code, v.sku, v.hsn_code].filter(Boolean).join(' '),
+    []
+  );
+
+  const level2TypeAhead = useTypeAheadJump({
+    items: displayedVariants,
+    activeIndex: variantActiveIndex,
+    onJump: (jumpIdx) => setVariantActiveIndex(jumpIdx),
+    getPrimaryLabel: getLevel2PrimaryLabel,
+    getSecondaryText: getLevel2SecondaryText,
+    timeoutMs: 1800,
+    enabled: isOpen && itemStep === 'VARIANTS' && !showPinOverride && !lockError,
+  });
+
+  // Ensure windowStart/visibleCount always covers activeIndex on arrow/page navigation
+  useEffect(() => {
+    if (!isOpen || itemStep !== 'PARENTS' || displayedList.length === 0) return;
+    if (activeIndex < windowStart || activeIndex >= visibleCount) {
+      const win = computeCenteredOverlayWindow(displayedList.length, activeIndex, WINDOW_BATCH_SIZE);
+      setWindowStart(win.start);
+      setVisibleCount(win.end);
+    }
+  }, [activeIndex, windowStart, visibleCount, displayedList.length, isOpen, itemStep]);
+
   // Reset modal cleanly on open
   useEffect(() => {
     if (isOpen) {
@@ -940,6 +1007,8 @@ export default function AlphabeticalOverlayModal({
       setStep2SelectedType('ALL');
       setStep2FilterQuery('');
       setVariantActiveIndex(0);
+      level1TypeAhead.clearBuffer();
+      level2TypeAhead.clearBuffer();
       step1RestoreRef.current = null;
       skipNextParentScrollIntoViewRef.current = false;
       setLockError(null);
@@ -950,8 +1019,13 @@ export default function AlphabeticalOverlayModal({
         listContainerRef.current.scrollTop = 0;
       }
       setTimeout(() => {
-        searchBarRef.current?.focus();
+        listContainerRef.current?.focus();
       }, 10);
+    } else {
+      level1TypeAhead.clearBuffer();
+      level2TypeAhead.clearBuffer();
+      setStep2FilterQuery('');
+      setVariantActiveIndex(0);
     }
   }, [isOpen, initialQuery, controlledItemViewMode]);
 
@@ -1040,7 +1114,7 @@ export default function AlphabeticalOverlayModal({
     if (listContainerRef.current) {
       listContainerRef.current.scrollTop = 0;
     }
-    searchBarRef.current?.blur();
+    modalContainerRef.current?.focus();
   }, []);
 
   // Enter Step 2 or direct-select when visibleVariants.length <= 1
@@ -1083,23 +1157,30 @@ export default function AlphabeticalOverlayModal({
         filterQuery
       );
 
+      level1TypeAhead.clearBuffer();
+      level2TypeAhead.clearBuffer();
       setSelectedParentId(group.id);
       setStep2SelectedType('ALL');
       setStep2FilterQuery('');
       setVariantActiveIndex(bestVariantIdx);
       setItemStep('VARIANTS');
-      searchBarRef.current?.blur();
+      setTimeout(() => {
+        variantListContainerRef.current?.focus();
+      }, 10);
     },
-    [displayedList, activeIndex, filterQuery, partyLastRates, onSelectItem]
+    [displayedList, activeIndex, filterQuery, partyLastRates, onSelectItem, level1TypeAhead, level2TypeAhead]
   );
 
   // Back from Step 2 -> Step 1 preserving parent highlight, search/letter filters & scroll offset
   const handleBackToParents = useCallback(() => {
     const snap = step1RestoreRef.current;
+    level1TypeAhead.clearBuffer();
+    level2TypeAhead.clearBuffer();
     setItemStep('PARENTS');
     setSelectedParentId(null);
     setStep2SelectedType('ALL');
     setStep2FilterQuery('');
+    setVariantActiveIndex(0);
 
     if (snap) {
       const idx = (displayedList as ParentProductGroup<ItemOverlayRecord>[]).findIndex(
@@ -1115,10 +1196,15 @@ export default function AlphabeticalOverlayModal({
       requestAnimationFrame(() => {
         if (listContainerRef.current) {
           listContainerRef.current.scrollTop = snap.scrollTop;
+          listContainerRef.current.focus();
         }
       });
+    } else {
+      requestAnimationFrame(() => {
+        listContainerRef.current?.focus();
+      });
     }
-  }, [displayedList]);
+  }, [displayedList, level1TypeAhead, level2TypeAhead]);
 
   // Customer selection handler (preserved)
   const handleConfirmCustomerSelection = useCallback(
@@ -1228,32 +1314,47 @@ export default function AlphabeticalOverlayModal({
       if (type === 'ITEM' && itemStep === 'VARIANTS') {
         if (lastEmptyEnterTimeRef) lastEmptyEnterTimeRef.current = null;
 
+        const isInsideStep2Search = document.activeElement === step2SearchRef.current;
+
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
+          if (isInsideStep2Search) {
+            if (step2FilterQuery.length > 0) {
+              setStep2FilterQuery('');
+              setVariantActiveIndex(0);
+              return;
+            }
+            handleBackToParents();
+            return;
+          }
+          if (level2TypeAhead.buffer.length > 0) {
+            level2TypeAhead.clearBuffer();
+            return;
+          }
           handleBackToParents();
           return;
         }
 
         if (e.key === 'Backspace') {
-          const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
-          const isInsideInputWithText = Boolean(
-            activeEl &&
-              (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA') &&
-              (activeEl.value || '').length > 0
-          );
-          if (!isInsideInputWithText) {
-            e.preventDefault();
-            e.stopPropagation();
+          if (isInsideStep2Search) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (level2TypeAhead.buffer.length > 0) {
+            level2TypeAhead.popBufferChar();
+          } else {
             handleBackToParents();
           }
           return;
         }
 
-        if (e.key === '/' && document.activeElement !== step2SearchRef.current) {
+        if (e.key === '/' && !isInsideStep2Search) {
           e.preventDefault();
           e.stopPropagation();
+          level2TypeAhead.clearBuffer();
           step2SearchRef.current?.focus();
           return;
         }
@@ -1270,6 +1371,7 @@ export default function AlphabeticalOverlayModal({
               chosen.variant_id
             );
             if (prev && prev.rate_paise > 0) {
+              level2TypeAhead.clearBuffer();
               onSelectItem?.(chosen, {
                 applyPrevRate: true,
                 overrideRatePaise: prev.rate_paise,
@@ -1282,6 +1384,12 @@ export default function AlphabeticalOverlayModal({
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           e.stopPropagation();
+          if (isInsideStep2Search) {
+            step2SearchRef.current?.blur();
+            variantListContainerRef.current?.focus();
+            setVariantActiveIndex(0);
+            return;
+          }
           setVariantActiveIndex((prev) =>
             Math.min(Math.max(0, displayedVariants.length - 1), prev + 1)
           );
@@ -1329,7 +1437,8 @@ export default function AlphabeticalOverlayModal({
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
-          const chosen = displayedVariants[variantActiveIndex];
+          level2TypeAhead.clearBuffer();
+          const chosen = displayedVariants[variantActiveIndex] || displayedVariants[0];
           if (chosen) {
             onSelectItem?.(chosen);
           }
@@ -1337,9 +1446,12 @@ export default function AlphabeticalOverlayModal({
         }
 
         // Let step2SearchRef handle normal text typing naturally if focused
-        if (document.activeElement === step2SearchRef.current) {
+        if (isInsideStep2Search) {
           return;
         }
+
+        level2TypeAhead.handleTypeAheadKeyDown(e);
+        return;
 
         return;
       }
@@ -1367,30 +1479,17 @@ export default function AlphabeticalOverlayModal({
         return;
       }
 
-      // Toggle Mode with '/'
-      if (e.key === '/' && document.activeElement !== searchBarRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        setMode((prev) => {
-          const next = prev === 'JUMP' ? 'FILTER' : 'JUMP';
-          if (next === 'FILTER') {
-            setTimeout(() => searchBarRef.current?.focus(), 0);
-          } else {
-            searchBarRef.current?.blur();
-          }
-          return next;
-        });
-        setFilterQuery('');
-        return;
-      }
-
-      // Escape: Clear Filter / Letter first or Close
+      // Escape: Clear Type-Ahead Buffer / Letter first or Close
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
         if (lockError) {
           setLockError(null);
+          return;
+        }
+        if (level1TypeAhead.buffer.length > 0) {
+          level1TypeAhead.clearBuffer();
           return;
         }
         if (filterQuery.length > 0) {
@@ -1497,6 +1596,7 @@ export default function AlphabeticalOverlayModal({
         }
 
         if (displayedList.length > 0 && displayedList[activeIndex]) {
+          level1TypeAhead.clearBuffer();
           if (type === 'CUSTOMER') {
             handleConfirmCustomerSelection(displayedList[activeIndex] as CustomerOverlayRecord);
           } else {
@@ -1516,61 +1616,17 @@ export default function AlphabeticalOverlayModal({
         return;
       }
 
-      if (document.activeElement === searchBarRef.current) {
-        return;
-      }
-
       if (e.key === 'Backspace') {
         e.preventDefault();
         e.stopPropagation();
         if (lastEmptyEnterTimeRef) lastEmptyEnterTimeRef.current = null;
-        if (mode === 'FILTER') {
-          setFilterQuery((prev) => prev.slice(0, -1));
-        } else {
-          setJumpBuffer('');
-        }
+        level1TypeAhead.popBufferChar();
         return;
       }
 
-      if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (level1TypeAhead.handleTypeAheadKeyDown(e)) {
         if (lastEmptyEnterTimeRef) lastEmptyEnterTimeRef.current = null;
-        const char = e.key.toUpperCase();
-
-        if (mode === 'FILTER') {
-          e.preventDefault();
-          e.stopPropagation();
-          setSelectedLetter('ALL');
-          setFilterQuery((prev) => prev + e.key);
-          return;
-        }
-
-        if ((char >= 'A' && char <= 'Z') || char === '#') {
-          e.preventDefault();
-          e.stopPropagation();
-          handleSelectLetterPill(char);
-          return;
-        }
-
-        e.preventDefault();
-        e.stopPropagation();
-
-        if (jumpTimeoutRef.current) {
-          clearTimeout(jumpTimeoutRef.current);
-        }
-
-        const newBuffer = jumpBuffer + char;
-        setJumpBuffer(newBuffer);
-
-        jumpTimeoutRef.current = setTimeout(() => {
-          setJumpBuffer('');
-        }, 700);
-
-        const target = displayedList.findIndex((it) =>
-          it.name.toUpperCase().startsWith(newBuffer)
-        );
-        if (target !== -1) {
-          setActiveIndex(target);
-        }
+        return;
       }
     };
 
@@ -1595,6 +1651,9 @@ export default function AlphabeticalOverlayModal({
     itemStep,
     displayedVariants,
     variantActiveIndex,
+    step2FilterQuery,
+    level1TypeAhead,
+    level2TypeAhead,
     activeParentGroup,
     partyLastRates,
     handleSelectLetterPill,
@@ -1621,7 +1680,11 @@ export default function AlphabeticalOverlayModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center mas-overlay-scrim p-2 sm:p-4 lg:p-5 select-none animate-in fade-in duration-150 ease-out">
-      <div className="bg-white rounded-xl shadow-2xl border border-[#E2E8F0] max-w-6xl w-full max-h-[92vh] sm:max-h-[90vh] overflow-hidden flex flex-col font-sans">
+      <div
+        ref={modalContainerRef}
+        tabIndex={-1}
+        className="bg-white rounded-xl shadow-2xl border border-[#E2E8F0] max-w-6xl w-full max-h-[92vh] sm:max-h-[90vh] overflow-hidden flex flex-col font-sans outline-none relative"
+      >
         {/* 1. TOP HEADER BAR */}
         <div className="bg-[#0F172A] text-white px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 shrink-0 border-b border-slate-800">
           <div className="flex items-center space-x-3 min-w-0">
@@ -1784,8 +1847,8 @@ export default function AlphabeticalOverlayModal({
                       setStep2FilterQuery(e.target.value);
                       setVariantActiveIndex(0);
                     }}
-                    placeholder="Filter by type or size..."
-                    className="h-10 w-full pl-9 pr-14 bg-white border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
+                    placeholder="Search items inside this product..."
+                    className="h-10 w-full pl-9 pr-10 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] text-[#0F172A] mas-focus-ring"
                   />
                   {step2FilterQuery && (
                     <button
@@ -1795,12 +1858,30 @@ export default function AlphabeticalOverlayModal({
                         setVariantActiveIndex(0);
                         step2SearchRef.current?.focus();
                       }}
-                      className="absolute right-2 top-1.5 h-7 px-2 rounded bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[11px] font-semibold text-[#475569] cursor-pointer"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-[#F1F5F9] hover:bg-[#E2E8F0] text-sm font-bold text-[#475569] inline-flex items-center justify-center cursor-pointer"
+                      aria-label="Clear search"
+                      title="Clear search (Esc)"
                     >
-                      Clear
+                      &times;
                     </button>
                   )}
                 </div>
+                {level2TypeAhead.buffer.length > 0 && (
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FFF7ED] border border-[#FDBA74] text-[#9A3412] text-xs font-semibold shadow-sm shrink-0">
+                    <span>Jumping: &ldquo;{level2TypeAhead.buffer}&rdquo;</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        level2TypeAhead.clearBuffer();
+                        variantListContainerRef.current?.focus();
+                      }}
+                      className="w-4 h-4 rounded-full bg-[#FED7AA] hover:bg-[#FDBA74] text-[#9A3412] inline-flex items-center justify-center font-bold cursor-pointer leading-none"
+                      aria-label="Clear jump"
+                    >
+                      &times;
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Type Quick-Filter Pills (when > 1 distinct Type) */}
@@ -1865,8 +1946,7 @@ export default function AlphabeticalOverlayModal({
               {/* Desktop Column Header */}
               {displayedVariants.length > 0 && (
                 <div className="hidden md:flex bg-[#F8FAFC] border-b border-[#E2E8F0] px-4 py-2 items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-[#475569] shrink-0">
-                  <div className="w-40 shrink-0">Type</div>
-                  <div className="flex-1 min-w-0">Size</div>
+                  <div className="flex-1 min-w-0">Item</div>
                   <div className="w-16 shrink-0 text-center">Unit</div>
                   <div className="w-64 shrink-0 text-right">
                     Rate (₹) &mdash; {activeVoucherType === 'PAKKA_GST' ? 'Tax Invoice' : 'Estimate Memo'}
@@ -1877,22 +1957,25 @@ export default function AlphabeticalOverlayModal({
 
               <div
                 ref={variantListContainerRef}
-                className="flex-1 overflow-y-auto bg-white min-h-[280px]"
+                tabIndex={-1}
+                className="flex-1 overflow-y-auto bg-white min-h-[280px] outline-none"
               >
                 {displayedVariants.length === 0 ? (
                   <div className="p-10 text-center text-[#475569] space-y-2">
                     <Search className="w-8 h-8 text-slate-300 mx-auto" />
-                    <p className="font-medium">No matching Type or Size variants found.</p>
+                    <p className="font-medium">No matching items found</p>
+                    <p className="text-xs text-slate-400">Press Esc to clear</p>
                     <button
                       type="button"
                       onClick={() => {
                         setStep2SelectedType('ALL');
                         setStep2FilterQuery('');
                         setVariantActiveIndex(0);
+                        step2SearchRef.current?.focus();
                       }}
                       className="h-10 px-4 rounded-[6px] border border-[#E2E8F0] bg-white hover:bg-[#F1F5F9] text-xs font-semibold text-[#0F172A] cursor-pointer"
                     >
-                      Reset Variant Filters
+                      Clear Search
                     </button>
                   </div>
                 ) : (
@@ -1956,70 +2039,48 @@ export default function AlphabeticalOverlayModal({
           /* STEP 1: MAIN PARENT PRODUCT LIST / CUSTOMER PICKER                */
           /* ================================================================= */
           <>
-            {/* 2. TOP SEARCH / JUMP INPUT */}
-            <div className="bg-[#F8FAFC] px-4 sm:px-5 pt-3 pb-2.5 border-b border-[#E2E8F0] space-y-2 shrink-0">
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                <input
-                  ref={searchBarRef}
-                  type="text"
-                  value={filterQuery}
-                  onFocus={() => setMode('FILTER')}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setFilterQuery(val);
-                    if (val.trim().length > 0) {
-                      setSelectedLetter('ALL');
-                      setMode('FILTER');
-                    }
-                    setVisibleCount(WINDOW_BATCH_SIZE);
-                    setActiveIndex(0);
-                  }}
-                  placeholder={
-                    type === 'CUSTOMER'
-                      ? 'Type / click to filter customers or press A-Z anywhere to jump...'
-                      : 'Search parent product, type/size or HSN (press / to focus)...'
-                  }
-                  className="w-full h-[46px] pl-10 pr-24 bg-white border border-slate-300 rounded-lg text-[16px] font-medium text-[#0F172A] mas-focus-ring"
-                />
-                {filterQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFilterQuery('');
-                      setSelectedLetter('ALL');
-                      setMode('FILTER');
-                      setVisibleCount(WINDOW_BATCH_SIZE);
-                      setActiveIndex(0);
-                      searchBarRef.current?.focus();
-                    }}
-                    className="absolute right-2.5 top-1.5 min-h-[34px] px-2.5 rounded-md bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 cursor-pointer"
-                  >
-                    Clear
-                  </button>
+            {/* 2. COMPACT TYPE-AHEAD JUMP HINT BAR + FLOATING ORANGE JUMP PILL */}
+            <div className="bg-[#F8FAFC] px-4 sm:px-5 py-2 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 text-[12px] text-[#475569] font-medium flex-wrap">
+                <span className="inline-flex items-center gap-1.5 text-[#0F172A] font-semibold">
+                  <Search className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <span>Type anywhere to jump {type === 'ITEM' ? 'to product (e.g. "adj")' : 'to customer'}</span>
+                </span>
+                <span className="hidden md:inline text-slate-300">&bull;</span>
+                <span className="hidden md:inline"><strong className="text-[#0F172A] font-mono">[&larr;&rarr;&uarr;&darr;]</strong> Navigate</span>
+                {type === 'ITEM' && (
+                  <>
+                    <span className="hidden md:inline text-slate-300">&bull;</span>
+                    <span className="hidden md:inline"><strong className="text-[#0F172A] font-mono">[Alt+V]</strong> List / Tiles</span>
+                  </>
                 )}
+                <span className="hidden md:inline text-slate-300">&bull;</span>
+                <span className="hidden md:inline">
+                  <strong className="text-[#0F172A] font-mono">[Enter]</strong>{' '}
+                  {type === 'ITEM' ? 'Select / Choose Size' : 'Select'}
+                </span>
               </div>
-
-              <div className="hidden md:flex items-center justify-between text-[11px] text-[#475569] font-medium">
-                <div className="flex items-center space-x-3">
-                  <span><strong className="text-[#0F172A] font-mono">[A-Z]</strong> Jump</span>
-                  <span className="text-slate-300">&bull;</span>
-                  <span><strong className="text-[#0F172A] font-mono">[/]</strong> Filter Input</span>
-                  <span className="text-slate-300">&bull;</span>
-                  <span><strong className="text-[#0F172A] font-mono">[&larr;&rarr;&uarr;&darr;]</strong> Navigate</span>
-                  {type === 'ITEM' && (
-                    <>
-                      <span className="text-slate-300">&bull;</span>
-                      <span><strong className="text-[#0F172A] font-mono">[Alt+V]</strong> List / Tiles</span>
-                    </>
-                  )}
-                  <span className="text-slate-300">&bull;</span>
-                  <span>
-                    <strong className="text-[#0F172A] font-mono">[Enter]</strong>{' '}
-                    {type === 'ITEM' ? 'Select / Choose Size' : 'Select'}
-                  </span>
-                </div>
-                <span className="font-mono text-slate-500">[Esc] Close</span>
+              <div className="flex items-center gap-2">
+                {level1TypeAhead.buffer.length > 0 && (
+                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FFF7ED] border border-[#FDBA74] text-[#9A3412] text-xs font-semibold shadow-sm">
+                    <span>Jumping: &ldquo;{level1TypeAhead.buffer}&rdquo;</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        level1TypeAhead.clearBuffer();
+                        listContainerRef.current?.focus();
+                      }}
+                      className="w-4 h-4 rounded-full bg-[#FED7AA] hover:bg-[#FDBA74] text-[#9A3412] inline-flex items-center justify-center font-bold cursor-pointer leading-none"
+                      aria-label="Clear jump"
+                      title="Clear jump (Esc)"
+                    >
+                      &times;
+                    </button>
+                  </div>
+                )}
+                <span className="hidden md:inline font-mono text-[11px] text-slate-500">
+                  {level1TypeAhead.buffer.length > 0 ? '[Esc] Clear' : '[Esc] Close'}
+                </span>
               </div>
             </div>
 
@@ -2106,8 +2167,9 @@ export default function AlphabeticalOverlayModal({
               <div className="flex-1 overflow-hidden relative flex">
                 <div
                   ref={listContainerRef}
+                  tabIndex={-1}
                   onScroll={handleContainerScroll}
-                  className={`flex-1 overflow-y-auto pr-9 md:pr-4 text-xs min-h-[300px] ${
+                  className={`flex-1 overflow-y-auto pr-9 md:pr-4 text-xs min-h-[300px] outline-none ${
                     isItemListView ? 'p-0 bg-white' : 'p-3 sm:p-4'
                   }`}
                 >

@@ -224,10 +224,6 @@ export default function TeamUsersManager() {
       setInviteError(`Seat cap (${usedSeats}/${maxUsers}) reached. Ask Platform Admin to increase max users.`);
       return;
     }
-    if (!inviteForm.full_name.trim()) {
-      setInviteError('Full Name is required.');
-      return;
-    }
     let normalizedUsername = '';
     try {
       normalizedUsername = normalizeUsername(inviteForm.username);
@@ -238,11 +234,6 @@ export default function TeamUsersManager() {
     const pinCheck = validateStaffPinOrPassword(inviteForm.password);
     if (!pinCheck.valid) {
       setInviteError(pinCheck.reason || STAFF_PIN_POLICY_HINT);
-      return;
-    }
-    const optionalEmail = inviteForm.email.trim().toLowerCase();
-    if (optionalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(optionalEmail)) {
-      setInviteError('Enter a valid email address or leave Email blank for Username-only login.');
       return;
     }
     if (!isSupabaseConfigured() || !supabase || !activeStore?.id) {
@@ -257,11 +248,11 @@ export default function TeamUsersManager() {
         body: {
           storeId: activeStore.id,
           action: 'create',
-          fullName: inviteForm.full_name.trim(),
+          fullName: normalizedUsername,
           username: normalizedUsername,
           pinOrPassword: pinCheck.trimmed,
-          email: optionalEmail || undefined,
-          phone: inviteForm.phone.trim() || null,
+          email: undefined,
+          phone: null,
           role: tpl.membershipRole,
           staff_role: tpl.staffRole,
           permissionsJson: inviteForm.permissions,
@@ -273,7 +264,7 @@ export default function TeamUsersManager() {
       }
 
       showToast(
-        `Added "${inviteForm.full_name.trim()}" (@${normalizedUsername}, ${tpl.label}) to ${activeStore.name}.`
+        `Added @${normalizedUsername} (${tpl.label}) to ${activeStore.name}.`
       );
       setShowInviteDrawer(false);
       setShowInviteSecret(false);
@@ -789,17 +780,6 @@ export default function TeamUsersManager() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">Full Name *</label>
-                  <input
-                    type="text"
-                    required
-                    value={inviteForm.full_name}
-                    onChange={(e) => setInviteForm({ ...inviteForm, full_name: e.target.value })}
-                    placeholder="e.g. Rahul Sharma"
-                    className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-                  />
-                </div>
-                <div>
                   <label className="block text-xs font-semibold text-[#475569] mb-1">Username *</label>
                   <input
                     type="text"
@@ -814,12 +794,9 @@ export default function TeamUsersManager() {
                     className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] font-mono text-[#0F172A] mas-focus-ring"
                   />
                 </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-[#475569] mb-1">
-                    PIN or Basic Password *
+                    Password / PIN *
                   </label>
                   <div className="relative">
                     <input
@@ -842,31 +819,8 @@ export default function TeamUsersManager() {
                     </button>
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#475569] mb-1">Phone</label>
-                  <input
-                    type="text"
-                    value={inviteForm.phone}
-                    onChange={(e) => setInviteForm({ ...inviteForm, phone: e.target.value })}
-                    placeholder="+91 98..."
-                    className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-                  />
-                </div>
               </div>
               <p className="text-[11px] text-[#475569] -mt-2">{STAFF_PIN_POLICY_HINT}</p>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#475569] mb-1">
-                  Email <span className="font-normal text-[#64748B]">(Optional — leave blank for Username-only login)</span>
-                </label>
-                <input
-                  type="email"
-                  value={inviteForm.email}
-                  onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
-                  placeholder="Optional — leave blank for Username-only login"
-                  className="h-10 w-full px-3 border border-[#E2E8F0] rounded-[6px] text-[15px] text-[#0F172A] mas-focus-ring"
-                />
-              </div>
 
               {/* Role Presets */}
               <div className="space-y-2">

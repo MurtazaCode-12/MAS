@@ -5,15 +5,18 @@ import React, { useState, useEffect, useRef, useMemo, useDeferredValue, Suspense
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualList } from '@/hooks/useVirtualWindow';
+import { useTypeAheadJump } from '@/hooks/useTypeAheadJump';
 import { useMasterData } from '@/context/MasterDataContext';
 import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { formatUserError, isNetworkOfflineError } from '@/lib/format-user-error';
 import { runLocalStoreBackup } from '@/lib/local-backup';
 import { itemSchema, bulkImportRowSchema, formatZodError } from '@/lib/validators';
 import { formatFullItemName } from '@/lib/item-display';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useStaffRole } from '@/context/StaffRoleContext';
 import OwnerPinModal from '@/components/modals/OwnerPinModal';
+import MemoPinModal from '@/components/MemoPinModal';
 import ItemEditorWorkspace, { ITEM_UOM_OPTIONS } from '@/components/products/ItemEditorWorkspace';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
 import EmptyState from '@/components/ui/EmptyState';
@@ -191,6 +194,16 @@ function StockPageContent() {
       setShowAddModal(true);
     }
   }, [urlAction]);
+
+  const urlOpenProductId = searchParams.get('open');
+  useEffect(() => {
+    if (!urlOpenProductId || products.length === 0) return;
+    const found = products.find((p) => p.id === urlOpenProductId);
+    if (found) {
+      setEditingProduct(found);
+      setShowAddModal(false);
+    }
+  }, [urlOpenProductId, products]);
 
   // =========================================================================
   // 4. ITEM SELECTION & DELETE (Single & Bulk)
@@ -1363,6 +1376,152 @@ function StockPageContent() {
     setEditingProduct(prod);
   };
 
+  // Type-ahead jump on Item Master Main Product List (highlights without hiding rows, 1800ms auto-reset)
+  const itemMasterTypeAhead = useTypeAheadJump({
+    items: filtered,
+    activeIndex: activeRowIdx,
+    getPrimaryLabel: (p) => p.name || '',
+    getSecondaryText: (p) =>
+      [
+        p.item_code,
+        p.hsn_code,
+        ...(p.variants || []).map((v: any) =>
+          formatFullItemName(p.name, v.variant_type || v.type, v.variant_size || v.size)
+        ),
+      ]
+        .filter(Boolean)
+        .join(' '),
+    timeoutMs: 1800,
+    enabled:
+      !editingProduct &&
+      !showAddModal &&
+      !productToDelete &&
+      !showBulkDeleteConfirm &&
+      !showUniversalModal &&
+      !showOwnerPinModal,
+    onJump: (jumpIdx) => {
+      setActiveRowIdx(jumpIdx);
+      if (tableContainerRef.current) {
+        const rowTop = jumpIdx * 44;
+        const viewTop = tableContainerRef.current.scrollTop;
+        const viewBottom = viewTop + tableContainerRef.current.clientHeight;
+        if (rowTop < viewTop) {
+          tableContainerRef.current.scrollTop = rowTop;
+        } else if (rowTop + 44 > viewBottom) {
+          tableContainerRef.current.scrollTop = Math.max(
+            0,
+            rowTop - Math.floor(tableContainerRef.current.clientHeight / 2) + 22
+          );
+        }
+      }
+    },
+  });
+
+  useEffect(() => {
+    if (
+      editingProduct ||
+      showAddModal ||
+      productToDelete ||
+      showBulkDeleteConfirm ||
+      showUniversalModal ||
+      showOwnerPinModal
+    ) {
+      return;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        const tag = active.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) {
+          return;
+        }
+        if (active.closest('[role="menu"], [data-menu-open="true"]')) {
+          return;
+        }
+      }
+      if (document.querySelector('[role="menu"][data-state="open"], [data-menu-open="true"]')) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (itemMasterTypeAhead.buffer.length > 0) {
+          e.preventDefault();
+          itemMasterTypeAhead.clearBuffer();
+        }
+        return;
+      }
+
+      if (e.key === 'Backspace') {
+        if (itemMasterTypeAhead.buffer.length > 0) {
+          e.preventDefault();
+          itemMasterTypeAhead.popBufferChar();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowDown') {
+        if (filtered.length === 0) return;
+        e.preventDefault();
+        setActiveRowIdx((prev) => {
+          const next = Math.min(filtered.length - 1, prev + 1);
+          if (tableContainerRef.current) {
+            const rowTop = next * 44;
+            const viewBottom = tableContainerRef.current.scrollTop + tableContainerRef.current.clientHeight;
+            if (rowTop + 44 > viewBottom) {
+              tableContainerRef.current.scrollTop = rowTop + 44 - tableContainerRef.current.clientHeight;
+            }
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (e.key === 'ArrowUp') {
+        if (filtered.length === 0) return;
+        e.preventDefault();
+        setActiveRowIdx((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (tableContainerRef.current) {
+            const rowTop = next * 44;
+            if (rowTop < tableContainerRef.current.scrollTop) {
+              tableContainerRef.current.scrollTop = rowTop;
+            }
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        const target = filtered[activeRowIdx] || filtered[0];
+        if (target) {
+          e.preventDefault();
+          e.stopPropagation();
+          itemMasterTypeAhead.clearBuffer();
+          handleOpenQuickEdit(target);
+        }
+        return;
+      }
+
+      itemMasterTypeAhead.handleTypeAheadKeyDown(e);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    editingProduct,
+    showAddModal,
+    productToDelete,
+    showBulkDeleteConfirm,
+    showUniversalModal,
+    showOwnerPinModal,
+    filtered,
+    activeRowIdx,
+    itemMasterTypeAhead,
+  ]);
+
   const handleSaveFromWorkspace = async (savedProd: CachedProduct) => {
     const isEdit = Boolean(editingProduct);
     const primaryVariant =
@@ -1713,56 +1872,31 @@ function StockPageContent() {
         </div>
       )}
 
-      {/* Filter & Search Bar */}
+      {/* Type-Ahead Jump Pill */}
       <div className="flex flex-wrap items-center justify-between mb-2.5 gap-3">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#94A3B8]" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setActiveRowIdx(0);
-            }}
-            onKeyDown={(e) => {
-              if (filtered.length === 0) return;
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setActiveRowIdx((prev) => {
-                  const next = Math.min(filtered.length - 1, prev + 1);
-                  if (tableContainerRef.current) {
-                    const rowTop = next * 44;
-                    const viewBottom = tableContainerRef.current.scrollTop + tableContainerRef.current.clientHeight;
-                    if (rowTop + 44 > viewBottom) {
-                      tableContainerRef.current.scrollTop = rowTop + 44 - tableContainerRef.current.clientHeight;
-                    }
-                  }
-                  return next;
-                });
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setActiveRowIdx((prev) => {
-                  const next = Math.max(0, prev - 1);
-                  if (tableContainerRef.current) {
-                    const rowTop = next * 44;
-                    if (rowTop < tableContainerRef.current.scrollTop) {
-                      tableContainerRef.current.scrollTop = rowTop;
-                    }
-                  }
-                  return next;
-                });
-              } else if (e.key === 'Enter') {
-                const target = filtered[activeRowIdx] || filtered[0];
-                if (target) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  handleOpenQuickEdit(target);
-                }
-              }
-            }}
-            placeholder="Search items by name, type, size, code, or HSN (↑/↓ + Enter to edit)..."
-            className="w-full h-[44px] lg:h-10 pl-9 pr-3 bg-white border border-[#E2E8F0] rounded-[6px] text-[16px] text-[#0F172A] mas-focus-ring"
-          />
+        <div className="flex items-center gap-2 flex-1 min-w-[240px]">
+          {itemMasterTypeAhead.buffer.length > 0 ? (
+            <div className="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-lg bg-orange-200 border-2 border-orange-500 text-slate-900 font-bold text-[15px] shadow-sm">
+              <Search className="w-4 h-4 text-orange-900 shrink-0" />
+              <span>Jumping: &ldquo;{itemMasterTypeAhead.buffer}&rdquo;</span>
+              <span className="text-[12px] font-semibold text-orange-900/80">
+                &bull; Esc to clear
+              </span>
+              <button
+                type="button"
+                onClick={() => itemMasterTypeAhead.clearBuffer()}
+                className="ml-1 p-0.5 rounded hover:bg-orange-300 text-orange-950 cursor-pointer"
+                title="Clear jump (Esc)"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white/80 border border-orange-200 text-slate-600 text-[14px] font-medium">
+              <Search className="w-4 h-4 text-orange-600 shrink-0" />
+              <span>Type anywhere to jump to product (e.g. &ldquo;angle&rdquo;) &bull; &uarr;/&darr; + Enter to edit</span>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
@@ -1858,7 +1992,10 @@ function StockPageContent() {
             return (
               <div
                 key={`mob-prod-${prod.id}`}
-                className="bg-white border border-[#E2E8F0] rounded-xl p-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-2.5"
+                onClick={(e) => {
+                  if (!shouldIgnoreRowClick(e)) handleOpenQuickEdit(prod);
+                }}
+                className="bg-white border border-[#E2E8F0] rounded-xl p-3.5 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-2.5 cursor-pointer hover:bg-orange-50/50"
               >
                 {/* Top Row: Item Name left + Selling Price right bold tabular */}
                 <div className="flex items-start justify-between gap-2.5">
@@ -2052,7 +2189,10 @@ function StockPageContent() {
                     <tr
                       key={prod.id}
                       onMouseEnter={() => setActiveRowIdx(idx)}
-                      className={`h-[44px] transition-colors ${
+                      onClick={(e) => {
+                        if (!shouldIgnoreRowClick(e)) handleOpenQuickEdit(prod);
+                      }}
+                      className={`h-[44px] transition-colors cursor-pointer ${
                         isQtySaved || isPriceSaved
                           ? 'bg-[#ECFDF5]'
                           : idx === activeRowIdx
@@ -3268,165 +3408,39 @@ function StockPageContent() {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL 2: SINGLE ITEM DELETE CONFIRMATION */}
+      {/* MODAL 2 & 3: DELETE PIN MODAL (SINGLE & BULK ITEM DELETION) */}
       {/* ========================================================================= */}
-      {productToDelete && (
-        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-300 rounded-xl max-w-md w-full shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
-            <div className="bg-red-600 text-white px-5 py-3.5 flex justify-between items-center">
-              <div className="flex items-center space-x-2">
-                <AlertTriangle className="w-5 h-5 text-white" />
-                <h2 className="font-bold text-sm">Confirm Item Deletion</h2>
-              </div>
-              <button
-                onClick={() => setProductToDelete(null)}
-                className="text-red-100 hover:text-white cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      <MemoPinModal
+        open={Boolean(productToDelete)}
+        action="delete"
+        entityLabel={productToDelete ? `Delete Item: ${productToDelete.name}` : 'Delete Item'}
+        storeId={activeStore?.id || ''}
+        storedHash={activeStore?.memo_delete_pin_hash ?? null}
+        isLegacyDeleteBcrypt={Boolean(activeStore?.is_legacy_delete_bcrypt)}
+        onClose={() => {
+          setDeleteErrorMsg(null);
+          setProductToDelete(null);
+        }}
+        onVerified={async () => {
+          await handleDeleteSingleProduct();
+        }}
+      />
 
-            <div className="p-5 space-y-4">
-              <p className="text-slate-700 text-xs">
-                Are you sure you want to permanently delete this product from your inventory catalog? This action will remove it from the active stock list.
-              </p>
-
-              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs space-y-1.5">
-                <div className="font-bold text-slate-900 text-sm">{productToDelete.name}</div>
-                <div className="flex items-center justify-between text-slate-600 font-mono text-[11px]">
-                  <span>Code: <strong>{productToDelete.item_code || productToDelete.sku}</strong></span>
-                  <span>Unit: <strong>{productToDelete.base_uom_code}</strong></span>
-                </div>
-                <div className="flex items-center justify-between text-slate-600 font-mono text-[11px] pt-1 border-t border-slate-200">
-                  {isStockTrackingEnabled ? (
-                    <span>Current Stock: <strong className="text-slate-900">{productToDelete.current_stock_base_qty}</strong></span>
-                  ) : (
-                    <span>GST Slab: <strong className="text-slate-900">{productToDelete.gst_rate}%</strong></span>
-                  )}
-                  <span>Selling Price: <strong className="text-emerald-700">₹{(productToDelete.tiers[0]?.retail_price_paise || 0) / 100}</strong></span>
-                </div>
-              </div>
-
-              <div className="flex items-center space-x-2 text-[11px] text-red-600 font-semibold bg-red-50 p-2 rounded border border-red-200">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>Existing historical sales bills will preserve historical records.</span>
-              </div>
-
-              {deleteErrorMsg && (
-                <div className="text-[11px] text-red-700 font-semibold bg-red-50 border border-red-300 rounded p-2.5">
-                  {deleteErrorMsg}
-                </div>
-              )}
-            </div>
-
-            <div className="bg-slate-100 px-5 py-3 border-t border-slate-200 flex justify-end space-x-3">
-              <button
-                type="button"
-                disabled={isDeletingProduct}
-                onClick={() => {
-                  setDeleteErrorMsg(null);
-                  setProductToDelete(null);
-                }}
-                className="px-4 py-1.5 border border-slate-300 text-slate-700 rounded font-semibold text-xs hover:bg-slate-200 cursor-pointer disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingProduct || isReadOnlyLicense}
-                onClick={handleDeleteSingleProduct}
-                className="px-5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded font-bold text-xs shadow-flat flex items-center space-x-1.5 cursor-pointer disabled:opacity-60"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>{isDeletingProduct ? 'Deleting...' : 'Yes, Delete Item'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* MODAL 3: BATCH BULK DELETE CONFIRMATION */}
-      {/* ========================================================================= */}
-      {showBulkDeleteConfirm && (
-        <div className="fixed inset-0 bg-slate-900/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-300 rounded-xl max-w-lg w-full shadow-2xl overflow-hidden animate-in zoom-in-95 duration-150">
-            <div className="bg-red-600 text-white px-5 py-3.5 flex justify-between items-center">
-              <div className="flex items-center space-x-2">
-                <AlertTriangle className="w-5 h-5 text-white" />
-                <h2 className="font-bold text-sm">
-                  Delete {selectedItemIds.size} Selected Items?
-                </h2>
-              </div>
-              <button
-                onClick={() => setShowBulkDeleteConfirm(false)}
-                className="text-red-100 hover:text-white cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <p className="text-slate-700 text-xs">
-                You are about to permanently delete <strong>{selectedItemIds.size} products</strong> from your inventory catalog. This action cannot be undone.
-              </p>
-
-              <div className="border border-slate-200 rounded-lg max-h-48 overflow-y-auto divide-y divide-slate-100 text-xs">
-                {products
-                  .filter((p) => selectedItemIds.has(p.id))
-                  .map((p) => (
-                    <div key={p.id} className="p-2.5 flex justify-between items-center hover:bg-slate-50">
-                      <div>
-                        <div className="font-bold text-slate-800">{p.name}</div>
-                        <div className="font-mono text-[10px] text-slate-500">Code: {p.item_code || p.sku}</div>
-                      </div>
-                      <div className="text-right font-mono text-[11px]">
-                        {isStockTrackingEnabled && (
-                          <div className="text-slate-700">{p.current_stock_base_qty} {p.base_uom_code}</div>
-                        )}
-                        <div className="text-emerald-700 font-bold">₹{(p.tiers[0]?.retail_price_paise || 0) / 100}</div>
-                      </div>
-                    </div>
-                  ))}
-              </div>
-
-              <div className="flex items-center space-x-2 text-[11px] text-red-600 font-semibold bg-red-50 p-2 rounded border border-red-200">
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>All {selectedItemIds.size} items will be verified &amp; removed from Supabase and catalog cache.</span>
-              </div>
-
-              {deleteErrorMsg && (
-                <div className="text-[11px] text-red-700 font-semibold bg-red-50 border border-red-300 rounded p-2.5">
-                  {deleteErrorMsg}
-                </div>
-              )}
-            </div>
-
-            <div className="bg-slate-100 px-5 py-3 border-t border-slate-200 flex justify-end space-x-3">
-              <button
-                type="button"
-                disabled={isDeletingProduct}
-                onClick={() => {
-                  setDeleteErrorMsg(null);
-                  setShowBulkDeleteConfirm(false);
-                }}
-                className="px-4 py-1.5 border border-slate-300 text-slate-700 rounded font-semibold text-xs hover:bg-slate-200 cursor-pointer disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingProduct}
-                onClick={handleConfirmBulkDelete}
-                className="px-5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded font-bold text-xs shadow-flat flex items-center space-x-1.5 cursor-pointer disabled:opacity-60"
-              >
-                <Trash2 className="w-4 h-4" />
-                <span>{isDeletingProduct ? 'Deleting...' : `Delete All ${selectedItemIds.size} Items`}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <MemoPinModal
+        open={Boolean(showBulkDeleteConfirm && selectedItemIds.size > 0)}
+        action="delete"
+        entityLabel={`Delete ${selectedItemIds.size} Item${selectedItemIds.size === 1 ? '' : 's'}`}
+        storeId={activeStore?.id || ''}
+        storedHash={activeStore?.memo_delete_pin_hash ?? null}
+        isLegacyDeleteBcrypt={Boolean(activeStore?.is_legacy_delete_bcrypt)}
+        onClose={() => {
+          setDeleteErrorMsg(null);
+          setShowBulkDeleteConfirm(false);
+        }}
+        onVerified={async () => {
+          await handleConfirmBulkDelete();
+        }}
+      />
 
       {/* ========================================================================= */}
       {/* CATEGORY MASTER & BULK MRP DISCOUNT MODAL */}

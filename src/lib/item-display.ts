@@ -1,30 +1,56 @@
 /**
- * Formats a product's full display label: `Product Name — Type (Size)`
- * with smart cleanup:
- * - Trims whitespace and skips empty/null values
- * - Completely strips standalone `"Standard"` variant labels (case-insensitive:
- *   `"Standard"`, `"(Standard)"`, `"- Standard"`, `"— Standard"`, `"/ Standard"`)
- *   from both variant fields and `productName`
- * - Avoids duplicating Type or Size if already present at the end of `productName`
+ * Unified `Item` label & Type+Size merge helpers.
+ *
+ * Rules:
+ * - `mergeTypeAndSize(type, size)` merges legacy `type` + `size` into ONE unified `Item` string:
+ *   - Strips standalone `"Standard"` (case-insensitive, including `"(Standard)"`, `"- Standard"`, `"— Standard"`).
+ *   - If both remain and one contains the other (case-insensitive), keeps the more complete one.
+ *   - Otherwise joins with a single space (`'patti3'`, `'462'` -> `'patti3 462'`).
+ * - `formatBillingItemLabel` / `formatFullItemName` renders `Product Name — Item`
+ *   (or `Product Name` when `Item` is blank), never duplicating `Item` if already in `productName`.
  */
-export function formatBillingItemLabel(
-  productName: string,
-  variantType?: string | null,
-  variantSize?: string | null
-): string {
-  const base = String(productName || '')
+
+function stripStandard(raw?: string | null): string {
+  return String(raw ?? '')
     .replace(/\s*\(\s*standard\s*\)\s*/gi, ' ')
     .replace(/\s*[—\-/]\s*standard\b/gi, '')
+    .replace(/\bstandard\b/gi, (m, offset, str) => {
+      const trimmed = String(str).trim().toLowerCase();
+      return trimmed === 'standard' ? '' : m;
+    })
     .replace(/\s+/g, ' ')
     .trim();
-  if (!base) return '';
+}
 
-  const isMeaningful = (val?: string | null): val is string => {
-    const clean = String(val ?? '')
-      .replace(/\(\s*standard\s*\)/gi, '')
-      .trim();
-    return clean.length > 0 && clean.toLowerCase() !== 'standard';
-  };
+export function mergeTypeAndSize(
+  type?: string | null,
+  size?: string | null
+): string {
+  const cleanType = stripStandard(type);
+  const cleanSize = stripStandard(size);
+
+  const t = cleanType.toLowerCase() === 'standard' ? '' : cleanType;
+  const s = cleanSize.toLowerCase() === 'standard' ? '' : cleanSize;
+
+  if (!t && !s) return '';
+  if (!t) return s;
+  if (!s) return t;
+
+  const tLower = t.toLowerCase();
+  const sLower = s.toLowerCase();
+  if (tLower === sLower) return s;
+  if (sLower.includes(tLower)) return s;
+  if (tLower.includes(sLower)) return t;
+  return `${t} ${s}`.replace(/\s+/g, ' ').trim();
+}
+
+export function formatBillingItemLabel(
+  productName: string,
+  itemOrType?: string | null,
+  legacySize?: string | null
+): string {
+  const base = stripStandard(productName);
+  if (!base) return '';
 
   const baseLower = base.toLowerCase();
   const containsToken = (token: string): boolean => {
@@ -44,33 +70,21 @@ export function formatBillingItemLabel(
     return sepPattern.test(baseLower);
   };
 
-  const cleanType = isMeaningful(variantType) ? variantType.trim() : '';
-  const cleanSize = isMeaningful(variantSize) ? variantSize.trim() : '';
+  const rawType = stripStandard(itemOrType);
+  const rawSize = stripStandard(legacySize);
+  const remainingType = rawType && !containsToken(rawType) ? rawType : '';
+  const remainingSize = rawSize && !containsToken(rawSize) ? rawSize : '';
 
-  const includeType = cleanType && !containsToken(cleanType) ? cleanType : '';
-  const includeSize =
-    cleanSize &&
-    cleanSize.toLowerCase() !== cleanType.toLowerCase() &&
-    !containsToken(cleanSize)
-      ? cleanSize
-      : '';
+  const unifiedItem = mergeTypeAndSize(remainingType, remainingSize);
+  if (!unifiedItem || containsToken(unifiedItem)) return base;
 
-  if (includeType && includeSize) {
-    return `${base} — ${includeType} (${includeSize})`;
-  }
-  if (includeType) {
-    return `${base} — ${includeType}`;
-  }
-  if (includeSize) {
-    return `${base} (${includeSize})`;
-  }
-  return base;
+  return `${base} — ${unifiedItem}`;
 }
 
 export function formatFullItemName(
   productName: string,
-  type?: string | null,
-  size?: string | null
+  itemOrType?: string | null,
+  legacySize?: string | null
 ): string {
-  return formatBillingItemLabel(productName, type, size);
+  return formatBillingItemLabel(productName, itemOrType, legacySize);
 }

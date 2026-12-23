@@ -150,18 +150,22 @@ export default function PinDeleteBillModal({
         return;
       }
 
-      const finalReason =
-        reason.trim() || `${docLabel} deleted from Billing with Delete PIN`;
-
       if (isOnline && supabase) {
         const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
           p_store_id: storeId,
           p_invoice_id: invoiceId,
           p_approval_pin: check.rawPin,
-          p_reason: finalReason,
+          p_reason: '',
           p_delete_pin_hash: check.deferredToServerBcrypt ? null : check.pinHash,
         });
         if (error) {
+          console.error('[MAS Delete Error]', {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+            hint: error.hint,
+            ids: [invoiceId],
+          });
           setErrorMsg(formatUserError(error).message);
           setPin('');
           inputRef.current?.focus();
@@ -178,7 +182,7 @@ export default function PinDeleteBillModal({
           storeId,
           invoiceId,
           invoiceNumber,
-          reason: finalReason,
+          reason: '',
           deletePinHash: check.pinHash,
         });
       }

@@ -52,6 +52,7 @@ import {
 } from '@/lib/offline-store';
 import { formatUserError } from '@/lib/format-user-error';
 import { formatINR, toPaise, toRupees } from '@/lib/money';
+import MemoPinModal from '@/components/MemoPinModal';
 import PartyRegistrationForm, {
   PartyRegistrationFields,
   buildPartyContactsPayload,
@@ -1668,7 +1669,7 @@ export default function PartyMasterEditor({
             <span className="min-h-[38px] px-3 bg-sky-100 border border-sky-300 text-sky-900 rounded-[6px] font-bold text-xs inline-flex items-center">
               Built-in
             </span>
-          ) : !isNew && party && onDeleted ? (
+          ) : !isNew && party && onDeleted && !(party as any).is_system_cash && party.name.trim().toUpperCase() !== 'CASH' ? (
             <button
               type="button"
               tabIndex={-1}
@@ -1678,7 +1679,7 @@ export default function PartyMasterEditor({
               className="min-h-[44px] lg:min-h-[42px] px-4 bg-white hover:bg-[#FEF2F2] border border-[#E2E8F0] hover:border-red-200 text-[#B91C1C] rounded-[6px] font-semibold text-sm inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
             >
               <Trash2 className="w-4 h-4" />
-              <span>Delete</span>
+              <span>Delete Party</span>
             </button>
           ) : null}
 
@@ -1927,54 +1928,21 @@ export default function PartyMasterEditor({
         </div>
       )}
 
-      {/* PARTY DELETE CONFIRMATION MODAL */}
-      {showDeleteConfirm && party && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-slate-300 shadow-2xl max-w-md w-full overflow-hidden text-xs">
-            <div className="bg-red-600 text-white px-4 py-3 flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <Trash2 className="w-4 h-4" />
-                <span className="font-bold text-sm">Delete Party Account?</span>
-              </div>
-              <button
-                type="button"
-                disabled={isDeleting}
-                onClick={() => setShowDeleteConfirm(false)}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4 space-y-3">
-              <p className="text-slate-700">
-                Confirm removing <strong>{party.name}</strong> (A/C{' '}
-                <strong className="font-mono">{party.ac_code || party.code}</strong>) from active ledgers?
-              </p>
-              <p className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-2 font-medium">
-                Accounts with a non-zero live balance or unpaid bills are blocked automatically. Historical closed accounts are safely archived for audit compliance.
-              </p>
-              <div className="flex justify-end space-x-2 pt-1">
-                <button
-                  type="button"
-                  disabled={isDeleting}
-                  onClick={() => setShowDeleteConfirm(false)}
-                  className="px-3 py-1.5 border border-slate-300 rounded font-semibold cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={isDeleting || isReadOnlyLicense}
-                  onClick={handleConfirmDeleteParty}
-                  className="px-4 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded font-bold flex items-center space-x-1 cursor-pointer disabled:opacity-60"
-                >
-                  {isDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
-                  <span>{isDeleting ? 'Deleting...' : 'Yes, Delete Account'}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* PARTY DELETE PIN MODAL */}
+      <MemoPinModal
+        open={Boolean(showDeleteConfirm && party)}
+        action="delete"
+        entityLabel={party ? `Delete Party: ${party.name}` : 'Delete Party'}
+        storeId={storeId}
+        storedHash={activeStore?.id === storeId ? activeStore.memo_delete_pin_hash ?? null : null}
+        isLegacyDeleteBcrypt={
+          activeStore?.id === storeId ? Boolean(activeStore.is_legacy_delete_bcrypt) : false
+        }
+        onClose={() => setShowDeleteConfirm(false)}
+        onVerified={async () => {
+          await handleConfirmDeleteParty();
+        }}
+      />
 
       {/* WHATSAPP GREETING MODAL */}
       {showGreetingModal && (

@@ -8,6 +8,8 @@ import {
   isNetworkOfflineError,
 } from './format-user-error';
 import { sanitizeInvoiceSyncPayload, logMasSyncError } from './invoice-sync-sanitizer';
+import { stripPartyCodePrefix } from './party-name';
+import { mergeTypeAndSize } from './item-display';
 export { isNetworkOfflineError, sanitizeInvoiceSyncPayload, logMasSyncError };
 
 export const UOM_MAP: Record<string, string> = {
@@ -1488,13 +1490,19 @@ export function sanitizeVariantPayload(
     : variant?.stock_qty;
   const stockQty = Math.max(0, sanitizeNumber(rawStock, 0));
 
+  const unifiedItem = mergeTypeAndSize(
+    variant?.variant_type || variant?.type,
+    variant?.item_name || variant?.size
+  );
+
   return sanitizeSupabaseUpsertPayload({
     id: isValidUUID(variant?.id) ? variant.id : generateUUID(),
     store_id: targetStoreId,
     product_id: prodId,
     variant_code: vCode,
-    variant_type: String(variant?.variant_type || variant?.type || 'Standard').trim() || 'Standard',
-    size: String(variant?.size || 'Standard').trim() || 'Standard',
+    variant_type: '',
+    size: unifiedItem,
+    item_name: unifiedItem,
     uom:
       String(variant?.uom || parentProduct?.base_uom_code || 'PCS').trim().toUpperCase() ||
       'PCS',
@@ -1542,7 +1550,9 @@ export function sanitizePartyPayload(
   );
   const followupDays = Math.max(0, Math.trunc(sanitizeNumber(party?.followup_days, 0)));
 
-  const partyName = String(party?.name || '').trim() || 'Unnamed Party';
+  const isCash = Boolean(party?.is_system_cash);
+  const partyName =
+    stripPartyCodePrefix(String(party?.name || ''), { isSystemCash: isCash }) || 'Unnamed Party';
   const rawDisplayName = String(party?.display_name || '').trim();
   const resolvedDisplayName =
     rawDisplayName && rawDisplayName !== partyName
@@ -1986,10 +1996,21 @@ export async function getCachedProducts(): Promise<CachedProduct[]> {
 
       const fixedVariants = prod.variants?.map((v) => {
         const validVarId = isValidUUID(v.id);
-        if (!validVarId || v.product_id !== nextProdId) rowMutated = true;
+        const unifiedItem = mergeTypeAndSize(v.variant_type, (v as any).item_name || v.size);
+        if (
+          !validVarId ||
+          v.product_id !== nextProdId ||
+          v.size !== unifiedItem ||
+          (v.variant_type && v.variant_type !== '')
+        ) {
+          rowMutated = true;
+        }
         return {
           ...v,
           id: validVarId ? v.id : generateUUID(),
+          variant_type: '',
+          size: unifiedItem,
+          item_name: unifiedItem,
           product_id: nextProdId,
         };
       });
@@ -2822,7 +2843,7 @@ async function runFlushPendingSyncQueueInternal(
       !item.sanitized_healed &&
       !isPermanentSyncRejection(item.last_error) &&
       (item.entity_type === 'invoice' ||
-        /required details are missing|23502|22P02/i.test(String(item.last_error || '')))
+        /required details are missing|23502|22P02|customer_name/i.test(String(item.last_error || '')))
     ) {
       return true;
     }
@@ -4791,7 +4812,7 @@ export async function applyOfflineMemoUpdate(params: {
   const targetIsCash = isSystemCashParty({
     is_system_cash: partyRec?.is_system_cash ?? cleanPayload.is_system_cash,
     is_cash_counter: partyRec?.is_cash_counter ?? cleanPayload.is_cash_counter,
-    name: partyRec?.name ?? cleanPayload.customer_name ?? cleanPayload.party_name,
+    name: partyRec?.name ?? cleanPayload.party_name,
     code: partyRec?.code,
   });
 

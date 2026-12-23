@@ -14,6 +14,8 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR } from '@/lib/money';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { formatUserError } from '@/lib/format-user-error';
 import {
   cacheServerAreasForOffline,
@@ -584,20 +586,18 @@ function AreaLedgerContent() {
         <>
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="text-[14px] font-bold text-slate-800">From</span>
-            <input
-              type="date"
+            <DateInputDDMMYY
               value={fromDate}
-              onChange={(e) => setFromDate(e.target.value)}
-              className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              onChange={(nextIso) => setFromDate(nextIso)}
+              className="h-9 w-32 bg-white border border-slate-300 rounded mas-focus-ring"
             />
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="text-[14px] font-bold text-slate-800">To</span>
-            <input
-              type="date"
+            <DateInputDDMMYY
               value={toDate}
-              onChange={(e) => setToDate(e.target.value)}
-              className="h-9 px-2 bg-white border border-slate-300 rounded text-[15px] font-mono font-semibold text-slate-900 mas-focus-ring"
+              onChange={(nextIso) => setToDate(nextIso)}
+              className="h-9 w-32 bg-white border border-slate-300 rounded mas-focus-ring"
             />
           </div>
 
@@ -744,7 +744,11 @@ function AreaLedgerContent() {
               billwiseRows.map((row) => (
                 <tr
                   key={row.invoiceId}
-                  className={`font-semibold transition-colors ${
+                  onClick={(e) => {
+                    if (shouldIgnoreRowClick(e)) return;
+                    router.push(`/?edit=${encodeURIComponent(row.invoiceId)}`);
+                  }}
+                  className={`font-semibold transition-colors cursor-pointer ${
                     !row.isMemo ? 'bg-blue-100/85 hover:bg-blue-100' : 'bg-white hover:bg-amber-50/70'
                   }`}
                 >

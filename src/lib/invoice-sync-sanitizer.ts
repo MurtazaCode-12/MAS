@@ -246,8 +246,9 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
   const transporterName =
     String(raw.transport_name || raw.transporter_name || '').trim() || null;
 
-  const { balance_due_paise: _omitGeneratedBalanceDue, ...restRaw } = raw;
+  const { balance_due_paise: _omitGeneratedBalanceDue, customer_name: _omitCustomerName, ...restRaw } = raw;
   void _omitGeneratedBalanceDue;
+  void _omitCustomerName;
 
   return {
     ...restRaw,
@@ -259,7 +260,6 @@ export function sanitizeInvoiceSyncPayload<T extends Record<string, any>>(
     invoice_number: invoiceNumber,
     client_ref: String(raw.client_ref || invoiceNumber).trim() || invoiceNumber,
     invoice_date: invoiceDate,
-    customer_name: partyName,
     party_name: partyName,
     payment_mode: paymentMode,
     payment_status: normalizedPaymentStatus,

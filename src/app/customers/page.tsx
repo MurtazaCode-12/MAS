@@ -30,9 +30,13 @@ import {
   Phone,
   ArrowLeftRight,
   ArrowLeft,
+  Trash2,
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
-import { CachedParty, PartyOpeningBill, addCachedParty, saveDuplicateBillingDraft } from '@/lib/offline-store';
+import { CachedParty, PartyOpeningBill, addCachedParty, deletePartyAtomic, saveDuplicateBillingDraft } from '@/lib/offline-store';
+import MemoPinModal from '@/components/MemoPinModal';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
+import { syncAccountingState } from '@/lib/sync-accounting-state';
 import { formatUserError } from '@/lib/format-user-error';
 import { INITIAL_MOCK_STORE } from '@/lib/mock-data';
 import { formatINR, toPaise, toRupees, paiseToDecimalString } from '@/lib/money';
@@ -52,7 +56,6 @@ import {
 import { useTenantConfig } from '@/context/TenantConfigContext';
 import { useMasterData } from '@/context/MasterDataContext';
 import { buildAreaLookupMap, normalizeRouteAreaIds, partyMatchesRoute } from '@/lib/route-area-utils';
-import { syncAccountingState } from '@/lib/sync-accounting-state';
 import BillSettlementModal from '@/components/modals/BillSettlementModal';
 import PartyMasterEditor from '@/components/customers/PartyMasterEditor';
 import SkeletonLoader from '@/components/ui/SkeletonLoader';
@@ -182,6 +185,7 @@ function CustomersPageContent() {
   const [editCreditHoldReason, setEditCreditHoldReason] = useState<string>('');
   const [editBlacklisted, setEditBlacklisted] = useState<boolean>(false);
   const [editBlacklistReason, setEditBlacklistReason] = useState<string>('');
+  const [partyToDelete, setPartyToDelete] = useState<CachedParty | null>(null);
 
   // Debounce search input strictly by 200ms
   useEffect(() => {
@@ -1172,10 +1176,14 @@ function CustomersPageContent() {
         {filteredParties.map((party) => {
           const isSelected = !isCreatingNew && selectedParty?.id === party.id;
           const partyArea = party.area_name || party.main_area || party.district_name;
+          const isBuiltInCash =
+            (party as any).is_system_cash === true ||
+            party.name.trim().toUpperCase() === 'CASH';
           return (
             <div
               key={party.id}
-              onClick={() => {
+              onClick={(e) => {
+                if (shouldIgnoreRowClick(e)) return;
                 setIsCreatingNew(false);
                 setSelectedPartyId(party.id);
                 setShowMobileDirectoryDrawer(false);
@@ -1186,10 +1194,15 @@ function CustomersPageContent() {
                   : 'hover:bg-[#F1F5F9] text-[#475569]'
               }`}
             >
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <div className="min-w-0">
                   <div className="font-semibold text-[#0F172A] flex items-center gap-1.5 text-[14px] lg:text-[13px]">
                     <span className="truncate">{party.name}</span>
+                    {isBuiltInCash && (
+                      <span className="bg-slate-100 text-slate-600 border border-slate-200 text-[10px] px-1.5 py-0.2 rounded font-bold shrink-0">
+                        Built-in
+                      </span>
+                    )}
                     {(party.is_blacklisted || party.account_status === 'BLACKLISTED') && (
                       <span className="bg-[#FEF2F2] text-[#B91C1C] border border-red-200 text-[10px] px-1.5 py-0.2 rounded font-semibold shrink-0">BL</span>
                     )}
@@ -1207,13 +1220,44 @@ function CustomersPageContent() {
                   </div>
                 </div>
               </div>
-              <div className="text-right shrink-0">
-                <div className="font-mono font-semibold text-xs tabular-nums text-[#0F172A]">
-                  {formatINR(Math.abs(party.current_balance_paise || 0))}
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="text-right mr-1">
+                  <div className="font-mono font-semibold text-xs tabular-nums text-[#0F172A]">
+                    {formatINR(Math.abs(party.current_balance_paise || 0))}
+                  </div>
+                  <div className="text-[10px] text-[#475569] uppercase tracking-wider font-semibold">
+                    {(party.current_balance_paise || 0) < 0 ? 'Cr' : 'Dr'}
+                  </div>
                 </div>
-                <div className="text-[10px] text-[#475569] uppercase tracking-wider font-semibold">
-                  {(party.current_balance_paise || 0) < 0 ? 'Cr' : 'Dr'}
-                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsCreatingNew(false);
+                    setSelectedPartyId(party.id);
+                    setWorkspaceMode('MASTER');
+                    setShowMobileDirectoryDrawer(false);
+                  }}
+                  className="h-7 px-2 rounded border border-slate-300 bg-white hover:bg-blue-50 text-blue-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  title={`Edit ${party.name}`}
+                >
+                  <Edit3 className="w-3 h-3" />
+                  <span>Edit</span>
+                </button>
+                {!isBuiltInCash && !isReadOnlyLicense && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPartyToDelete(party);
+                    }}
+                    className="h-7 px-2 rounded border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                    title={`Delete ${party.name}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -2536,6 +2580,37 @@ function CustomersPageContent() {
           sendLedgerPdfToSpecificPhone(phone, existingSignedUrl)
         }
         onClose={() => setShowWaMultiModal(false)}
+      />
+
+      <MemoPinModal
+        open={Boolean(partyToDelete)}
+        action="delete"
+        entityLabel={partyToDelete ? `Delete Party: ${partyToDelete.name}` : 'Delete Party'}
+        storeId={activeStoreId}
+        storedHash={activeStore?.memo_delete_pin_hash ?? null}
+        isLegacyDeleteBcrypt={Boolean(activeStore?.is_legacy_delete_bcrypt)}
+        onClose={() => setPartyToDelete(null)}
+        onVerified={async () => {
+          if (!partyToDelete) return;
+          const res = await deletePartyAtomic(partyToDelete.id, activeStoreId);
+          if (!res.success) {
+            throw new Error(res.error || 'Could not delete party account. Check balances and permissions.');
+          }
+          const deletedId = partyToDelete.id;
+          setPartyToDelete(null);
+          const remaining = parties.filter((p) => p.id !== deletedId);
+          await setPartiesState(remaining);
+          if (selectedPartyId === deletedId) {
+            setSelectedPartyId(remaining[0]?.id || '');
+          }
+          await syncAccountingState(queryClient, activeStoreId, {
+            partyId: deletedId,
+            scope: 'PARTY_DELETED',
+          });
+          setFlashMessage('✓ Party account removed cleanly.');
+          setTimeout(() => setFlashMessage(null), 3500);
+          await refreshMasterData();
+        }}
       />
     </div>
   );

@@ -5,6 +5,9 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useHotkeys } from 'react-hotkeys-hook';
 import { useQueryClient } from '@tanstack/react-query';
 import Decimal from 'decimal.js';
+import DateInputDDMMYY from '@/components/DateInputDDMMYY';
+import { formatDateDDMMYY } from '@/lib/date-format';
+import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { 
   FileText, 
   Search, 
@@ -2088,24 +2091,22 @@ function InvoicesPageContent() {
             </div>
 
             <div className="flex items-center gap-1 font-mono text-[13px] shrink-0">
-              <input
-                type="date"
+              <DateInputDDMMYY
                 value={fromDate}
-                onChange={(e) => {
-                  setFromDate(e.target.value);
+                onChange={(nextIso) => {
+                  setFromDate(nextIso);
                   setDatePreset('ALL');
                 }}
-                className="h-9 bg-white border border-slate-300 rounded-[6px] px-2 text-[13px] font-semibold text-slate-900 mas-focus-ring"
+                className="h-9 w-32 bg-white border border-slate-300 rounded-[6px] mas-focus-ring"
               />
               <span className="text-slate-400">&rarr;</span>
-              <input
-                type="date"
+              <DateInputDDMMYY
                 value={toDate}
-                onChange={(e) => {
-                  setToDate(e.target.value);
+                onChange={(nextIso) => {
+                  setToDate(nextIso);
                   setDatePreset('ALL');
                 }}
-                className="h-9 bg-white border border-slate-300 rounded-[6px] px-2 text-[13px] font-semibold text-slate-900 mas-focus-ring"
+                className="h-9 w-32 bg-white border border-slate-300 rounded-[6px] mas-focus-ring"
               />
             </div>
 
@@ -2320,7 +2321,11 @@ function InvoicesPageContent() {
                       <tr
                         id={`invoice-row-${idx}`}
                         key={inv.id}
-                        onClick={() => setSelectedIndex(idx)}
+                        onClick={(e) => {
+                          setSelectedIndex(idx);
+                          if (shouldIgnoreRowClick(e)) return;
+                          router.push(`/?edit=${encodeURIComponent(inv.id)}`);
+                        }}
                         onDoubleClick={() => setDetailInvoice(inv)}
                         className={`h-[44px] transition-colors cursor-pointer select-none ${
                           isActive
@@ -2333,7 +2338,7 @@ function InvoicesPageContent() {
                         }`}
                       >
                         <td className="py-1.5 px-3 text-center font-mono text-[#94A3B8] text-xs">{idx + 1}</td>
-                        <td className="py-1.5 px-3 font-mono text-xs text-[#475569]">{inv.invoice_date}</td>
+                        <td className="py-1.5 px-3 font-mono text-[14px] font-semibold text-slate-700">{formatDateDDMMYY(inv.invoice_date)}</td>
                         <td className="py-1.5 px-3 font-mono font-semibold text-xs xl:text-sm text-[#0F172A]">
                           <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
                             <span>{inv.invoice_number}</span>
@@ -3872,10 +3877,17 @@ function InvoicesPageContent() {
                 p_store_id: targetStoreId,
                 p_invoice_id: target.id,
                 p_approval_pin: rawPin,
-                p_reason: 'Estimate Memo deleted from Bill Register with Delete PIN',
+                p_reason: '',
                 p_delete_pin_hash: deferredToServerBcrypt ? null : pinHash,
               });
               if (error) {
+                console.error('[MAS Delete Error]', {
+                  code: error.code,
+                  message: error.message,
+                  details: error.details,
+                  hint: error.hint,
+                  ids: [target.id],
+                });
                 throw new Error(formatUserError(error).message);
               }
               if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
@@ -3886,7 +3898,7 @@ function InvoicesPageContent() {
                 storeId: targetStoreId,
                 invoiceId: target.id,
                 invoiceNumber: target.invoice_number,
-                reason: 'Estimate Memo deleted offline from Bill Register with Delete PIN',
+                reason: '',
                 deletePinHash: pinHash,
               });
             }

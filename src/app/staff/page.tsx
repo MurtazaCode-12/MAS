@@ -148,24 +148,32 @@ function StaffManagementPageContent() {
 
   const handleSaveStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name.trim() || !formData.username.trim()) {
-      setStatusMsg({ text: 'Name and Username are required.', isError: true });
+    const cleanUsername = formData.username.trim().toLowerCase().replace(/\s+/g, '');
+    if (!cleanUsername) {
+      setStatusMsg({ text: 'Username is required.', isError: true });
       return;
     }
 
     setIsSaving(true);
     setStatusMsg(null);
 
+    const resolvedPerms = editingStaff
+      ? formData.custom_permissions
+      : {
+          ...formData.custom_permissions,
+          allowed_payment_modes: ['CASH', 'UPI', 'BANK', 'CARD', 'CREDIT'],
+        };
+
     const payload = {
       id: editingStaff?.id,
       store_id: activeStore.id,
-      name: formData.name.trim(),
-      username: formData.username.trim(),
-      email: formData.email.trim() || null,
-      phone: formData.phone.trim() || null,
+      name: (editingStaff?.name || formData.name || cleanUsername).trim(),
+      username: cleanUsername,
+      email: editingStaff ? (editingStaff.email || null) : null,
+      phone: editingStaff ? (editingStaff.phone || null) : null,
       pin_code: formData.pin_code.trim() || Math.floor(1000 + Math.random() * 9000).toString(),
       role: formData.role,
-      custom_permissions: formData.custom_permissions,
+      custom_permissions: resolvedPerms,
       is_active: formData.is_active,
     };
 
@@ -559,24 +567,11 @@ function StaffManagementPageContent() {
             </div>
 
             <form onSubmit={handleSaveStaff} className="p-5 overflow-y-auto space-y-4 flex-1">
-              {/* Profile Details */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* Credentials: Username + Password / PIN */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Full Name <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formData.name}
-                    onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-300 rounded p-2 text-xs font-medium focus:bg-white focus:border-blue-600 focus:outline-none"
-                    placeholder="e.g. Ramesh Patel"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Username (Login) <span className="text-red-500">*</span>
+                    Username <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="text"
@@ -587,32 +582,9 @@ function StaffManagementPageContent() {
                     placeholder="e.g. ramesh"
                   />
                 </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Phone Number</label>
-                  <input
-                    type="text"
-                    value={formData.phone}
-                    onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-300 rounded p-2 text-xs font-medium focus:bg-white focus:border-blue-600 focus:outline-none"
-                    placeholder="e.g. 9820012345"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Email Address</label>
-                  <input
-                    type="email"
-                    value={formData.email}
-                    onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-300 rounded p-2 text-xs font-medium focus:bg-white focus:border-blue-600 focus:outline-none"
-                    placeholder="e.g. ramesh@store.com"
-                  />
-                </div>
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Quick PIN (4 Digits) <span className="text-red-500">*</span>
+                    Password / PIN (4–6 Digits) <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="password"
@@ -740,30 +712,6 @@ function StaffManagementPageContent() {
                     />
                     <span>Manage Stock & Purchases</span>
                   </label>
-                </div>
-
-                {/* Payment Modes Allowed */}
-                <div className="pt-2 border-t border-slate-200">
-                  <div className="text-[10px] font-bold text-slate-600 uppercase mb-1">Permitted Payment Tender Modes:</div>
-                  <div className="flex gap-2">
-                    {(['CASH', 'UPI', 'CREDIT', 'BANK_TRANSFER'] as const).map((mode) => {
-                      const allowed = (formData.custom_permissions.allowed_payment_modes || ['CASH', 'UPI']).includes(mode);
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          onClick={() => handleTogglePaymentMode(mode)}
-                          className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-all ${
-                            allowed
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-                          }`}
-                        >
-                          {mode}
-                        </button>
-                      );
-                    })}
-                  </div>
                 </div>
               </div>
 

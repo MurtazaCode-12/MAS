@@ -71,6 +71,9 @@ export function escapeHtml(value: unknown): string {
 
 /** Normalizes any workstation or legacy format enum to a concrete PrintPageSize. */
 export function normalizePrintPageSize(format?: string | null): PrintPageSize {
+  if (format === 'MEMO_105x188') {
+    return 'MEMO_105x188';
+  }
   if (format === 'MEMO_100x148' || format === '100x148' || format === '100.6mm') {
     return 'MEMO_100x148';
   }
@@ -94,7 +97,7 @@ export function sanitizeDocumentTitle(title?: string | null): string {
 /** Builds forced light-mode reset CSS appended/prepended into standalone print documents. */
 export function buildStandaloneResetCss(pageSize: PrintPageSize): string {
   const spec = PAGE_DIMENSION_SPECS[pageSize] || PAGE_DIMENSION_SPECS.A4;
-  const isCustomMemo = pageSize === 'MEMO_100x148';
+  const isCustomMemo = pageSize === 'MEMO_100x148' || pageSize === 'MEMO_105x188';
   return [
     ':root { color-scheme: light only; }',
     '* { box-sizing: border-box; }',
@@ -105,7 +108,7 @@ export function buildStandaloneResetCss(pageSize: PrintPageSize): string {
     '  visibility: visible !important;',
     '  margin: 0;',
     ...(isCustomMemo
-      ? ['  padding: 0 !important;', '  width: 100.6mm;', '  overflow-x: hidden;']
+      ? ['  padding: 0 !important;', '  width: 104.9mm;', '  overflow-x: hidden;']
       : ['  padding: 0;']),
     '  -webkit-print-color-adjust: exact !important;',
     '  print-color-adjust: exact !important;',
