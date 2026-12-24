@@ -109,23 +109,30 @@ function UnifiedMasterLedgerInner() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const [focusedRowIdx, setFocusedRowIdx] = useState<number>(0);
+  const [focusedRowIdx, setFocusedRowIdx] = useState<number>(-1);
   const [selectedMemoIds, setSelectedMemoIds] = useState<Set<string>>(new Set());
   const [pinModalOpen, setPinModalOpen] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
-  // Ordered focus refs: Areas -> Customers -> Salespersons -> From -> To -> Doc Type -> Bill-Wise -> Amount-Wise -> Quick Search -> Table
-  const areaBtnRef = useRef<HTMLButtonElement>(null);
+  // Ordered focus refs: Customers -> Areas -> Salespersons -> Quick Search -> From -> To -> Doc Type -> Bill-Wise -> Amount-Wise -> Table
   const customerBtnRef = useRef<HTMLButtonElement>(null);
+  const areaBtnRef = useRef<HTMLButtonElement>(null);
   const spBtnRef = useRef<HTMLButtonElement>(null);
+  const quickSearchRef = useRef<HTMLInputElement>(null);
   const fromDateRef = useRef<HTMLInputElement>(null);
   const toDateRef = useRef<HTMLInputElement>(null);
   const docTypeRef = useRef<HTMLSelectElement>(null);
   const billWiseBtnRef = useRef<HTMLButtonElement>(null);
   const amountWiseBtnRef = useRef<HTMLButtonElement>(null);
-  const quickSearchRef = useRef<HTMLInputElement>(null);
   const tableContainerRef = useRef<HTMLDivElement>(null);
   const tableBodyRef = useRef<HTMLTableSectionElement>(null);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      customerBtnRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
   useEffect(() => {
     if (initialPartyId) {
@@ -404,9 +411,8 @@ function UnifiedMasterLedgerInner() {
     });
   }, [deletableMemoIds]);
 
-  // Global keyboard handler: ArrowUp/ArrowDown, Spacebar (memo select only), F1 (select all), Esc priority ladder
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+  const handleLedgerRootKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (
         pinModalOpen ||
         anyPickerOpen ||
@@ -420,10 +426,16 @@ function UnifiedMasterLedgerInner() {
         e.stopPropagation();
         if (quickSearch.trim().length > 0) {
           setQuickSearch('');
+          quickSearchRef.current?.focus();
           return;
         }
         if (selectedMemoIds.size > 0) {
           setSelectedMemoIds(new Set());
+          return;
+        }
+        if (focusedRowIdx >= 0 || tableContainerRef.current?.contains(document.activeElement)) {
+          setFocusedRowIdx(-1);
+          customerBtnRef.current?.focus();
           return;
         }
         router.push('/');
@@ -434,93 +446,65 @@ function UnifiedMasterLedgerInner() {
         e.preventDefault();
         e.stopPropagation();
         toggleSelectAllMemos();
-        return;
       }
+    },
+    [
+      pinModalOpen,
+      anyPickerOpen,
+      quickSearch,
+      selectedMemoIds.size,
+      focusedRowIdx,
+      toggleSelectAllMemos,
+      router,
+    ]
+  );
 
-      if (document.activeElement === tableContainerRef.current) {
-        return;
+  const findNextNavigableRowIdx = useCallback(
+    (fromIdx: number, direction: 1 | -1): number => {
+      if (visibleRows.length === 0) return -1;
+      let i = fromIdx + direction;
+      while (i >= 0 && i < visibleRows.length) {
+        if (visibleRows[i]?.canNavigate) return i;
+        i += direction;
       }
-
-      const active = document.activeElement as HTMLElement | null;
-      const isInteractive = Boolean(
-        active &&
-          (active.tagName === 'INPUT' ||
-            active.tagName === 'TEXTAREA' ||
-            active.tagName === 'SELECT' ||
-            active.tagName === 'BUTTON' ||
-            active.isContentEditable)
-      );
-      if (isInteractive) return;
-
-      if (e.key === 'ArrowDown') {
-        if (visibleRows.length === 0) return;
-        e.preventDefault();
-        setFocusedRowIdx((prev) => Math.min(visibleRows.length - 1, prev + 1));
-        return;
-      }
-
-      if (e.key === 'ArrowUp') {
-        if (visibleRows.length === 0) return;
-        e.preventDefault();
-        setFocusedRowIdx((prev) => Math.max(0, prev - 1));
-        return;
-      }
-
-      if (e.key === ' ') {
-        e.preventDefault();
-        const focused = visibleRows[focusedRowIdx];
-        if (focused && focused.canDeleteMemo) {
-          toggleMemoSelection(focused.id);
-        }
-        return;
-      }
-
-      if (e.key === 'Enter') {
-        const focused = visibleRows[focusedRowIdx];
-        if (focused) {
-          e.preventDefault();
-          if (focused.entityType === 'INVOICE') {
-            router.push(`/billing?invoiceId=${encodeURIComponent(focused.id)}`);
-          } else {
-            router.push(`/cash-entry?receiptId=${encodeURIComponent(focused.id)}`);
-          }
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    pinModalOpen,
-    anyPickerOpen,
-    quickSearch,
-    selectedMemoIds.size,
-    visibleRows,
-    focusedRowIdx,
-    toggleMemoSelection,
-    toggleSelectAllMemos,
-    router,
-  ]);
+      return -1;
+    },
+    [visibleRows]
+  );
 
   const focusTableFirstRow = useCallback(() => {
-    if (visibleRows.length > 0) {
-      setFocusedRowIdx((prev) => Math.max(0, Math.min(visibleRows.length - 1, prev)));
-    }
+    const firstNav = findNextNavigableRowIdx(-1, 1);
+    setFocusedRowIdx(firstNav);
     tableContainerRef.current?.focus();
-  }, [visibleRows.length]);
+    if (firstNav >= 0) {
+      requestAnimationFrame(() => {
+        tableBodyRef.current
+          ?.querySelector<HTMLElement>(`tr[data-ledger-row-idx="${firstNav}"]`)
+          ?.scrollIntoView({ block: 'nearest' });
+      });
+    }
+  }, [findNextNavigableRowIdx]);
 
   const handleFilterBarKeyDown = useCallback(
     (index: number, e: React.KeyboardEvent<HTMLElement>, allowArrowDownToTable = false) => {
+      if (
+        pinModalOpen ||
+        anyPickerOpen ||
+        document.querySelector('[data-dropdown-open="true"], [role="dialog"][aria-modal="true"]')
+      ) {
+        return;
+      }
+
       const orderedRefs = [
-        areaBtnRef,
         customerBtnRef,
+        areaBtnRef,
         spBtnRef,
+        quickSearchRef,
         fromDateRef,
         toDateRef,
         docTypeRef,
         billWiseBtnRef,
         amountWiseBtnRef,
-        quickSearchRef,
       ];
 
       if (e.key === 'ArrowRight') {
@@ -560,11 +544,10 @@ function UnifiedMasterLedgerInner() {
       if (allowArrowDownToTable && e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
-        setFocusedRowIdx(0);
-        tableContainerRef.current?.focus();
+        focusTableFirstRow();
       }
     },
-    []
+    [pinModalOpen, anyPickerOpen, focusTableFirstRow]
   );
 
   const handleTableKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -580,22 +563,48 @@ function UnifiedMasterLedgerInner() {
       if (visibleRows.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
-      setFocusedRowIdx((prev) => Math.min(visibleRows.length - 1, prev + 1));
+      const nextIdx =
+        focusedRowIdx < 0
+          ? findNextNavigableRowIdx(-1, 1)
+          : findNextNavigableRowIdx(focusedRowIdx, 1);
+      if (nextIdx >= 0) {
+        setFocusedRowIdx(nextIdx);
+        requestAnimationFrame(() => {
+          tableBodyRef.current
+            ?.querySelector<HTMLElement>(`tr[data-ledger-row-idx="${nextIdx}"]`)
+            ?.scrollIntoView({ block: 'nearest' });
+        });
+      }
       return;
     }
 
     if (e.key === 'ArrowUp') {
-      if (visibleRows.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
-      setFocusedRowIdx((prev) => Math.max(0, prev - 1));
+      if (focusedRowIdx <= 0) {
+        setFocusedRowIdx(-1);
+        customerBtnRef.current?.focus();
+        return;
+      }
+      const prevIdx = findNextNavigableRowIdx(focusedRowIdx, -1);
+      if (prevIdx >= 0) {
+        setFocusedRowIdx(prevIdx);
+        requestAnimationFrame(() => {
+          tableBodyRef.current
+            ?.querySelector<HTMLElement>(`tr[data-ledger-row-idx="${prevIdx}"]`)
+            ?.scrollIntoView({ block: 'nearest' });
+        });
+      } else {
+        setFocusedRowIdx(-1);
+        customerBtnRef.current?.focus();
+      }
       return;
     }
 
     if (e.key === ' ') {
       e.preventDefault();
       e.stopPropagation();
-      const focused = visibleRows[focusedRowIdx];
+      const focused = focusedRowIdx >= 0 ? visibleRows[focusedRowIdx] : undefined;
       if (focused && focused.canDeleteMemo) {
         toggleMemoSelection(focused.id);
       }
@@ -603,6 +612,18 @@ function UnifiedMasterLedgerInner() {
     }
 
     if (e.key === 'Enter') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const activeTag = (activeEl?.tagName || '').toUpperCase();
+      if (
+        !tableContainerRef.current?.contains(activeEl) ||
+        focusedRowIdx < 0 ||
+        activeTag === 'INPUT' ||
+        activeTag === 'TEXTAREA' ||
+        activeTag === 'SELECT' ||
+        activeTag === 'BUTTON'
+      ) {
+        return;
+      }
       const focused = visibleRows[focusedRowIdx];
       if (focused && focused.canNavigate) {
         e.preventDefault();
@@ -808,23 +829,14 @@ function UnifiedMasterLedgerInner() {
   let runningRowIdx = 0;
 
   return (
-    <div className="flex-1 min-h-0 w-full overflow-hidden flex flex-col bg-amber-50/80">
-      {/* TOP BAR ROW 1: Pickers + Quick Search + Right Actions (Pinned, 1366x768 Safe) */}
+    <div
+      data-ledger-nav="true"
+      onKeyDown={handleLedgerRootKeyDown}
+      className="flex-1 min-h-0 w-full overflow-hidden flex flex-col bg-amber-50/80"
+    >
+      {/* TOP BAR ROW 1: Pickers (Customers -> Areas -> Salespersons) + Quick Search + Right Actions */}
       <div className="bg-amber-100 border-b border-amber-300 px-2.5 py-1.5 shrink-0 flex items-center gap-2 w-full min-w-0">
         <div className="flex items-center gap-1.5 shrink-0">
-          <MultiSelectPicker
-            label="Areas"
-            options={areaOptions}
-            selectedIds={selectedAreaNames}
-            onChangeSelectedIds={setSelectedAreaNames}
-            icon={<MapPin className="w-3.5 h-3.5 text-amber-700" />}
-            searchPlaceholder="Search areas..."
-            emptyText="No matching areas found"
-            buttonRef={areaBtnRef}
-            onTriggerKeyDown={(e) => handleFilterBarKeyDown(0, e)}
-            onOpenChange={setAnyPickerOpen}
-            onAdvanceFocus={() => customerBtnRef.current?.focus()}
-          />
           <MultiSelectPicker
             label="Customers"
             options={customerOptions}
@@ -834,6 +846,19 @@ function UnifiedMasterLedgerInner() {
             searchPlaceholder="Search name, area or phone..."
             emptyText="No matching customers found"
             buttonRef={customerBtnRef}
+            onTriggerKeyDown={(e) => handleFilterBarKeyDown(0, e)}
+            onOpenChange={setAnyPickerOpen}
+            onAdvanceFocus={() => areaBtnRef.current?.focus()}
+          />
+          <MultiSelectPicker
+            label="Areas"
+            options={areaOptions}
+            selectedIds={selectedAreaNames}
+            onChangeSelectedIds={setSelectedAreaNames}
+            icon={<MapPin className="w-3.5 h-3.5 text-amber-700" />}
+            searchPlaceholder="Search areas..."
+            emptyText="No matching areas found"
+            buttonRef={areaBtnRef}
             onTriggerKeyDown={(e) => handleFilterBarKeyDown(1, e)}
             onOpenChange={setAnyPickerOpen}
             onAdvanceFocus={() => spBtnRef.current?.focus()}
@@ -849,7 +874,7 @@ function UnifiedMasterLedgerInner() {
             buttonRef={spBtnRef}
             onTriggerKeyDown={(e) => handleFilterBarKeyDown(2, e)}
             onOpenChange={setAnyPickerOpen}
-            onAdvanceFocus={() => fromDateRef.current?.focus()}
+            onAdvanceFocus={() => quickSearchRef.current?.focus()}
           />
         </div>
 
@@ -862,15 +887,16 @@ function UnifiedMasterLedgerInner() {
             value={quickSearch}
             onChange={(e) => {
               setQuickSearch(e.target.value);
-              setFocusedRowIdx(0);
+              setFocusedRowIdx(-1);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                focusTableFirstRow();
+                e.stopPropagation();
+                fromDateRef.current?.focus();
                 return;
               }
-              handleFilterBarKeyDown(8, e, true);
+              handleFilterBarKeyDown(3, e, true);
             }}
             placeholder="Search ref no, party, amount, remarks..."
             className="w-full h-9 pl-8 pr-8 bg-white border border-amber-300 rounded-md text-[15px] font-medium text-slate-900 mas-focus-ring"
@@ -944,7 +970,7 @@ function UnifiedMasterLedgerInner() {
                   toDateRef.current?.focus();
                   return;
                 }
-                handleFilterBarKeyDown(3, e, true);
+                handleFilterBarKeyDown(4, e, true);
               }}
               className="h-9 w-full pl-2.5 pr-8 bg-white border border-amber-300 rounded-md text-[15px] font-semibold tabular-nums text-slate-900"
             />
@@ -961,7 +987,7 @@ function UnifiedMasterLedgerInner() {
                   docTypeRef.current?.focus();
                   return;
                 }
-                handleFilterBarKeyDown(4, e, true);
+                handleFilterBarKeyDown(5, e, true);
               }}
               className="h-9 w-full pl-2.5 pr-8 bg-white border border-amber-300 rounded-md text-[15px] font-semibold tabular-nums text-slate-900"
             />
@@ -978,7 +1004,7 @@ function UnifiedMasterLedgerInner() {
               billWiseBtnRef.current?.focus();
               return;
             }
-            handleFilterBarKeyDown(5, e, true);
+            handleFilterBarKeyDown(6, e, true);
           }}
           className="h-9 px-2.5 bg-white border border-amber-300 rounded-md text-[14px] font-bold text-slate-900 mas-focus-ring shrink-0"
         >
@@ -998,7 +1024,7 @@ function UnifiedMasterLedgerInner() {
               amountWiseBtnRef.current?.focus();
               return;
             }
-            handleFilterBarKeyDown(6, e, true);
+            handleFilterBarKeyDown(7, e, true);
           }}
           className={`h-9 px-3 rounded-md border text-[14px] font-bold cursor-pointer mas-focus-ring shrink-0 whitespace-nowrap ${
             viewMode === 'BILL_WISE'
@@ -1017,10 +1043,10 @@ function UnifiedMasterLedgerInner() {
             if (e.key === 'Enter') {
               e.preventDefault();
               setViewMode((m) => (m === 'AMOUNT_WISE' ? 'STANDARD' : 'AMOUNT_WISE'));
-              quickSearchRef.current?.focus();
+              focusTableFirstRow();
               return;
             }
-            handleFilterBarKeyDown(7, e, true);
+            handleFilterBarKeyDown(8, e, true);
           }}
           className={`h-9 px-3 rounded-md border text-[14px] font-bold cursor-pointer mas-focus-ring shrink-0 whitespace-nowrap ${
             viewMode === 'AMOUNT_WISE'

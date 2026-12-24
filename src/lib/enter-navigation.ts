@@ -107,7 +107,7 @@ export function hasActiveNavigationOverlay(
     }
     if (
       target.closest?.(
-        '[role="dialog"], [aria-modal="true"], [role="listbox"], [role="menu"], [data-dropdown-open="true"], [data-enter-dropdown-open="true"]'
+        '[role="dialog"], [aria-modal="true"], [role="listbox"], [role="menu"], [data-dropdown-open="true"], [data-enter-dropdown-open="true"], [data-ledger-nav="true"]'
       )
     ) {
       return true;

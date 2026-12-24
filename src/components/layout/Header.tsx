@@ -128,7 +128,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
   const headerRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const topMenuBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const closeHoverTimerRef = useRef<number | null>(null);
+  const navMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [isOnline, setIsOnline] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
@@ -233,7 +233,6 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       document.removeEventListener('mousedown', handleOutsideClick);
       window.removeEventListener('keydown', handleKeyDown);
       if (toastTimer) window.clearTimeout(toastTimer);
-      if (closeHoverTimerRef.current) window.clearTimeout(closeHoverTimerRef.current);
       clearInterval(interval);
     };
   }, [activeStore?.id]);
@@ -455,41 +454,60 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     return () => window.removeEventListener('keydown', onGlobalAltM, true);
   }, [menuGroups]);
 
+  useEffect(() => {
+    if (!openMenuId) return;
+    setFocusedSubmenuIdx(0);
+    const raf = requestAnimationFrame(() => {
+      navMenuRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [openMenuId]);
+
   const handleNavKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
-    if (!navRef.current?.contains(document.activeElement)) return;
+    const activeEl = document.activeElement;
+    if (!navRef.current?.contains(activeEl) && !navMenuRef.current?.contains(activeEl)) return;
     if (menuGroups.length === 0) return;
 
-    const currentGroupIdx = Math.max(
-      0,
-      menuGroups.findIndex((g) => g.id === (openMenuId || ''))
+    const focusedGroupIdx = menuGroups.findIndex(
+      (g) => topMenuBtnRefs.current[g.id] === activeEl || g.id === openMenuId
     );
+    const currentGroupIdx = focusedGroupIdx >= 0 ? focusedGroupIdx : 0;
     const activeGroup = menuGroups[currentGroupIdx] || menuGroups[0];
 
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       e.stopPropagation();
+      (e.nativeEvent as any)?.stopImmediatePropagation?.();
       const nextIdx = (currentGroupIdx + 1) % menuGroups.length;
       const nextGroup = menuGroups[nextIdx];
-      setOpenMenuId(nextGroup.id);
-      setFocusedSubmenuIdx(0);
-      topMenuBtnRefs.current[nextGroup.id]?.focus();
+      if (openMenuId !== null) {
+        setOpenMenuId(nextGroup.id);
+        setFocusedSubmenuIdx(0);
+      } else {
+        topMenuBtnRefs.current[nextGroup.id]?.focus();
+      }
       return;
     }
 
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       e.stopPropagation();
+      (e.nativeEvent as any)?.stopImmediatePropagation?.();
       const prevIdx = (currentGroupIdx - 1 + menuGroups.length) % menuGroups.length;
       const prevGroup = menuGroups[prevIdx];
-      setOpenMenuId(prevGroup.id);
-      setFocusedSubmenuIdx(0);
-      topMenuBtnRefs.current[prevGroup.id]?.focus();
+      if (openMenuId !== null) {
+        setOpenMenuId(prevGroup.id);
+        setFocusedSubmenuIdx(0);
+      } else {
+        topMenuBtnRefs.current[prevGroup.id]?.focus();
+      }
       return;
     }
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       e.stopPropagation();
+      (e.nativeEvent as any)?.stopImmediatePropagation?.();
       if (!openMenuId) {
         setOpenMenuId(activeGroup.id);
         setFocusedSubmenuIdx(0);
@@ -502,6 +520,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     if (e.key === 'ArrowUp') {
       e.preventDefault();
       e.stopPropagation();
+      (e.nativeEvent as any)?.stopImmediatePropagation?.();
       if (!openMenuId) {
         setOpenMenuId(activeGroup.id);
         setFocusedSubmenuIdx(Math.max(0, activeGroup.items.length - 1));
@@ -528,7 +547,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       window.dispatchEvent(new CustomEvent('mas:products-nav', { detail: { mode } }));
     };
 
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' || e.key === ' ') {
       if (!openMenuId) {
         e.preventDefault();
         e.stopPropagation();
@@ -556,7 +575,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       e.stopPropagation();
       (e.nativeEvent as any)?.stopImmediatePropagation?.();
       setOpenMenuId(null);
-      (document.activeElement as HTMLElement | null)?.blur?.();
+      topMenuBtnRefs.current[activeGroup.id]?.focus();
     }
   };
 
@@ -622,18 +641,6 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                 <div
                   key={group.id}
                   className="relative"
-                  onMouseEnter={() => {
-                    if (closeHoverTimerRef.current) {
-                      window.clearTimeout(closeHoverTimerRef.current);
-                      closeHoverTimerRef.current = null;
-                    }
-                    setOpenMenuId(group.id);
-                  }}
-                  onMouseLeave={() => {
-                    closeHoverTimerRef.current = window.setTimeout(() => {
-                      setOpenMenuId((cur) => (cur === group.id ? null : cur));
-                    }, 120);
-                  }}
                 >
                   <button
                     ref={(el) => {
@@ -666,9 +673,12 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
 
                   {isOpen && (
                     <div
+                      ref={navMenuRef}
+                      data-dropdown-open="true"
+                      tabIndex={-1}
                       role="menu"
                       aria-label={`${group.label} Menu`}
-                      className="absolute left-0 top-full pt-1.5 w-72 z-[120]"
+                      className="absolute left-0 top-full pt-1.5 w-72 z-[120] outline-none"
                     >
                       <div className="bg-white text-slate-900 border-2 border-slate-300 rounded-xl shadow-xl p-1.5 space-y-0.5">
                         {group.items.map((item, itemIdx) => {

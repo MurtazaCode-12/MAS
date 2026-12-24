@@ -80,6 +80,8 @@ export function MultiSelectPicker({
   const listContainerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const hasArrowNavigatedRef = useRef(false);
+  const prevOpenRef = useRef(false);
 
   const setOpenState = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
@@ -131,19 +133,32 @@ export function MultiSelectPicker({
     setCoords({ top, left, width: desiredW });
   }, [btnRef]);
 
-  // Guaranteed focus transfer off trigger button and directly into searchInputRef on open
+  const clearTypeAheadRef = useRef(typeAhead.clearBuffer);
+  clearTypeAheadRef.current = typeAhead.clearBuffer;
+
+  // Guaranteed focus transfer off trigger button and directly into searchInputRef ONLY on open transition
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+
     if (!open) {
-      typeAhead.clearBuffer();
-      setQuery('');
-      setHighlightedIndex(0);
-      setIsNavigatingList(false);
-      setWindowStart(0);
-      setVisibleCount(WINDOW_BATCH_SIZE);
+      if (wasOpen) {
+        clearTypeAheadRef.current();
+        setQuery('');
+        setHighlightedIndex(0);
+        setIsNavigatingList(false);
+        hasArrowNavigatedRef.current = false;
+        setWindowStart(0);
+        setVisibleCount(WINDOW_BATCH_SIZE);
+      }
       return;
     }
-    setHighlightedIndex(0);
-    setIsNavigatingList(false);
+
+    if (!wasOpen) {
+      setHighlightedIndex(0);
+      setIsNavigatingList(false);
+      hasArrowNavigatedRef.current = false;
+    }
     updatePosition();
     const rafId = requestAnimationFrame(() => {
       searchInputRef.current?.focus();
@@ -154,7 +169,7 @@ export function MultiSelectPicker({
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onResize);
     };
-  }, [open, updatePosition, typeAhead]);
+  }, [open, updatePosition]);
 
   // Outside-click detection
   useEffect(() => {
@@ -234,7 +249,7 @@ export function MultiSelectPicker({
       key: e.key,
       isInsideInput,
       inputValue: query,
-      isNavigatingList,
+      isNavigatingList: isNavigatingList || hasArrowNavigatedRef.current,
     });
 
     if (action === 'CONFIRM_CLOSE') {
@@ -258,19 +273,25 @@ export function MultiSelectPicker({
       e.preventDefault();
       e.stopPropagation();
       e.nativeEvent.stopImmediatePropagation();
+      hasArrowNavigatedRef.current = true;
       setIsNavigatingList(true);
       if (e.key === 'ArrowDown') {
         setHighlightedIndex((prev) =>
-          filteredOptions.length === 0 ? 0 : Math.min(filteredOptions.length - 1, prev + 1)
+          filteredOptions.length === 0 ? 0 : (prev + 1) % filteredOptions.length
         );
       } else {
-        setHighlightedIndex((prev) => Math.max(0, prev - 1));
+        setHighlightedIndex((prev) =>
+          filteredOptions.length === 0
+            ? 0
+            : (prev - 1 + filteredOptions.length) % filteredOptions.length
+        );
       }
       return;
     }
 
     if (isInsideInput) {
       if (e.key.length === 1 || e.key === 'Backspace') {
+        hasArrowNavigatedRef.current = false;
         setIsNavigatingList(false);
       }
       return;
@@ -318,7 +339,7 @@ export function MultiSelectPicker({
           aria-expanded={open}
           onClick={() => setOpenState((p) => !p)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === 'ArrowDown') {
+            if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === ' ') {
               e.preventDefault();
               e.stopPropagation();
               e.nativeEvent.stopImmediatePropagation();
@@ -380,6 +401,7 @@ export function MultiSelectPicker({
                     setQuery(e.target.value);
                     setHighlightedIndex(0);
                     setIsNavigatingList(false);
+                    hasArrowNavigatedRef.current = false;
                   }}
                   placeholder={searchPlaceholder}
                   className="w-full h-9 pl-8 pr-8 bg-white border border-amber-300 rounded-md text-[15px] font-medium text-slate-900 mas-focus-ring"
