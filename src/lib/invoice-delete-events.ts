@@ -36,6 +36,24 @@ export function computeSignedStockReversalDelta(params: {
   return Math.abs(qty);
 }
 
+export function isLocalOnlyInvoiceRecord(params: {
+  id?: string | null;
+  invoiceNumber?: string | null;
+  syncStatus?: string | null;
+  hasPendingCreateJob?: boolean;
+}): boolean {
+  const num = String(params.invoiceNumber || '').trim().toUpperCase();
+  if (num.startsWith('LOC-') || num.startsWith('OFFLINE-')) return true;
+  const st = String(params.syncStatus || '').trim().toLowerCase();
+  if (st === 'pending' || st === 'failed') return true;
+  if (params.hasPendingCreateJob) return true;
+  const id = String(params.id || '').trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Broadcasts deleted invoice/memo IDs across Billing, Unified Ledger, and caches.
  */

@@ -10,7 +10,11 @@ import {
 import { sanitizeInvoiceSyncPayload, logMasSyncError } from './invoice-sync-sanitizer';
 import { stripPartyCodePrefix } from './party-name';
 import { mergeTypeAndSize } from './item-display';
-import { computeSignedStockReversalDelta, emitInvoicesDeleted } from './invoice-delete-events';
+import {
+  computeSignedStockReversalDelta,
+  emitInvoicesDeleted,
+  isLocalOnlyInvoiceRecord,
+} from './invoice-delete-events';
 export { isNetworkOfflineError, sanitizeInvoiceSyncPayload, logMasSyncError };
 
 export const UOM_MAP: Record<string, string> = {
@@ -2851,6 +2855,23 @@ async function runFlushPendingSyncQueueInternal(
     return false;
   });
 
+  if (opts?.retryFailed) {
+    const resetIso = new Date().toISOString();
+    for (const c of candidates) {
+      if (c.status === 'failed') {
+        await db
+          .put('pending_sync_queue', {
+            ...c,
+            status: 'pending',
+            sanitized_healed: false,
+            last_error: null,
+            updated_at: resetIso,
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
   let synced = 0;
   let syncedParties = 0;
   let syncedProducts = 0;
@@ -2875,164 +2896,184 @@ async function runFlushPendingSyncQueueInternal(
 
   for (const item of candidates) {
     if (offlineDetected) break;
-
-    if (item.entity_type === 'party_opening_bill' && failedPartyIds.has(item.payload?.party_id)) {
-      continue;
-    }
-    if (
-      (item.entity_type === 'product_variant' || item.entity_type === 'product_size') &&
-      failedProductIds.has(item.payload?.product_id)
-    ) {
-      continue;
-    }
-    if (isInvoiceDependencyFailed(item)) {
-      continue;
-    }
-    if (item.entity_type === 'receipt_voucher' && failedPartyIds.has(item.payload?.party_id)) {
-      continue;
-    }
-
-    const recordSuccess = (res: SyncedInvoiceSummary | void) => {
-      synced++;
-      if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
-        syncedParties++;
-      } else if (
-        item.entity_type === 'invoice' ||
-        item.entity_type === 'invoice_update' ||
-        item.entity_type === 'invoice_delete'
-      ) {
-        syncedInvoices++;
-        if (res) syncedInvoiceSummaries.push(res);
-      } else {
-        syncedProducts++;
+    try {
+      if (item.entity_type === 'party_opening_bill' && failedPartyIds.has(item.payload?.party_id)) {
+        continue;
       }
-    };
+      if (
+        (item.entity_type === 'product_variant' || item.entity_type === 'product_size') &&
+        failedProductIds.has(item.payload?.product_id)
+      ) {
+        continue;
+      }
+      if (isInvoiceDependencyFailed(item)) {
+        continue;
+      }
+      if (item.entity_type === 'receipt_voucher' && failedPartyIds.has(item.payload?.party_id)) {
+        continue;
+      }
 
-    let completed = false;
-    for (let attempt = 0; attempt <= NETWORK_BACKOFF_MS.length; attempt++) {
-      try {
-        const res = await upsertQueueItemToSupabase(item);
-        await db.delete('pending_sync_queue', item.queue_id);
-        recordSuccess(res);
-        completed = true;
-        break;
-      } catch (err: any) {
-        if (isAuthExpiredError(err)) {
-          if (!authRefreshedThisPass && supabase) {
-            authRefreshedThisPass = true;
-            try {
-              const { data: refreshData, error: refreshErr } = await supabase.auth.refreshSession();
-              if (!refreshErr && refreshData?.session?.access_token) {
-                supabase.realtime?.setAuth?.(refreshData.session.access_token);
-                try {
-                  const res = await upsertQueueItemToSupabase(item);
-                  await db.delete('pending_sync_queue', item.queue_id);
-                  recordSuccess(res);
-                  completed = true;
-                  break;
-                } catch (retryErr: any) {
-                  err = retryErr;
+      const recordSuccess = (res: SyncedInvoiceSummary | void) => {
+        synced++;
+        if (item.entity_type === 'party' || item.entity_type === 'party_opening_bill') {
+          syncedParties++;
+        } else if (
+          item.entity_type === 'invoice' ||
+          item.entity_type === 'invoice_update' ||
+          item.entity_type === 'invoice_delete'
+        ) {
+          syncedInvoices++;
+          if (res) syncedInvoiceSummaries.push(res);
+        } else {
+          syncedProducts++;
+        }
+      };
+
+      let completed = false;
+      for (let attempt = 0; attempt <= NETWORK_BACKOFF_MS.length; attempt++) {
+        try {
+          const res = await upsertQueueItemToSupabase(item);
+          await db.delete('pending_sync_queue', item.queue_id);
+          recordSuccess(res);
+          completed = true;
+          break;
+        } catch (err: any) {
+          if (isAuthExpiredError(err)) {
+            if (!authRefreshedThisPass && supabase) {
+              authRefreshedThisPass = true;
+              try {
+                const { data: refreshData, error: refreshErr } = await supabase.auth.refreshSession();
+                if (!refreshErr && refreshData?.session?.access_token) {
+                  supabase.realtime?.setAuth?.(refreshData.session.access_token);
+                  try {
+                    const res = await upsertQueueItemToSupabase(item);
+                    await db.delete('pending_sync_queue', item.queue_id);
+                    recordSuccess(res);
+                    completed = true;
+                    break;
+                  } catch (retryErr: any) {
+                    err = retryErr;
+                  }
                 }
+              } catch {
+                // Refresh failed cleanly
               }
-            } catch {
-              // Refresh failed cleanly
             }
+
+            const formattedAuth = formatUserError(err);
+            await db.put('pending_sync_queue', {
+              ...item,
+              status: 'pending',
+              last_error: null,
+              updated_at: new Date().toISOString(),
+            });
+            emitSyncToast('error', formattedAuth.message);
+            offlineDetected = true;
+            break;
           }
 
-          const formattedAuth = formatUserError(err);
-          await db.put('pending_sync_queue', {
-            ...item,
-            status: 'pending',
-            last_error: null,
-            updated_at: new Date().toISOString(),
-          });
-          emitSyncToast('error', formattedAuth.message);
-          offlineDetected = true;
-          break;
-        }
-
-        if (isNetworkOfflineError(err)) {
-          if (attempt < NETWORK_BACKOFF_MS.length) {
-            await sleepMs(NETWORK_BACKOFF_MS[attempt]);
-            if (typeof navigator !== 'undefined' && !navigator.onLine) {
-              // Network dropped completely while waiting
-              attempt = NETWORK_BACKOFF_MS.length;
-            } else {
-              continue;
+          if (isNetworkOfflineError(err)) {
+            if (attempt < NETWORK_BACKOFF_MS.length) {
+              await sleepMs(NETWORK_BACKOFF_MS[attempt]);
+              if (typeof navigator !== 'undefined' && !navigator.onLine) {
+                // Network dropped completely while waiting
+                attempt = NETWORK_BACKOFF_MS.length;
+              } else {
+                continue;
+              }
             }
+
+            await db.put('pending_sync_queue', {
+              ...item,
+              status: 'pending',
+              retry_count: (item.retry_count || 0) + 1,
+              last_error: null,
+              updated_at: new Date().toISOString(),
+            });
+            if (!opts?.silentOfflineToast) {
+              emitSyncToast(
+                'info',
+                'Saved locally — will sync automatically when connection improves.',
+                { debounceOffline: true }
+              );
+            }
+            offlineDetected = true;
+            break;
           }
 
+          // Permanent validation / security / constraint failure
+          const formatted = formatUserError(err);
+          const refNo =
+            item.payload?.invoice_number ||
+            item.entity_label ||
+            item.entity_id ||
+            item.queue_id;
+          logMasSyncError(item.entity_type, refNo, err);
+          const nextPayload =
+            item.entity_type === 'invoice'
+              ? sanitizeInvoiceSyncPayload(item.payload, item.store_id)
+              : item.payload;
           await db.put('pending_sync_queue', {
             ...item,
-            status: 'pending',
+            payload: nextPayload,
+            status: 'failed',
+            sanitized_healed: true,
             retry_count: (item.retry_count || 0) + 1,
-            last_error: null,
+            last_error: formatted.message,
             updated_at: new Date().toISOString(),
           });
-          if (!opts?.silentOfflineToast) {
-            emitSyncToast(
-              'info',
-              'Saved locally — will sync automatically when connection improves.',
-              { debounceOffline: true }
-            );
+          if (item.entity_type === 'invoice') {
+            const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
+            const offRec = await db.get('offline_invoices', offId).catch(() => undefined);
+            if (offRec) {
+              await db.put('offline_invoices', {
+                ...offRec,
+                sync_status: 'FAILED',
+                error_message: formatted.message,
+                last_sync_error: {
+                  code: err?.code || 'ERR_SYNC',
+                  message: formatted.message,
+                  details: err?.details,
+                  hint: err?.hint,
+                },
+              });
+            }
           }
-          offlineDetected = true;
+          if (item.entity_type === 'party') failedPartyIds.add(item.entity_id);
+          if (item.entity_type === 'product') failedProductIds.add(item.entity_id);
+          if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
+            failedVariantIds.add(item.entity_id);
+          }
+          emitSyncToast('error', `${item.entity_label ? `${item.entity_label}: ` : ''}${formatted.message}`);
           break;
         }
+      }
 
-        // Permanent validation / security / constraint failure
-        const formatted = formatUserError(err);
-        const refNo =
-          item.payload?.invoice_number ||
-          item.entity_label ||
-          item.entity_id ||
-          item.queue_id;
-        logMasSyncError(item.entity_type, refNo, err);
-        const nextPayload =
-          item.entity_type === 'invoice'
-            ? sanitizeInvoiceSyncPayload(item.payload, item.store_id)
-            : item.payload;
-        await db.put('pending_sync_queue', {
+      if (completed) {
+        if (item.entity_type === 'party') failedPartyIds.delete(item.entity_id);
+        if (item.entity_type === 'product') failedProductIds.delete(item.entity_id);
+        if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
+          failedVariantIds.delete(item.entity_id);
+        }
+      }
+    } catch (unexpectedErr: any) {
+      // Per-item outer isolation guard: never abort remaining independent queue items
+      const formatted = formatUserError(unexpectedErr);
+      logMasSyncError(item.entity_type, item.entity_label || item.entity_id, unexpectedErr);
+      await db
+        .put('pending_sync_queue', {
           ...item,
-          payload: nextPayload,
           status: 'failed',
           sanitized_healed: true,
           retry_count: (item.retry_count || 0) + 1,
           last_error: formatted.message,
           updated_at: new Date().toISOString(),
-        });
-        if (item.entity_type === 'invoice') {
-          const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
-          const offRec = await db.get('offline_invoices', offId).catch(() => undefined);
-          if (offRec) {
-            await db.put('offline_invoices', {
-              ...offRec,
-              sync_status: 'FAILED',
-              error_message: formatted.message,
-              last_sync_error: {
-                code: err?.code || 'ERR_SYNC',
-                message: formatted.message,
-                details: err?.details,
-                hint: err?.hint,
-              },
-            });
-          }
-        }
-        if (item.entity_type === 'party') failedPartyIds.add(item.entity_id);
-        if (item.entity_type === 'product') failedProductIds.add(item.entity_id);
-        if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
-          failedVariantIds.add(item.entity_id);
-        }
-        emitSyncToast('error', `${item.entity_label ? `${item.entity_label}: ` : ''}${formatted.message}`);
-        break;
-      }
-    }
-
-    if (completed) {
-      if (item.entity_type === 'party') failedPartyIds.delete(item.entity_id);
-      if (item.entity_type === 'product') failedProductIds.delete(item.entity_id);
+        })
+        .catch(() => undefined);
+      if (item.entity_type === 'party') failedPartyIds.add(item.entity_id);
+      if (item.entity_type === 'product') failedProductIds.add(item.entity_id);
       if (item.entity_type === 'product_variant' || item.entity_type === 'product_size') {
-        failedVariantIds.delete(item.entity_id);
+        failedVariantIds.add(item.entity_id);
       }
     }
   }
@@ -3122,6 +3163,7 @@ export async function retryPendingSyncItem(queueId: string): Promise<FlushQueueR
   await db.put('pending_sync_queue', {
     ...item,
     status: 'pending',
+    sanitized_healed: false,
     last_error: null,
     updated_at: nowIso,
   });
@@ -3210,9 +3252,16 @@ export async function discardPendingSyncItem(queueId: string): Promise<void> {
   }
   await tx.done;
 
-  if (item.entity_type === 'invoice') {
+  if (
+    item.entity_type === 'invoice' ||
+    item.entity_type === 'invoice_update' ||
+    item.entity_type === 'invoice_delete' ||
+    item.entity_type === 'receipt_voucher'
+  ) {
     const offId = item.local_invoice?.local_id || item.payload?.client_bill_id || item.entity_id;
-    await db.delete('offline_invoices', offId).catch(() => undefined);
+    if (item.entity_type === 'invoice') {
+      await db.delete('offline_invoices', offId).catch(() => undefined);
+    }
     emitMasterQueueUpdated({ storeId: item.store_id, action: 'discarded' });
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('mas-sync-updated', { detail: { local_id: offId, discarded: true } }));
@@ -5204,10 +5253,52 @@ export async function markInvoicesDeletedLocally(
 }
 
 /**
+ * Detects reliably whether an invoice/memo is local-only (LOC-*, OFFLINE-*, pending/failed sync,
+ * has an unsynced create job in pending_sync_queue, or non-server UUID).
+ */
+export async function isUnsyncedLocalMemoInStore(
+  storeId: string,
+  invoiceId: string,
+  invoiceNumber?: string | null
+): Promise<boolean> {
+  if (isLocalOnlyInvoiceRecord({ id: invoiceId, invoiceNumber })) {
+    return true;
+  }
+  try {
+    const db = await getDB();
+    const offRec = await db.get('offline_invoices', invoiceId).catch(() => undefined);
+    if (offRec) {
+      if (
+        isLocalOnlyInvoiceRecord({
+          id: invoiceId,
+          invoiceNumber: invoiceNumber || offRec?.payload?.invoice_number,
+          syncStatus: offRec?.sync_status,
+          hasPendingCreateJob: true,
+        })
+      ) {
+        return true;
+      }
+    }
+    const qItems = await db.getAllFromIndex('pending_sync_queue', 'by-store', storeId).catch(() => []);
+    const hasPendingCreate = qItems.some(
+      (q: any) =>
+        q?.entity_type === 'invoice' &&
+        (q?.entity_id === invoiceId ||
+          q?.local_invoice?.local_id === invoiceId ||
+          q?.payload?.client_bill_id === invoiceId ||
+          q?.payload?.idempotency_key === invoiceId)
+    );
+    return hasPendingCreate;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Applies a PIN-verified Estimate Memo deletion locally in IndexedDB (mirroring Case A
  * single-bill receipt cancellation, Case B multi-bill receipt reduction with zero On-Account
- * leftover, and signed stock delta restoration) and queues `invoice_delete` for server sync
- * upon reconnect (never storing plaintext PINs).
+ * leftover, and signed stock delta restoration) and purges ALL queue jobs for local-only LOC-*
+ * memos (or queues `invoice_delete` for already-synced server bills, never storing plaintext PINs).
  */
 export async function applyOfflineMemoDelete(params: {
   storeId: string;
@@ -5215,12 +5306,17 @@ export async function applyOfflineMemoDelete(params: {
   invoiceNumber?: string;
   reason?: string;
   deletePinHash: string;
+  forceLocalOnly?: boolean;
 }): Promise<void> {
   const db = await getDB();
   const nowIso = new Date().toISOString();
 
   const offlineRec = await db.get('offline_invoices', params.invoiceId).catch(() => undefined);
   const existingCached = await db.get('cached_invoices', params.invoiceId).catch(() => undefined);
+  const isLocalOnly =
+    Boolean(params.forceLocalOnly) ||
+    Boolean(offlineRec) ||
+    (await isUnsyncedLocalMemoInStore(params.storeId, params.invoiceId, params.invoiceNumber));
 
   // Restore signed stock deltas in IndexedDB products cache
   const lineItems: any[] = Array.isArray(existingCached?.invoice_items)
@@ -5291,10 +5387,30 @@ export async function applyOfflineMemoDelete(params: {
     // Non-fatal
   }
 
-  if (offlineRec) {
+  if (isLocalOnly) {
     await db.delete('offline_invoices', params.invoiceId).catch(() => undefined);
-    const idem = offlineRec.payload?.idempotency_key || params.invoiceId;
-    await db.delete('pending_sync_queue', `invoice:${idem}`).catch(() => undefined);
+    await db.delete('cached_invoices', params.invoiceId).catch(() => undefined);
+    const idem = offlineRec?.payload?.idempotency_key || params.invoiceId;
+    try {
+      const qAll = await db.getAllFromIndex('pending_sync_queue', 'by-store', params.storeId);
+      for (const q of qAll) {
+        if (
+          (q?.entity_type === 'invoice' ||
+            q?.entity_type === 'invoice_update' ||
+            q?.entity_type === 'invoice_delete') &&
+          (q?.entity_id === params.invoiceId ||
+            q?.entity_id === idem ||
+            q?.local_invoice?.local_id === params.invoiceId ||
+            q?.payload?.invoice_id === params.invoiceId ||
+            q?.payload?.client_bill_id === params.invoiceId ||
+            q?.payload?.idempotency_key === idem)
+        ) {
+          await db.delete('pending_sync_queue', q.queue_id).catch(() => undefined);
+        }
+      }
+    } catch {
+      await db.delete('pending_sync_queue', `invoice:${idem}`).catch(() => undefined);
+    }
     emitMasterQueueUpdated({ storeId: params.storeId, action: 'deleted_offline_memo' });
     emitInvoicesDeleted(params.storeId, [params.invoiceId]);
     if (typeof window !== 'undefined') {

@@ -9,6 +9,7 @@ import { verifyMemoPinInput } from '@/components/MemoPinModal';
 import {
   applyOfflineMemoDelete,
   getLinkedReceiptImpact,
+  isUnsyncedLocalMemoInStore,
   markInvoicesDeletedLocally,
   type LinkedReceiptImpact,
 } from '@/lib/offline-store';
@@ -151,7 +152,17 @@ export default function PinDeleteBillModal({
         return;
       }
 
-      if (isOnline && supabase) {
+      const localOnly = await isUnsyncedLocalMemoInStore(storeId, invoiceId, invoiceNumber);
+      if (localOnly || !isOnline || !supabase) {
+        await applyOfflineMemoDelete({
+          storeId,
+          invoiceId,
+          invoiceNumber,
+          reason: '',
+          deletePinHash: check.pinHash,
+          forceLocalOnly: localOnly,
+        });
+      } else {
         const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
           p_store_id: storeId,
           p_invoice_id: invoiceId,
@@ -159,6 +170,20 @@ export default function PinDeleteBillModal({
           p_reason: '',
           p_delete_pin_hash: check.deferredToServerBcrypt ? null : check.pinHash,
         });
+        const errMessage = String(error?.message || (data as any)?.message || '');
+        if (/not found|access denied/i.test(errMessage)) {
+          // Stale-flag fallback: unsynced memo not present on server -> purge locally cleanly
+          await applyOfflineMemoDelete({
+            storeId,
+            invoiceId,
+            invoiceNumber,
+            reason: '',
+            deletePinHash: check.pinHash,
+            forceLocalOnly: true,
+          });
+          onDeleted(invoiceNumber);
+          return;
+        }
         if (error) {
           console.error('[MAS Delete Error]', {
             code: error.code,
@@ -179,14 +204,6 @@ export default function PinDeleteBillModal({
           return;
         }
         await markInvoicesDeletedLocally(storeId, [invoiceId]);
-      } else {
-        await applyOfflineMemoDelete({
-          storeId,
-          invoiceId,
-          invoiceNumber,
-          reason: '',
-          deletePinHash: check.pinHash,
-        });
       }
 
       onDeleted(invoiceNumber);

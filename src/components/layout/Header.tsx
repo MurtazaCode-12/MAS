@@ -261,7 +261,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
     if (isSyncing) return;
     setIsSyncing(true);
     try {
-      await flushPendingSyncQueue(activeStore?.id || undefined);
+      await flushPendingSyncQueue(activeStore?.id || undefined, { retryFailed: true });
       await syncPendingInvoices(true, activeStore?.id || undefined);
       await checkPending();
     } catch (err) {
@@ -513,6 +513,21 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
       return;
     }
 
+    const dispatchProductsNav = (href?: string) => {
+      if (typeof window === 'undefined' || !href) return;
+      const mode =
+        href === '/products?action=new'
+          ? 'create'
+          : href === '/products'
+          ? 'list'
+          : null;
+      if (!mode) return;
+      try {
+        window.sessionStorage.setItem('mas:products-nav-intent', mode);
+      } catch {}
+      window.dispatchEvent(new CustomEvent('mas:products-nav', { detail: { mode } }));
+    };
+
     if (e.key === 'Enter') {
       if (!openMenuId) {
         e.preventDefault();
@@ -529,6 +544,7 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
         if (targetItem.action === 'scan-bill') {
           handleScanBillTrigger();
         } else if (targetItem.href) {
+          dispatchProductsNav(targetItem.href);
           router.push(targetItem.href);
         }
       }
@@ -686,7 +702,18 @@ export default function Header({ onOpenSidebar }: HeaderProps) {
                               href={item.href || '/'}
                               role="menuitem"
                               onMouseEnter={() => setFocusedSubmenuIdx(itemIdx)}
-                              onClick={() => setOpenMenuId(null)}
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                if (item.href === '/products' || item.href === '/products?action=new') {
+                                  const mode = item.href === '/products?action=new' ? 'create' : 'list';
+                                  try {
+                                    window.sessionStorage.setItem('mas:products-nav-intent', mode);
+                                  } catch {}
+                                  window.dispatchEvent(
+                                    new CustomEvent('mas:products-nav', { detail: { mode } })
+                                  );
+                                }
+                              }}
                               className={`w-full min-h-[42px] px-3 rounded-lg text-[15px] flex items-center justify-between gap-2 transition-colors ${
                                 isFocusedSubItem
                                   ? 'bg-slate-900 text-white font-bold'

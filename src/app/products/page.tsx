@@ -195,6 +195,45 @@ function StockPageContent() {
     }
   }, [urlAction]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const applyNavMode = (mode: 'list' | 'create') => {
+      if (mode === 'list') {
+        setEditingProduct(null);
+        setShowAddModal(false);
+        setSearch('');
+        setActiveRowIdx(0);
+        if (urlAction === 'new') {
+          router.replace('/products');
+        }
+      } else if (mode === 'create') {
+        setEditingProduct(null);
+        setShowAddModal(true);
+        setCreateItemNonce((n) => n + 1);
+      }
+    };
+
+    try {
+      const pendingIntent = window.sessionStorage.getItem('mas:products-nav-intent');
+      if (pendingIntent === 'list' || pendingIntent === 'create') {
+        window.sessionStorage.removeItem('mas:products-nav-intent');
+        applyNavMode(pendingIntent);
+      }
+    } catch {}
+
+    const onProductsNav = (ev: Event) => {
+      const mode = (ev as CustomEvent<{ mode?: 'list' | 'create' }>).detail?.mode;
+      if (mode === 'list' || mode === 'create') {
+        try {
+          window.sessionStorage.removeItem('mas:products-nav-intent');
+        } catch {}
+        applyNavMode(mode);
+      }
+    };
+    window.addEventListener('mas:products-nav', onProductsNav);
+    return () => window.removeEventListener('mas:products-nav', onProductsNav);
+  }, [router, urlAction]);
+
   const urlOpenProductId = searchParams.get('open');
   useEffect(() => {
     if (!urlOpenProductId || products.length === 0) return;
@@ -1596,9 +1635,11 @@ function StockPageContent() {
 
     // Update React / TanStack state & close workspace immediately with zero lag
     const alreadyExists = isEdit || products.some((p) => p.id === canonicalProd.id);
-    const updated = alreadyExists
-      ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
-      : [canonicalProd, ...products];
+    const updated = (
+      alreadyExists
+        ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
+        : [canonicalProd, ...products]
+    ).sort((a, b) => compareNatural(a.name || '', b.name || ''));
     await setProducts(updated);
     if (activeStore?.id) {
       queryClient.setQueryData<CachedProduct[]>(['products', activeStore.id], updated);
@@ -1619,9 +1660,11 @@ function StockPageContent() {
   const handleSilentRowSynced = React.useCallback(
     async (canonicalProd: CachedProduct) => {
       const exists = products.some((p) => p.id === canonicalProd.id);
-      const updated = exists
-        ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
-        : [canonicalProd, ...products];
+      const updated = (
+        exists
+          ? products.map((p) => (p.id === canonicalProd.id ? canonicalProd : p))
+          : [canonicalProd, ...products]
+      ).sort((a, b) => compareNatural(a.name || '', b.name || ''));
       await setProducts(updated);
       if (activeStore?.id) {
         queryClient.setQueryData<CachedProduct[]>(['products', activeStore.id], updated);

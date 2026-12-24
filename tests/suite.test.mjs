@@ -6875,3 +6875,331 @@ describe('Test 86: Master Ledger Safe Columns, Quick Search & MultiSelect Enter+
     );
   });
 });
+
+describe('Test 87: Cloud Sync Queue Isolation, stock_movements & CASH Trigger Fixes, and Local LOC-* Memo Deletion', () => {
+  test('isLocalOnlyInvoiceRecord, per-item queue isolation, PinDeleteBillModal local-only bypass, and Migration 1043 constraints/triggers are verified', () => {
+    const { isLocalOnlyInvoiceRecord } = loadTsModule('src/lib/invoice-delete-events.ts');
+
+    // 1. Local-only detection
+    assert.equal(
+      isLocalOnlyInvoiceRecord({
+        id: '11111111-1111-4111-8111-111111111111',
+        invoiceNumber: 'LOC-001',
+      }),
+      true
+    );
+    assert.equal(
+      isLocalOnlyInvoiceRecord({
+        id: '11111111-1111-4111-8111-111111111111',
+        invoiceNumber: 'OFFLINE-INV-002',
+      }),
+      true
+    );
+    assert.equal(
+      isLocalOnlyInvoiceRecord({
+        id: '11111111-1111-4111-8111-111111111111',
+        invoiceNumber: '42',
+        syncStatus: 'failed',
+      }),
+      true
+    );
+    assert.equal(
+      isLocalOnlyInvoiceRecord({
+        id: '11111111-1111-4111-8111-111111111111',
+        invoiceNumber: '42',
+        syncStatus: 'synced',
+        hasPendingCreateJob: false,
+      }),
+      false
+    );
+
+    // 2. Per-item queue isolation + retryFailed reset + local-only purge contracts
+    const offlineSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/offline-store.ts'),
+      'utf8'
+    );
+    assert.equal(offlineSrc.includes('Per-item outer isolation guard: never abort remaining independent queue items'), true);
+    assert.equal(offlineSrc.includes('export async function isUnsyncedLocalMemoInStore('), true);
+    assert.equal(offlineSrc.includes('if (isLocalOnly) {'), true);
+
+    const pinModalSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/billing/PinDeleteBillModal.tsx'),
+      'utf8'
+    );
+    assert.equal(pinModalSrc.includes('isUnsyncedLocalMemoInStore(storeId, invoiceId, invoiceNumber)'), true);
+    assert.equal(pinModalSrc.includes('forceLocalOnly: localOnly'), true);
+
+    const headerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/layout/Header.tsx'),
+      'utf8'
+    );
+    assert.equal(headerSrc.includes('flushPendingSyncQueue(activeStore?.id || undefined, { retryFailed: true })'), true);
+
+    // 3. Migration 1043 covers RETURN_IN, ADJUSTMENT_IN, and non-CASH party rename safety
+    const mig1043 = fs.readFileSync(
+      path.resolve(process.cwd(), 'supabase/migrations/1043_fix_stock_movements_check_and_cash_trigger.sql'),
+      'utf8'
+    );
+    assert.equal(mig1043.includes("'RETURN_IN'::character varying"), true);
+    assert.equal(mig1043.includes("'ADJUSTMENT_IN'::character varying"), true);
+    assert.equal(mig1043.includes("UPPER(BTRIM(COALESCE(OLD.name, ''))) = 'CASH'"), true);
+    assert.equal(mig1043.includes("NOTIFY pgrst, 'reload schema';"), true);
+  });
+});
+
+test('88. Item Master unified Item validation, Esc ladder, and All Items nav reset', () => {
+  const { itemSchema, formatZodError } = loadTsModule('src/lib/validators.ts');
+  const { formatFullItemName } = loadTsModule('src/lib/item-display.ts');
+  const { sanitizeProductPayload } = loadTsModule('src/lib/offline-store.ts');
+
+  const validatorsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/validators.ts'),
+    'utf8'
+  );
+  assert.equal(validatorsSrc.includes('Variant type is required'), false);
+
+  // 1. Valid unified Item row (size = REGULAR, variant_type = '') passes itemSchema
+  const ok = itemSchema.safeParse({
+    name: 'HINGE',
+    taxable_rate_paise: 125000,
+    memo_rate_paise: 125000,
+    gst_rate: 18,
+    variants: [
+      {
+        variant_type: '',
+        size: 'REGULAR',
+        item_name: 'REGULAR',
+        gst_rate: 18,
+        taxable_rate_paise: 125000,
+        memo_rate_paise: 125000,
+      },
+    ],
+  });
+  assert.equal(ok.success, true);
+
+  // 2. Zero filled Item name returns "Enter at least one Item name"
+  const bad = itemSchema.safeParse({
+    name: 'HINGE',
+    taxable_rate_paise: 125000,
+    memo_rate_paise: 125000,
+    gst_rate: 18,
+    variants: [
+      {
+        variant_type: '',
+        size: '',
+        item_name: '',
+        gst_rate: 18,
+        taxable_rate_paise: 125000,
+        memo_rate_paise: 125000,
+      },
+    ],
+  });
+  assert.equal(bad.success, false);
+  assert.equal(formatZodError(bad.error).includes('Enter at least one Item name'), true);
+
+  // 3. No duplicate "REGULAR REGULAR" + clean sanitizeProductPayload output
+  assert.equal(formatFullItemName('HINGE', '', 'REGULAR'), 'HINGE — REGULAR');
+  const cleanParent = sanitizeProductPayload(
+    {
+      id: '11111111-1111-4111-8111-111111111111',
+      name: 'HINGE',
+      taxable_rate_paise: 125000,
+      memo_rate_paise: 125000,
+      gst_rate: 18,
+    },
+    [
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        size: 'REGULAR',
+        item_name: 'REGULAR',
+        gst_rate: 18,
+        taxable_rate_paise: 125000,
+        memo_rate_paise: 125000,
+      },
+    ],
+    '33333333-3333-4333-8333-333333333333'
+  );
+  assert.equal(cleanParent.taxable_rate_paise, 125000);
+  assert.equal(cleanParent.memo_rate_paise, 125000);
+  assert.equal(cleanParent.mrp_paise, 0);
+
+  // 4. ItemEditorWorkspace + Header + products/page contracts
+  const workspaceSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/products/ItemEditorWorkspace.tsx'),
+    'utf8'
+  );
+  assert.equal(workspaceSrc.includes('Enter an Item name for row #'), true);
+  assert.equal(workspaceSrc.includes('Enter at least one Item name'), true);
+  assert.equal(workspaceSrc.includes('itemFilterQuery.length > 0'), true);
+
+  const headerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/layout/Header.tsx'),
+    'utf8'
+  );
+  assert.equal(headerSrc.includes("new CustomEvent('mas:products-nav'"), true);
+
+  const productsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/app/products/page.tsx'),
+    'utf8'
+  );
+  assert.equal(productsSrc.includes("window.addEventListener('mas:products-nav'"), true);
+  assert.equal(productsSrc.includes('compareNatural(a.name ||'), true);
+});
+
+test('89. Master Ledger zero-bill parties, 8-column running balance math, and A5/A4 print HTML', () => {
+  const {
+    buildUnifiedLedgerData,
+    buildUnifiedLedgerPrintHtml,
+    filterLedgerRowsByQuickSearch,
+    formatClosingDrCr,
+  } = loadTsModule('src/lib/unified-ledger-utils.ts');
+
+  const parties = [
+    { id: 'p-zero-0', name: 'Fresh Zero Trader', area_name: 'East', opening_balance_paise: 0 },
+    { id: 'p-zero-op', name: 'Zero Opening Trader', area_name: 'West', opening_balance_paise: 50000 },
+    { id: 'p-txn', name: 'Active Hardware', area_name: 'East', opening_balance_paise: 10000 },
+  ];
+
+  const invoices = [
+    // Pre-fromDate invoice on p-txn (+20000 -> effective opening = 10000 + 20000 = 30000)
+    {
+      id: 'inv-pre',
+      party_id: 'p-txn',
+      invoice_number: 'INV-PRE',
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-11-30',
+      grand_total_paise: 20000,
+      discount_paise: 0,
+      status: 'ACTIVE',
+      is_converted: false,
+    },
+    // In-period invoice with bill discount 10000; grand_total_paise is already net (100000)
+    {
+      id: 'inv-1',
+      party_id: 'p-txn',
+      invoice_number: 'INV-101',
+      invoice_type: 'PAKKA_GST',
+      invoice_date: '2026-12-05',
+      grand_total_paise: 100000,
+      discount_paise: 10000,
+      status: 'ACTIVE',
+      is_converted: false,
+    },
+    // Converted Estimate Memo -> must contribute 0
+    {
+      id: 'memo-conv',
+      party_id: 'p-txn',
+      invoice_number: '12',
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-06',
+      grand_total_paise: 100000,
+      discount_paise: 0,
+      status: 'ACTIVE',
+      is_converted: true,
+      converted_invoice_id: 'inv-1',
+    },
+    // Pure Return bill (-25000) -> CreditAmt = 25000, subtracts 25000
+    {
+      id: 'inv-ret',
+      party_id: 'p-txn',
+      invoice_number: 'RET-1',
+      invoice_type: 'KACCHA_ESTIMATE',
+      invoice_date: '2026-12-08',
+      grand_total_paise: -25000,
+      discount_paise: 0,
+      status: 'ACTIVE',
+      is_converted: false,
+    },
+  ];
+
+  const receipts = [
+    // Receipt 95000 + settlement disc 5000 -> subtracts 100000
+    {
+      id: 'rcp-1',
+      party_id: 'p-txn',
+      receipt_number: 'R-50',
+      receipt_date: '2026-12-07',
+      net_total_paise: 95000,
+      total_discount_paise: 5000,
+      payment_mode: 'CASH',
+      status: 'ACTIVE',
+      narration: 'Cash settled',
+    },
+  ];
+
+  const res = buildUnifiedLedgerData({
+    parties,
+    invoices,
+    receipts,
+    fromDate: '2026-12-01',
+    toDate: '2026-12-31',
+    viewMode: 'STANDARD',
+  });
+
+  // 1. All 3 parties appear (including both zero-bill parties)
+  assert.equal(res.groups.length, 3);
+  const gZero0 = res.groups.find((g) => g.partyId === 'p-zero-0');
+  const gZeroOp = res.groups.find((g) => g.partyId === 'p-zero-op');
+  const gTxn = res.groups.find((g) => g.partyId === 'p-txn');
+
+  assert.equal(gZero0.rows[0].txnTypeLabel, 'No transactions in period');
+  assert.equal(gZero0.closingBalancePaise, 0);
+
+  assert.equal(gZeroOp.rows[0].txnTypeLabel, 'Opening Balance');
+  assert.equal(gZeroOp.rows[0].debitPaise, 50000);
+  assert.equal(gZeroOp.closingBalancePaise, 50000);
+
+  // 2. Running balance math on p-txn:
+  // Opening (10000 + 20000) = 30000
+  // + INV-101 (100000, disc 10000 not double-subtracted) = 130000
+  // + Converted memo (0 impact) = 130000
+  // - Receipt (95000 + 5000 disc) = 30000
+  // - Return (25000) = 5000
+  assert.equal(gTxn.rows[0].txnTypeLabel, 'Opening Balance');
+  assert.equal(gTxn.rows[0].closingPaise, 30000);
+  assert.equal(gTxn.rows[1].debitPaise, 100000);
+  assert.equal(gTxn.rows[1].discPaise, 10000);
+  assert.equal(gTxn.rows[1].closingPaise, 130000);
+  assert.equal(gTxn.rows[2].isConverted, true);
+  assert.equal(gTxn.rows[2].debitPaise, 0);
+  assert.equal(gTxn.rows[2].closingPaise, 130000);
+  assert.equal(gTxn.rows[3].creditPaise, 95000);
+  assert.equal(gTxn.rows[3].discPaise, 5000);
+  assert.equal(gTxn.rows[3].closingPaise, 30000);
+  assert.equal(gTxn.rows[4].txnTypeLabel, 'Return');
+  assert.equal(gTxn.rows[4].creditPaise, 25000);
+  assert.equal(gTxn.rows[4].closingPaise, 5000);
+
+  // Grand Total includes zero-bill party's 50000 opening + p-txn's 5000 = 55000
+  assert.equal(res.grandTotals.closingBalancePaise, 55000);
+  assert.equal(formatClosingDrCr(-15000).endsWith('Cr'), true);
+
+  // 3. Area & Quick Search filters apply cleanly to zero-bill parties
+  const areaFiltered = buildUnifiedLedgerData({
+    parties,
+    invoices,
+    receipts,
+    selectedAreaNames: ['West'],
+    viewMode: 'STANDARD',
+  });
+  assert.deepEqual(
+    areaFiltered.groups.map((g) => g.partyId),
+    ['p-zero-op']
+  );
+  const qsFiltered = filterLedgerRowsByQuickSearch(res.flatRows, 'Fresh Zero');
+  assert.equal(qsFiltered.length, 1);
+  assert.equal(qsFiltered[0].partyId, 'p-zero-0');
+
+  // 4. Print HTML has exact 8 columns & @page margin: 0 !important
+  const printHtmlA5 = buildUnifiedLedgerPrintHtml({
+    storeName: 'Test Store',
+    paperSize: 'A5',
+    viewMode: 'STANDARD',
+    data: res,
+    filterSummary: 'All',
+  });
+  for (const col of ['RefNo', 'RefDate', 'Transaction Type', 'DebitAmt', 'CreditAmt', 'Disc', 'Closing', 'Remarks']) {
+    assert.equal(printHtmlA5.includes(col), true, `Missing print header ${col}`);
+  }
+  assert.equal(printHtmlA5.includes('@page { size: A5 portrait; margin: 0 !important; }'), true);
+});

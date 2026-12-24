@@ -22,6 +22,7 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import {
   applyOfflineMemoDelete,
   getAllOfflineInvoices,
+  isUnsyncedLocalMemoInStore,
   markInvoicesDeletedLocally,
 } from '@/lib/offline-store';
 import { subscribeInvoicesDeleted } from '@/lib/invoice-delete-events';
@@ -30,7 +31,7 @@ import { formatUserError } from '@/lib/format-user-error';
 import { formatINR } from '@/lib/money';
 import { shouldIgnoreRowClick } from '@/lib/row-click';
 import { printHtmlDocument } from '@/lib/print-engine';
-import { generatePartyStatementPdfBlob } from '@/lib/pdf-blob-generator';
+import { generateReportTablePdfBlob } from '@/lib/print-pdf';
 import { compareNatural } from '@/lib/natural-sort';
 import DateInputDDMMYY from '@/components/DateInputDDMMYY';
 import MultiSelectPicker, { type MultiSelectOption } from '@/components/MultiSelectPicker';
@@ -39,12 +40,14 @@ import {
   buildUnifiedLedgerData,
   buildUnifiedLedgerPrintHtml,
   filterLedgerRowsByQuickSearch,
+  formatClosingDrCr,
   resolveLedgerPrintPaperSize,
   type LedgerAmountSortDirection,
   type LedgerDocTypeFilter,
   type LedgerPaperSize,
   type LedgerViewMode,
   type UnifiedLedgerInvoice,
+  type UnifiedLedgerParty,
   type UnifiedLedgerReceipt,
   type UnifiedLedgerRow,
 } from '@/lib/unified-ledger-utils';
@@ -78,9 +81,10 @@ function UnifiedMasterLedgerInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
-  const { parties, areas } = useMasterData();
+  const { parties: masterParties, areas } = useMasterData();
   const { activeStore } = useTenantConfig();
   const activeStoreId = activeStore?.id || '';
+  const [pagedParties, setPagedParties] = useState<UnifiedLedgerParty[]>([]);
 
   const initialPartyId = searchParams.get('partyId') || searchParams.get('party') || '';
 
@@ -150,7 +154,7 @@ function UnifiedMasterLedgerInner() {
     setErrorMsg(null);
     try {
       const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
-      const [onlineInvoices, onlineReceipts, offlineInvs] = await Promise.all([
+      const [onlineInvoices, onlineReceipts, onlineParties, offlineInvs] = await Promise.all([
         isOnline && isSupabaseConfigured()
           ? fetchAllPagedRows(
               'invoices',
@@ -165,8 +169,16 @@ function UnifiedMasterLedgerInner() {
               activeStoreId
             )
           : Promise.resolve([]),
+        isOnline && isSupabaseConfigured()
+          ? fetchAllPagedRows(
+              'parties',
+              'id, name, area_name, district_name, phone, whatsapp_no, is_system_cash, opening_balance_paise, current_balance_paise, salesperson_name',
+              activeStoreId
+            ).catch(() => [])
+          : Promise.resolve([]),
         getAllOfflineInvoices(activeStoreId).catch(() => []),
       ]);
+      setPagedParties(onlineParties as UnifiedLedgerParty[]);
 
       const invMap = new Map<string, UnifiedLedgerInvoice>();
       for (const row of onlineInvoices) {
@@ -221,6 +233,17 @@ function UnifiedMasterLedgerInner() {
       });
     });
   }, [activeStoreId]);
+
+  const parties = useMemo(() => {
+    const map = new Map<string, UnifiedLedgerParty>();
+    for (const p of pagedParties) {
+      if (p?.id) map.set(p.id, p);
+    }
+    for (const p of masterParties) {
+      if (p?.id) map.set(p.id, p as UnifiedLedgerParty);
+    }
+    return Array.from(map.values());
+  }, [masterParties, pagedParties]);
 
   const areaOptions: MultiSelectOption[] = useMemo(() => {
     const set = new Set<string>();
@@ -581,12 +604,12 @@ function UnifiedMasterLedgerInner() {
 
     if (e.key === 'Enter') {
       const focused = visibleRows[focusedRowIdx];
-      if (focused) {
+      if (focused && focused.canNavigate) {
         e.preventDefault();
         e.stopPropagation();
         if (focused.entityType === 'INVOICE') {
           router.push(`/billing?invoiceId=${encodeURIComponent(focused.id)}`);
-        } else {
+        } else if (focused.entityType === 'RECEIPT') {
           router.push(`/cash-entry?receiptId=${encodeURIComponent(focused.id)}`);
         }
       }
@@ -597,9 +620,10 @@ function UnifiedMasterLedgerInner() {
     setFocusedRowIdx(idx);
     tableContainerRef.current?.focus();
     if (shouldIgnoreRowClick(e as unknown as React.MouseEvent<HTMLElement>)) return;
+    if (!row.canNavigate) return;
     if (row.entityType === 'INVOICE') {
       router.push(`/billing?invoiceId=${encodeURIComponent(row.id)}`);
-    } else {
+    } else if (row.entityType === 'RECEIPT') {
       router.push(`/cash-entry?receiptId=${encodeURIComponent(row.id)}`);
     }
   };
@@ -629,31 +653,90 @@ function UnifiedMasterLedgerInner() {
   };
 
   const handleExportPdf = () => {
-    const singleParty =
-      selectedCustomerIds.length === 1
-        ? parties.find((p) => p.id === selectedCustomerIds[0])
-        : undefined;
-    const stmtRows = visibleRows.map((r) => ({
-      transaction_date: r.refDateFormatted,
-      document_number: r.refNo,
-      document_type: r.txnTypeLabel,
-      description: `${r.partyName}${r.remarks ? ` - ${r.remarks}` : ''}`,
-      debit_paise: r.debitPaise,
-      credit_paise: r.creditPaise,
-      running_balance_paise: viewMode === 'STANDARD' ? r.closingPaise : r.pendingBalancePaise,
-    }));
-    const blob = generatePartyStatementPdfBlob(
-      singleParty || { name: 'All Customers & Areas' },
-      activeStore,
-      [],
-      stmtRows,
-      {
-        scopeLabel: `Master Ledger (${viewMode} - ${effectivePaperSize})`,
-        fromDate,
-        toDate,
-        closingBalancePaise: ledgerData.grandTotals.closingBalancePaise,
-      }
-    );
+    const filterParts: string[] = [];
+    if (selectedAreaNames.length > 0) filterParts.push(`Areas: ${selectedAreaNames.join(', ')}`);
+    if (selectedCustomerIds.length > 0) filterParts.push(`${selectedCustomerIds.length} Customer(s)`);
+    if (selectedSalespersons.length > 0) filterParts.push(`Salesperson: ${selectedSalespersons.join(', ')}`);
+    if (fromDate || toDate) filterParts.push(`Period: ${fromDate || '...'} to ${toDate || '...'}`);
+
+    const blob = generateReportTablePdfBlob({
+      storeName: activeStore?.name || 'MAS',
+      title: `Master Ledger (${viewMode} - ${effectivePaperSize})`,
+      filterSummary: filterParts.join(' | ') || 'All Customers & Areas',
+      columns:
+        viewMode === 'AMOUNT_WISE'
+          ? [
+              { label: 'Party', align: 'LEFT', widthPct: 30 },
+              { label: 'RefNo', align: 'LEFT', widthPct: 14 },
+              { label: 'RefDate', align: 'LEFT', widthPct: 12 },
+              { label: 'Transaction Type', align: 'LEFT', widthPct: 16 },
+              { label: 'Bill Amt', align: 'RIGHT', widthPct: 14 },
+              { label: 'Pending Amt', align: 'RIGHT', widthPct: 14 },
+            ]
+          : viewMode === 'BILL_WISE'
+          ? [
+              { label: 'RefNo', align: 'LEFT', widthPct: 12 },
+              { label: 'RefDate', align: 'LEFT', widthPct: 10 },
+              { label: 'Transaction Type', align: 'LEFT', widthPct: 14 },
+              { label: 'Bill Amt', align: 'RIGHT', widthPct: 13 },
+              { label: 'Paid / Adj', align: 'RIGHT', widthPct: 13 },
+              { label: 'Pending Bal', align: 'RIGHT', widthPct: 14 },
+              { label: 'Remarks', align: 'LEFT', widthPct: 24 },
+            ]
+          : [
+              { label: 'RefNo', align: 'LEFT', widthPct: 10 },
+              { label: 'RefDate', align: 'LEFT', widthPct: 9 },
+              { label: 'Transaction Type', align: 'LEFT', widthPct: 15 },
+              { label: 'DebitAmt', align: 'RIGHT', widthPct: 12 },
+              { label: 'CreditAmt', align: 'RIGHT', widthPct: 12 },
+              { label: 'Disc', align: 'RIGHT', widthPct: 9 },
+              { label: 'Closing', align: 'RIGHT', widthPct: 14 },
+              { label: 'Remarks', align: 'LEFT', widthPct: 19 },
+            ],
+      rows:
+        viewMode === 'AMOUNT_WISE'
+          ? visibleRows.map((r) => [
+              r.partyName,
+              r.refNo,
+              r.refDateFormatted,
+              r.txnTypeLabel,
+              formatINR(r.billAmountPaise),
+              formatINR(r.pendingBalancePaise),
+            ])
+          : visibleGroups.flatMap((grp) => [
+              ...grp.rows.map((r) =>
+                viewMode === 'BILL_WISE'
+                  ? [
+                      r.refNo,
+                      r.refDateFormatted,
+                      r.txnTypeLabel,
+                      formatINR(r.billAmountPaise),
+                      formatINR(r.paidAdjustedPaise),
+                      formatINR(r.pendingBalancePaise),
+                      `${grp.partyName}${r.remarks ? ` - ${r.remarks}` : ''}`,
+                    ]
+                  : [
+                      r.refNo,
+                      r.refDateFormatted,
+                      r.txnTypeLabel,
+                      r.debitPaise ? formatINR(r.debitPaise) : '',
+                      r.creditPaise ? formatINR(r.creditPaise) : '',
+                      r.discPaise ? formatINR(r.discPaise) : '',
+                      formatClosingDrCr(r.closingPaise),
+                      r.remarks || grp.partyName,
+                    ]
+              ),
+              viewMode === 'BILL_WISE'
+                ? ['', '', `${grp.partyName} Closing`, '', '', formatClosingDrCr(grp.closingBalancePaise), '']
+                : ['', '', `${grp.partyName} Closing`, '', '', '', formatClosingDrCr(grp.closingBalancePaise), ''],
+            ]),
+      totalsRow:
+        viewMode === 'AMOUNT_WISE'
+          ? ['GRAND TOTAL', '', '', `Tax: ${formatINR(ledgerData.grandTotals.taxInvoiceTotalPaise)}`, `Memo: ${formatINR(ledgerData.grandTotals.estimateMemoTotalPaise)}`, formatClosingDrCr(ledgerData.grandTotals.closingBalancePaise)]
+          : viewMode === 'BILL_WISE'
+          ? ['GRAND TOTAL', '', '', `Tax: ${formatINR(ledgerData.grandTotals.taxInvoiceTotalPaise)}`, `Memo: ${formatINR(ledgerData.grandTotals.estimateMemoTotalPaise)}`, formatClosingDrCr(ledgerData.grandTotals.closingBalancePaise), '']
+          : ['GRAND TOTAL', '', '', `Tax: ${formatINR(ledgerData.grandTotals.taxInvoiceTotalPaise)}`, `Memo: ${formatINR(ledgerData.grandTotals.estimateMemoTotalPaise)}`, '', formatClosingDrCr(ledgerData.grandTotals.closingBalancePaise), ''],
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -669,7 +752,13 @@ function UnifiedMasterLedgerInner() {
     try {
       const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
       for (const id of ids) {
-        if (isOnline && isSupabaseConfigured() && supabase) {
+        const invMeta = invoices.find((x) => x.id === id);
+        const localOnly = await isUnsyncedLocalMemoInStore(
+          activeStoreId,
+          id,
+          invMeta?.invoice_number
+        );
+        if (!localOnly && isOnline && isSupabaseConfigured() && supabase) {
           const { data, error } = await supabase.rpc('delete_invoice_with_pin_atomic', {
             p_store_id: activeStoreId,
             p_invoice_id: id,
@@ -677,6 +766,17 @@ function UnifiedMasterLedgerInner() {
             p_reason: 'Deleted from Master Ledger',
             p_delete_pin_hash: pinHash,
           });
+          const errMessage = String(error?.message || (data as any)?.message || '');
+          if (/not found|access denied/i.test(errMessage)) {
+            await applyOfflineMemoDelete({
+              storeId: activeStoreId,
+              invoiceId: id,
+              invoiceNumber: invMeta?.invoice_number,
+              deletePinHash: pinHash,
+              forceLocalOnly: true,
+            });
+            continue;
+          }
           if (error) throw error;
           if (data && typeof data === 'object' && 'success' in data && !(data as any).success) {
             throw new Error((data as any).message || 'Delete failed.');
@@ -685,7 +785,9 @@ function UnifiedMasterLedgerInner() {
           await applyOfflineMemoDelete({
             storeId: activeStoreId,
             invoiceId: id,
+            invoiceNumber: invMeta?.invoice_number,
             deletePinHash: pinHash,
+            forceLocalOnly: localOnly,
           });
         }
       }
@@ -702,7 +804,7 @@ function UnifiedMasterLedgerInner() {
     }
   };
 
-  const colCount = viewMode === 'AMOUNT_WISE' ? 7 : viewMode === 'BILL_WISE' ? 8 : 8;
+  const colCount = viewMode === 'AMOUNT_WISE' ? 7 : viewMode === 'BILL_WISE' ? 8 : 9;
   let runningRowIdx = 0;
 
   return (
@@ -998,14 +1100,15 @@ function UnifiedMasterLedgerInner() {
               </tr>
             ) : (
               <tr>
-                <th className="py-2 px-2.5 w-10 text-center">Sel</th>
+                <th className="py-2 px-2 w-9 text-center">Sel</th>
                 <th className="py-2 px-2.5">RefNo</th>
-                <th className="py-2 px-2.5">Date</th>
-                <th className="py-2 px-2.5">Party / Details</th>
-                <th className="py-2 px-2.5">Type</th>
-                <th className="py-2 px-2.5 text-right">Debit</th>
-                <th className="py-2 px-2.5 text-right">Credit</th>
-                <th className="py-2 px-2.5 text-right">Balance</th>
+                <th className="py-2 px-2.5">RefDate</th>
+                <th className="py-2 px-2.5">Transaction Type</th>
+                <th className="py-2 px-2.5 text-right">DebitAmt</th>
+                <th className="py-2 px-2.5 text-right">CreditAmt</th>
+                <th className="py-2 px-2.5 text-right">Disc</th>
+                <th className="py-2 px-2.5 text-right">Closing</th>
+                <th className="py-2 px-2.5">Remarks</th>
               </tr>
             )}
           </thead>
@@ -1075,70 +1178,125 @@ function UnifiedMasterLedgerInner() {
                     const idx = runningRowIdx++;
                     const isFocused = idx === focusedRowIdx;
                     const isChecked = selectedMemoIds.has(row.id);
-                    const toneClass =
-                      row.invoiceType === 'PAKKA_GST'
-                        ? 'bg-blue-100/85 hover:bg-blue-100'
-                        : 'bg-white hover:bg-amber-50/70';
+                    const toneClass = isFocused
+                      ? 'bg-sky-600 text-white'
+                      : row.rowKind === 'PLACEHOLDER'
+                      ? 'bg-slate-50/80 text-slate-500 italic'
+                      : row.rowKind === 'OPENING'
+                      ? 'bg-slate-50/90 text-slate-700 font-semibold'
+                      : row.txnTypeLabel === 'Return'
+                      ? 'bg-rose-50/70 hover:bg-rose-100/70 text-slate-900'
+                      : row.entityType === 'RECEIPT'
+                      ? 'bg-white hover:bg-slate-50 text-slate-900'
+                      : row.invoiceType === 'PAKKA_GST'
+                      ? 'bg-blue-100/75 hover:bg-blue-100 text-slate-900'
+                      : 'bg-amber-50/75 hover:bg-amber-100/70 text-slate-900';
 
                     return (
                       <tr
                         key={`${row.entityType}-${row.id}`}
                         data-ledger-row-idx={idx}
                         onClick={(e) => handleRowClick(e, row, idx)}
-                        className={`cursor-pointer ${toneClass} ${
-                          isFocused ? 'ring-2 ring-inset ring-slate-900' : ''
-                        }`}
+                        className={`${row.canNavigate ? 'cursor-pointer' : 'cursor-default'} ${toneClass}`}
                       >
-                        <td className="py-1.5 px-2.5 text-center">
+                        <td className="py-1.5 px-2 text-center">
                           {row.canDeleteMemo && (
                             <input
                               type="checkbox"
                               checked={isChecked}
                               onChange={() => toggleMemoSelection(row.id)}
-                              className="w-4 h-4 cursor-pointer"
+                              className={`w-4 h-4 cursor-pointer accent-rose-600 ${
+                                isFocused ? 'ring-2 ring-white rounded-sm' : ''
+                              }`}
                             />
                           )}
                         </td>
-                        <td className="py-1.5 px-2.5 font-mono font-semibold text-slate-900">
+                        <td
+                          className={`py-1.5 px-2.5 font-mono font-semibold whitespace-nowrap ${
+                            isFocused ? 'text-white' : 'text-slate-900'
+                          }`}
+                        >
                           {row.refNo}
                         </td>
-                        <td className="py-1.5 px-2.5 font-mono">{row.refDateFormatted}</td>
-                        <td className="py-1.5 px-2.5 text-slate-700 text-[14px]">
-                          <span className="font-semibold text-slate-900">{grp.partyName}</span>
-                          {row.remarks ? (
-                            <span className="ml-1.5 text-slate-600">&bull; {row.remarks}</span>
-                          ) : null}
-                        </td>
-                        <td className="py-1.5 px-2.5">
-                          <span>{row.txnTypeLabel}</span>
-                          {row.isConverted && (
-                            <span className="ml-1.5 text-[11px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">
-                              Converted{row.convertedToNumber ? ` -> ${row.convertedToNumber}` : ''}
-                            </span>
-                          )}
+                        <td
+                          className={`py-1.5 px-2.5 font-mono whitespace-nowrap ${
+                            isFocused ? 'text-white' : 'text-slate-800'
+                          }`}
+                        >
+                          {row.refDateFormatted}
                         </td>
                         {viewMode === 'BILL_WISE' ? (
                           <>
-                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums">
+                            <td
+                              className={`py-1.5 px-2.5 text-[14px] ${
+                                isFocused ? 'text-white' : 'text-slate-700'
+                              }`}
+                            >
+                              <span
+                                className={`font-semibold ${
+                                  isFocused ? 'text-white' : 'text-slate-900'
+                                }`}
+                              >
+                                {grp.partyName}
+                              </span>
+                              {row.remarks ? (
+                                <span
+                                  className={`ml-1.5 ${
+                                    isFocused ? 'text-sky-100' : 'text-slate-600'
+                                  }`}
+                                >
+                                  &bull; {row.remarks}
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className="py-1.5 px-2.5 whitespace-nowrap">
+                              <span>{row.txnTypeLabel}</span>
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                               {formatINR(row.billAmountPaise)}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums">
+                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                               {formatINR(row.paidAdjustedPaise)}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums">
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                               {formatINR(row.pendingBalancePaise)}
                             </td>
                           </>
                         ) : (
                           <>
-                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums">
-                              {row.debitPaise ? formatINR(row.debitPaise) : '—'}
+                            <td className="py-1.5 px-2.5 whitespace-nowrap">
+                              <span>{row.txnTypeLabel}</span>
+                              {row.isConverted && (
+                                <span
+                                  className={`ml-1.5 text-[11px] font-bold px-1.5 py-0.5 rounded border ${
+                                    isFocused
+                                      ? 'bg-sky-800 text-white border-sky-200'
+                                      : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  }`}
+                                >
+                                  Converted{row.convertedToNumber ? ` -> ${row.convertedToNumber}` : ''}
+                                </span>
+                              )}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums">
-                              {row.creditPaise ? formatINR(row.creditPaise) : '—'}
+                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                              {row.debitPaise ? formatINR(row.debitPaise) : ''}
                             </td>
-                            <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums">
-                              {formatINR(row.closingPaise)}
+                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                              {row.creditPaise ? formatINR(row.creditPaise) : ''}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                              {row.discPaise ? formatINR(row.discPaise) : ''}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                              {formatClosingDrCr(row.closingPaise)}
+                            </td>
+                            <td
+                              title={row.remarks || ''}
+                              className={`py-1.5 px-2.5 max-w-[240px] truncate text-[14px] ${
+                                isFocused ? 'text-sky-100' : 'text-slate-600'
+                              }`}
+                            >
+                              {row.remarks}
                             </td>
                           </>
                         )}
@@ -1147,28 +1305,31 @@ function UnifiedMasterLedgerInner() {
                   })}
 
                   <tr className="bg-blue-200/80 text-blue-950 font-bold">
-                    <td colSpan={colCount - 1} className="py-1 px-3 text-right">
+                    <td colSpan={colCount - 2} className="py-1 px-3 text-right">
                       Party Tax Invoice Total
                     </td>
-                    <td className="py-1 px-2.5 text-right font-mono tabular-nums">
+                    <td className="py-1 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                       {formatINR(grp.taxInvoiceTotalPaise)}
                     </td>
+                    <td />
                   </tr>
                   <tr className="bg-amber-200/80 text-amber-950 font-bold">
-                    <td colSpan={colCount - 1} className="py-1 px-3 text-right">
+                    <td colSpan={colCount - 2} className="py-1 px-3 text-right">
                       Party Estimate Memo Total
                     </td>
-                    <td className="py-1 px-2.5 text-right font-mono tabular-nums">
+                    <td className="py-1 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                       {formatINR(grp.estimateMemoTotalPaise)}
                     </td>
+                    <td />
                   </tr>
                   <tr className="bg-emerald-100/90 border-y border-emerald-400 text-slate-900 font-extrabold">
-                    <td colSpan={colCount - 1} className="py-1 px-3 text-right">
+                    <td colSpan={colCount - 2} className="py-1 px-3 text-right">
                       Party Closing Balance
                     </td>
-                    <td className="py-1 px-2.5 text-right font-mono tabular-nums">
-                      {formatINR(grp.closingBalancePaise)}
+                    <td className="py-1 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {formatClosingDrCr(grp.closingBalancePaise)}
                     </td>
+                    <td />
                   </tr>
                 </React.Fragment>
               ))
@@ -1177,21 +1338,21 @@ function UnifiedMasterLedgerInner() {
 
           <tfoot className="sticky bottom-0 z-20 bg-slate-900 text-white font-extrabold text-[14px]">
             <tr>
-              <td colSpan={colCount - 3} className="py-2 px-3">
+              <td colSpan={colCount - 4} className="py-2 px-3">
                 GRAND TOTAL
               </td>
-              <td className="py-2 px-2.5 text-right font-mono tabular-nums">
+              <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                 <span className="px-2 py-0.5 rounded bg-blue-600 text-white text-xs">
                   Tax: {formatINR(ledgerData.grandTotals.taxInvoiceTotalPaise)}
                 </span>
               </td>
-              <td className="py-2 px-2.5 text-right font-mono tabular-nums">
+              <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                 <span className="px-2 py-0.5 rounded bg-amber-500 text-slate-950 text-xs">
                   Memo: {formatINR(ledgerData.grandTotals.estimateMemoTotalPaise)}
                 </span>
               </td>
-              <td className="py-2 px-2.5 text-right font-mono tabular-nums">
-                Closing: {formatINR(ledgerData.grandTotals.closingBalancePaise)}
+              <td colSpan={2} className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                Closing: {formatClosingDrCr(ledgerData.grandTotals.closingBalancePaise)}
               </td>
             </tr>
           </tfoot>

@@ -166,17 +166,23 @@ export const partySchema = z
     }
   });
 
-export const itemVariantSchema = z.object({
-  variant_type: z.string().trim().min(1, 'Variant type is required'),
-  size: z.string().trim().optional().default('Standard'),
-  gst_rate: z.number().finite().min(0, 'GST % cannot be negative').max(100, 'GST % cannot exceed 100%'),
-  mrp_paise: z.number().finite().min(0, 'MRP cannot be negative').optional().default(0),
-  mrp_discount_percent: z.number().finite().min(0, 'Discount % cannot be negative').max(100, 'Discount % cannot exceed 100%').optional().default(0),
-  taxable_rate_paise: z.number().finite().min(0, 'Tax Invoice rate cannot be negative'),
-  memo_rate_paise: z.number().finite().min(0, 'Estimate Memo rate cannot be negative'),
-  purchase_rate_paise: z.number().finite().min(0, 'Cost rate cannot be negative').optional().default(0),
-  is_hidden: z.boolean().optional().default(false),
-});
+export const itemVariantSchema = z
+  .object({
+    variant_type: z.string().trim().optional().default(''),
+    size: z.string().trim().optional().default(''),
+    item_name: z.string().trim().optional().default(''),
+    gst_rate: z.number().finite().min(0, 'GST % cannot be negative').max(100, 'GST % cannot exceed 100%'),
+    mrp_paise: z.number().finite().min(0, 'MRP cannot be negative').optional().default(0),
+    mrp_discount_percent: z.number().finite().min(0, 'Discount % cannot be negative').max(100, 'Discount % cannot exceed 100%').optional().default(0),
+    taxable_rate_paise: z.number().finite().min(0, 'Tax Invoice rate cannot be negative'),
+    memo_rate_paise: z.number().finite().min(0, 'Estimate Memo rate cannot be negative'),
+    purchase_rate_paise: z.number().finite().min(0, 'Cost rate cannot be negative').optional().default(0),
+    is_hidden: z.boolean().optional().default(false),
+  })
+  .refine(
+    (v) => Boolean((v.size || '').trim() || (v.item_name || '').trim() || (v.variant_type || '').trim()),
+    { message: 'Enter at least one Item name', path: ['size'] }
+  );
 
 export const itemSchema = z.object({
   name: z.string().trim().min(1, 'Product Name is required'),

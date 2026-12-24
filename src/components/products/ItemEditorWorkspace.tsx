@@ -765,14 +765,19 @@ export default function ItemEditorWorkspace({
     performRemoveRow(rowIdx);
   };
 
-  const isRowBlankForSubmit = (r: EditableVariantRow): boolean => {
+  const hasNumericInputInRow = (r: EditableVariantRow): boolean => {
     return (
-      !r.variant_type.trim() &&
-      !r.size.trim() &&
-      (!r.mrp_str.trim() || parseFloat(r.mrp_str) === 0) &&
-      (!r.taxable_rate_str.trim() || parseFloat(r.taxable_rate_str) === 0) &&
-      (!r.memo_rate_str.trim() || parseFloat(r.memo_rate_str) === 0)
+      (parseFloat(r.mrp_str || '0') || 0) > 0 ||
+      (parseFloat(r.list_price_str || '0') || 0) > 0 ||
+      (parseFloat(r.taxable_rate_str || '0') || 0) > 0 ||
+      (parseFloat(r.memo_rate_str || '0') || 0) > 0 ||
+      (parseFloat(r.purchase_rate_str || '0') || 0) > 0 ||
+      (parseFloat(r.stock_str || '0') || 0) > 0
     );
+  };
+
+  const isRowBlankForSubmit = (r: EditableVariantRow): boolean => {
+    return !r.variant_type.trim() && !r.size.trim() && !hasNumericInputInRow(r);
   };
 
   const handleSaveItem = useCallback(async () => {
@@ -785,15 +790,25 @@ export default function ItemEditorWorkspace({
       return;
     }
 
-    let effectiveRows = rows.filter((r) => !isRowBlankForSubmit(r));
+    for (let idx = 0; idx < rows.length; idx++) {
+      const r = rows[idx];
+      const hasItemText = Boolean(r.size.trim() || r.variant_type.trim());
+      if (!hasItemText && hasNumericInputInRow(r)) {
+        setErrorMsg(`Enter an Item name for row #${idx + 1}`);
+        workspaceRootRef.current
+          ?.querySelector<HTMLInputElement>(`input[data-row-idx="${idx}"][data-col-idx="0"]`)
+          ?.focus();
+        return;
+      }
+    }
+
+    const effectiveRows = rows.filter((r) => !isRowBlankForSubmit(r));
     if (effectiveRows.length === 0) {
-      effectiveRows = [
-        {
-          ...rows[0],
-          variant_type: rows[0]?.variant_type.trim() || 'Standard',
-          size: rows[0]?.size.trim() || 'Standard',
-        },
-      ];
+      setErrorMsg('Enter at least one Item name');
+      workspaceRootRef.current
+        ?.querySelector<HTMLInputElement>('input[data-row-idx="0"][data-col-idx="0"]')
+        ?.focus();
+      return;
     }
 
     for (let i = 0; i < effectiveRows.length; i++) {
@@ -867,7 +882,28 @@ export default function ItemEditorWorkspace({
       className="mas-editor-surface w-full flex-1 min-h-0 flex flex-col bg-[#F8FAFC] select-none"
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
+          if (pendingDeleteVariantIdx !== null) {
+            e.preventDefault();
+            e.stopPropagation();
+            setPendingDeleteVariantIdx(null);
+            return;
+          }
+          if (
+            typeof document !== 'undefined' &&
+            document.querySelector(
+              '[role="dialog"][aria-modal="true"], [data-dropdown-open="true"], [data-enter-dropdown-open="true"], [aria-expanded="true"]'
+            )
+          ) {
+            return;
+          }
+          if (itemFilterQuery.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            setItemFilterQuery('');
+            return;
+          }
           e.preventDefault();
+          e.stopPropagation();
           onClose();
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
